@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from maoe.models.capsule import SkillCapsule
-from maoe.models.workflow import CompileIssue, GoalIR, WorkflowDAG
+from decimal import Decimal
+
+from maoe.models.capsule import RiskLevel, SkillCapsule
+from maoe.models.workflow import CompileIssue, GoalIR, WorkflowDAG, WorkflowEstimate
 from maoe.registry import SkillRegistry
 
 
@@ -16,10 +18,43 @@ class WorkflowTypeChecker:
         self._registry = registry
 
     def validate(self, goal: GoalIR, dag: WorkflowDAG) -> list[CompileIssue]:
+        issues = self.validate_structure(goal, dag)
+        return issues or self.estimate(dag).violations(goal)
+
+    def estimate(self, dag: WorkflowDAG) -> WorkflowEstimate:
+        """Layer barriers and capsule declarations are assumptions, not execution data."""
+        lookup = dag.node_map()
+        capsules = [self._registry.get(n.skill_id, n.skill_version) for n in dag.nodes]
+        # Compare the declared decimal values without rounding small overruns away.
+        cost = sum(Decimal(str(n.expected_cost)) for n in dag.nodes)
+        latency = sum(
+            Decimal(str(max(lookup[node_id].expected_seconds for node_id in layer)))
+            for layer in dag.layers()
+        )
+        return WorkflowEstimate(
+            estimated_cost=float(cost),
+            estimated_tokens=sum(n.expected_tokens for n in dag.nodes),
+            estimated_seconds=float(latency),
+            predicted_quality=min((c.quality.minimum_score for c in capsules), default=0.0),
+            predicted_reliability=min((c.historical_success for c in capsules), default=0.0),
+            risk=max((c.risk.level for c in capsules), default=RiskLevel.LOW),
+        )
+
+    def validate_structure(self, goal: GoalIR, dag: WorkflowDAG) -> list[CompileIssue]:
         issues: list[CompileIssue] = []
         lookup = dag.node_map()
 
+        if len(lookup) != len(dag.nodes):
+            issues.append(CompileIssue(code="duplicate_node", message="duplicate workflow node"))
         for node in dag.nodes:
+            if len(set(node.dependencies)) != len(node.dependencies):
+                issues.append(
+                    CompileIssue(
+                        code="duplicate_dependency",
+                        message=f"{node.id} has duplicate dependencies",
+                        node_id=node.id,
+                    )
+                )
             unknown = sorted(set(node.dependencies) - set(lookup))
             for dependency in unknown:
                 issues.append(
@@ -43,18 +78,22 @@ class WorkflowTypeChecker:
                 )
             ]
 
-        available = set(goal.environment_capabilities)
-        schemas: dict[str, str] = {}
+        environment = set(goal.environment_capabilities)
         capsules: dict[str, SkillCapsule] = {}
         for node in dag.nodes:
             capsules[node.id] = self._registry.get(node.skill_id, node.skill_version)
 
         for layer in layers:
-            layer_provides: list[tuple[str, str, str | None]] = []
             for node_id in layer:
                 node = lookup[node_id]
                 capsule = capsules[node_id]
-                missing = sorted(set(node.requires) - available)
+                # A producer in an earlier layer may be on an unrelated branch.
+                schemas = {
+                    capability: capsules[dep].capabilities.schemas.get(capability)
+                    for dep in node.dependencies
+                    for capability in lookup[dep].provides
+                }
+                missing = sorted(set(node.requires) - environment - schemas.keys())
                 for capability in missing:
                     issues.append(
                         CompileIssue(
@@ -79,19 +118,11 @@ class WorkflowTypeChecker:
                                 capability=capability,
                             )
                         )
-                for capability in node.provides:
-                    layer_provides.append(
-                        (node.id, capability, capsule.capabilities.schemas.get(capability))
-                    )
-
             issues.extend(self._resource_conflicts(layer, lookup))
-            for _, capability, schema in layer_provides:
-                available.add(capability)
-                if schema:
-                    schemas[capability] = schema
 
         for deliverable in goal.deliverables:
-            if deliverable not in available:
+            producers = [node for node in dag.nodes if deliverable in node.provides]
+            if deliverable not in environment and not producers:
                 issues.append(
                     CompileIssue(
                         code="missing_deliverable",
@@ -100,7 +131,6 @@ class WorkflowTypeChecker:
                     )
                 )
                 continue
-            producers = [node for node in dag.nodes if deliverable in node.provides]
             if producers and not any(node.validators for node in producers):
                 issues.append(
                     CompileIssue(
@@ -110,38 +140,8 @@ class WorkflowTypeChecker:
                     )
                 )
 
-        total_cost = sum(node.expected_cost for node in dag.nodes)
-        total_tokens = sum(node.expected_tokens for node in dag.nodes)
-        if total_cost > goal.constraints.budget:
-            issues.append(
-                CompileIssue(
-                    code="cost_budget_exceeded",
-                    message=(
-                        f"estimated cost {total_cost:.6f} exceeds budget "
-                        f"{goal.constraints.budget:.6f}"
-                    ),
-                )
-            )
-        if total_tokens > goal.constraints.token_budget:
-            issues.append(
-                CompileIssue(
-                    code="token_budget_exceeded",
-                    message=(
-                        f"estimated tokens {total_tokens} exceed budget "
-                        f"{goal.constraints.token_budget}"
-                    ),
-                )
-            )
         for node in dag.nodes:
             capsule = capsules[node.id]
-            if capsule.risk.level > goal.constraints.allowed_risk:
-                issues.append(
-                    CompileIssue(
-                        code="risk_not_allowed",
-                        message=f"{node.id} risk exceeds allowed level",
-                        node_id=node.id,
-                    )
-                )
             if capsule.effects.network == "write" and not goal.constraints.network_write:
                 issues.append(
                     CompileIssue(
@@ -150,7 +150,7 @@ class WorkflowTypeChecker:
                         node_id=node.id,
                     )
                 )
-            if capsule.effects.filesystem == "write" and "filesystem.write" not in available:
+            if capsule.effects.filesystem == "write" and "filesystem.write" not in environment:
                 issues.append(
                     CompileIssue(
                         code="permission_conflict",
@@ -170,9 +170,9 @@ class WorkflowTypeChecker:
                 left_writes = set(left.writes)
                 right_writes = set(right.writes)
                 overlap = left_writes & right_writes
-                wildcard = (
-                    "*" in left_writes and bool(right_writes)
-                ) or ("*" in right_writes and bool(left_writes))
+                wildcard = ("*" in left_writes and bool(right_writes)) or (
+                    "*" in right_writes and bool(left_writes)
+                )
                 if overlap or wildcard:
                     resources = sorted(overlap) or ["*"]
                     issues.append(

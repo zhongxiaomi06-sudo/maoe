@@ -1,59 +1,63 @@
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from maoe.llm import LLMResponse
-from maoe.quality.quality_gate import QualityGate, QualityVerdict
+from maoe.quality import QualityGate
 
 
-def test_empty_output_fails() -> None:
-    verdict = QualityVerdict(
-        passed=False,
-        score=0.0,
-        reasoning="Output is empty or too short",
-        issues=["Empty or minimal output"],
-    )
-    assert not verdict.passed
-    assert verdict.score == 0.0
+class Reviewer:
+    def __init__(self, content: str):
+        self.content = content
+        self.calls = []
+
+    async def chat_json(self, **kwargs) -> LLMResponse:
+        self.calls.append(kwargs)
+        return LLMResponse(self.content, kwargs["model"])
 
 
-def test_short_output_fails() -> None:
-    v = QualityVerdict(
-        passed=False,
-        score=0.1,
-        reasoning="Too short",
-        issues=["Output too brief"],
-    )
-    assert not v.passed
-    assert len(v.issues) == 1
-
-
-def test_perfect_output_passes() -> None:
-    v = QualityVerdict(
-        passed=True,
-        score=1.0,
-        reasoning="All criteria met",
-    )
-    assert v.passed
-    assert v.score == 1.0
-
-
-def test_partial_output() -> None:
-    v = QualityVerdict(
-        passed=True,
-        score=0.7,
-        reasoning="Mostly meets requirements",
-        issues=["Could be more detailed"],
-    )
-    assert v.passed
-    assert v.score == 0.7
-
-
-async def test_invalid_quality_json_does_not_pass() -> None:
-    class InvalidJSONClient:
-        async def chat_json(self, **_: object) -> LLMResponse:
-            return LLMResponse(content="not-json", model="fake")
-
-    gate = QualityGate(InvalidJSONClient())  # type: ignore[arg-type]
-    verdict = await gate.check("produce a substantial answer", "a substantial output value")
+@pytest.mark.parametrize(
+    "content",
+    [
+        "not-json",
+        "null",
+        '{"pass":"false","score":1}',
+        '{"pass":1,"score":1}',
+        '{"pass":true,"score":false}',
+        '{"pass":true,"score":"0.8"}',
+        '{"pass":true,"score":1.1}',
+        '{"pass":true,"score":-0.1}',
+        '{"pass":true,"score":NaN}',
+        '{"pass":true}',
+        '{"pass":false,"pass":true,"score":0.9}',
+        '{"pass":true,"score":1,"issues":"ok"}',
+        '{"pass":true,"score":1,"extra":false}',
+    ],
+)
+async def test_invalid_quality_json_does_not_pass(content) -> None:
+    verdict = await QualityGate(Reviewer(content)).check("request", "a substantial output")
     assert not verdict.passed
     assert verdict.score == 0.0
     assert "Warning" in verdict.reasoning
+
+
+async def test_empty_output_fails_before_review() -> None:
+    reviewer = Reviewer('{"pass":true,"score":1}')
+    assert not (await QualityGate(reviewer).check("request", " \n ")).passed
+    assert not reviewer.calls
+
+
+@pytest.mark.parametrize("passed", [True, False])
+async def test_full_review_preserves_score_and_verdict(passed: bool) -> None:
+    reviewer = Reviewer(json.dumps({"pass": passed, "score": 0.7}))
+    output = "x" * 5000 + "\ncrucial evidence"
+    verdict = await QualityGate(reviewer, "reviewer").check("request", output)
+    assert verdict.passed is passed
+    assert verdict.score == 0.7
+    call = reviewer.calls[0]
+    assert call["model"] == "reviewer"
+    assert "pass" in call["response_format"]["properties"]
+    raw = call["messages"][-1]["content"].split("\nInput JSON:\n", 1)[1]
+    assert json.loads(raw)["output"] == output

@@ -1,0 +1,156 @@
+{
+  "input": {
+    "text": "文档应用的保存接口会在网络超时后重试。我们计划每次重试都生成一个新的请求编号，这样就能保证同一笔修改只保存一次。",
+    "request": "核查技术方案是否成立。给一个反例、修订建议和验收办法。"
+  },
+  "profiles": [
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "via": "火山方舟 · DSH pi-ai",
+      "provider": "ark",
+      "model": "deepseek-v4-1-flash-261017",
+      "ready": true
+    },
+    {
+      "id": "kimi",
+      "name": "Kimi",
+      "via": "Kimi Code CLI · OAuth",
+      "provider": "maoe-kimi",
+      "model": "kimi-code/k3.1-pro",
+      "ready": true
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "via": "Codex CLI · ChatGPT",
+      "provider": "maoe-codex",
+      "model": "gpt-6.1-terra",
+      "ready": true
+    }
+  ],
+  "host": {
+    "host": "dsh",
+    "version": "0.1.1-rc.2"
+  },
+  "when": "2026-12-19T11:37:38.635Z",
+  "target": "项目目标",
+  "complete": {
+    "event": "complete",
+    "run": "bce54430-0478-4a5c-bb3e-9e2559853b42",
+    "lead": {
+      "id": "codex",
+      "why": "涉及工程实现，让 Codex 在交叉检查后整理具体方案。"
+    },
+    "elapsed": 56841,
+    "sent": 6,
+    "status": "complete",
+    "changed": true,
+    "rows": [
+      {
+        "id": "deepseek",
+        "phase": "blind",
+        "sequence": 1,
+        "reads": [],
+        "provider": "ark",
+        "model": "deepseek-v4-1-flash-261017",
+        "responseModel": null,
+        "childId": "0351c984-5e99-49bb-adc5-30c479220225",
+        "input": 261,
+        "output": 55,
+        "ms": 1179,
+        "text": "判断：不成立。每次重试生成新请求编号，反而使服务端无法识别为同一次修改，可能重复保存；应复用同一幂等编号，服务端按编号去重，验收时模拟超时重试，核对仅保存一次。",
+        "code": null
+      },
+      {
+        "id": "kimi",
+        "phase": "blind",
+        "sequence": 2,
+        "reads": [],
+        "provider": "maoe-kimi",
+        "model": "kimi-code/k3.1-pro",
+        "responseModel": "k3.1-pro",
+        "childId": "ca8c1c11-29c4-494f-9bd8-23f04952722c",
+        "input": 463,
+        "output": 172,
+        "ms": 13630,
+        "text": "不成立：服务端已保存但响应超时，新编号重试会被视为新请求，导致重复保存。应固定幂等键并由服务端去重，以超时重试仅入库一次验收。",
+        "code": null
+      },
+      {
+        "id": "codex",
+        "phase": "blind",
+        "sequence": 3,
+        "reads": [],
+        "provider": "maoe-codex",
+        "model": "gpt-6.1-terra",
+        "responseModel": null,
+        "childId": "92519582-13e9-4f5d-b72a-a9c461042823",
+        "input": 4580,
+        "output": 60,
+        "ms": 14321,
+        "text": "判断：不成立。超时前保存可能已成功，重试换编号会导致重复保存。建议同一修改沿用编号，服务端原子去重。验收：模拟成功后响应丢失，重试后检查仅保存一次。",
+        "code": null
+      },
+      {
+        "id": "deepseek",
+        "phase": "challenge",
+        "sequence": 4,
+        "reads": [
+          1,
+          2,
+          3
+        ],
+        "provider": "ark",
+        "model": "deepseek-v4-1-flash-261017",
+        "responseModel": null,
+        "childId": "22c2eb75-b67e-4ad0-a551-acc9b8236955",
+        "input": 438,
+        "output": 127,
+        "ms": 1927,
+        "text": "Kimi的“服务端已保存但响应超时”成立，但需补充条件：固定编号还要求服务端持久记录去重并且在原子操作中完成，否则并发重试时去重也会失效。反例：不同修改若因前端生成逻辑缺陷共用同一个编号，服务端就会把后一笔修改当作重复请求丢弃。建议编号由客户端针对同一笔修改生成、持久化且全局唯一，服务端记录“编号—结果”映射并在事务内去重；验收时增加并发场景，即同一编号同时发出两请求，核对仅保存一次并返回同一结果。",
+        "code": null
+      },
+      {
+        "id": "kimi",
+        "phase": "challenge",
+        "sequence": 5,
+        "reads": [
+          1,
+          2,
+          3
+        ],
+        "provider": "maoe-kimi",
+        "model": "kimi-code/k3.1-pro",
+        "responseModel": "k3.1-pro",
+        "childId": "af65d3c3-420c-4153-952c-67b2d710079c",
+        "input": 629,
+        "output": 441,
+        "ms": 22642,
+        "text": "认同DeepSeek“应复用同一幂等编号”，但须补条件：键绑定用户、文档和修改版本，服务端用唯一约束原子去重。反例：首次已入库、响应超时，新键重试会再插一条。验收：模拟成功后丢响应并并发重试，断言仅一条记录且内容一致。",
+        "code": null
+      },
+      {
+        "id": "codex",
+        "phase": "revision",
+        "sequence": 6,
+        "reads": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "provider": "maoe-codex",
+        "model": "gpt-6.1-terra",
+        "responseModel": null,
+        "childId": "36bb81c9-babd-419c-96eb-21f774947417",
+        "input": 5048,
+        "output": 159,
+        "ms": 19857,
+        "text": "文档应用的保存接口会在网络超时后重试。每次重试生成新请求编号不能保证同一笔修改只保存一次：若首次保存成功但响应丢失，新编号重试可能被再次保存。建议同一笔修改复用持久化的幂等键，不同修改使用不同键；服务端将键与用户、文档及修改内容绑定，通过唯一约束和事务原子完成去重、保存及结果记录，键复用但内容不同时拒绝请求。验收时模拟保存成功后响应丢失及并发重试，核对仅产生一次保存效果、重试返回一致结果；另验证不同修改不被误去重。",
+        "code": null
+      }
+    ]
+  }
+}

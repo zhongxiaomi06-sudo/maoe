@@ -1,58 +1,102 @@
+"""Native Ollama client for explicitly selected, installed local models."""
+
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import httpx
-from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field
 
-from maoe.config import settings
+from maoe.llm.contracts import read_object
 
 
 @dataclass
 class LLMResponse:
     content: str
     model: str
-    usage_input_tokens: int = 0
-    usage_output_tokens: int = 0
+    usage_input_tokens: int | None = None
+    usage_output_tokens: int | None = None
     cost: float = 0.0
     finish_reason: str = ""
 
 
-MODEL_LIMITS: dict[str, int] = {
-    "gpt-4o-mini": 16384,
-    "gpt-4o": 16384,
-    "gpt-5": 65536,
-    "gpt-5.5": 131072,
-}
-
-COST_PER_1K: dict[str, tuple[float, float]] = {
-    "gpt-4o-mini": (0.00015, 0.0006),
-    "gpt-4o": (0.0025, 0.01),
-    "gpt-5": (0.01, 0.04),
-    "gpt-5.5": (0.05, 0.15),
-}
+class LocalModelError(ValueError):
+    """Local preflight failed before sending a prompt."""
 
 
-def estimate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
-    rates = COST_PER_1K.get(model, (0.001, 0.002))
-    return (input_tokens / 1000 * rates[0]) + (output_tokens / 1000 * rates[1])
+class _Message(BaseModel):
+    model_config = ConfigDict(strict=True)
+    role: Literal["assistant"]
+    content: str
+    tool_calls: list = Field(default_factory=list, max_length=0)
+
+
+class _Chat(BaseModel):
+    model_config = ConfigDict(strict=True)
+    model: str
+    message: _Message
+    done: bool
+    done_reason: Literal["stop", "length"]
+    prompt_eval_count: int | None = Field(None, ge=0)
+    eval_count: int | None = Field(None, ge=0)
+
+
+_MODEL = re.compile(r"(?:[A-Za-z0-9][\w.-]*/)?[A-Za-z0-9][\w.-]*(?::[A-Za-z0-9][\w.-]*)?", re.ASCII)
+
+
+def _local_installation(tags: dict, model: str) -> bool:
+    """A cloud alias can have a local name. Verify the backing model on every call."""
+    entries = tags.get("models")
+    if not isinstance(entries, list):
+        return False
+    names = {model.removesuffix(":latest"), model} if model.endswith(":latest") else {model}
+    if ":" not in model:
+        names.add(model + ":latest")
+    matches = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict) and (entry.get("name") in names or entry.get("model") in names)
+    ]
+    if len(matches) != 1:
+        return False
+    entry = matches[0]
+    details = entry.get("details")
+    return (
+        entry.get("name") in names
+        and entry.get("model") in names
+        and type(entry.get("size")) is int
+        and entry["size"] > 0
+        and isinstance(details, dict)
+        and details.get("format") in ("gguf", "safetensors", "mlx")
+        and not any(k in data for data in (entry, details) for k in ("remote_host", "remote_model"))
+    )
 
 
 class LLMClient:
-    def __init__(self) -> None:
-        self._client: httpx.AsyncClient | None = None
-        self._input_tokens = 0
-        self._output_tokens = 0
-        self._cost = 0.0
+    def __init__(self, port: int = 11434, *, transport: httpx.MockTransport | None = None):
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("invalid_ollama_port")
+        self._client = httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}",
+            trust_env=False,
+            follow_redirects=False,
+            timeout=120.0,
+            transport=transport,
+        )
 
-    async def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                base_url=settings.api_base_url,
-                timeout=httpx.Timeout(120.0),
-            )
-        return self._client
+    async def _check_local(self, model: str) -> None:
+        if not _MODEL.fullmatch(model) or "cloud" in model.lower():
+            raise LocalModelError("invalid_local_model_name")
+        try:
+            response = await self._client.get("/api/tags")
+            response.raise_for_status()
+            local = _local_installation(read_object(response.content), model)
+        except (httpx.HTTPError, ValueError, TypeError):
+            raise LocalModelError("ollama_inventory_unavailable") from None
+        if not local:
+            raise LocalModelError("local_model_not_verified")
 
     async def chat(
         self,
@@ -62,45 +106,39 @@ class LLMClient:
         max_tokens: int | None = None,
         response_format: dict | None = None,
     ) -> LLMResponse:
-        client = await self._get_client()
+        limit = 1024 if max_tokens is None else max_tokens
+        if type(limit) is not int or limit <= 0:
+            raise LocalModelError("invalid_output_limit")
+        await self._check_local(model)
         body: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "temperature": temperature,
+            "stream": False,
+            "truncate": False,
+            "shift": False,
+            "options": {"temperature": temperature, "num_predict": limit},
         }
-        if max_tokens is not None:
-            model_limit = MODEL_LIMITS.get(model, 16384)
-            body["max_tokens"] = min(max_tokens, model_limit)
         if response_format is not None:
-            body["response_format"] = response_format
-
-        logger.debug("LLM request: model={} messages={}", model, len(messages))
-
-        resp = await client.post(
-            "/chat/completions",
-            json=body,
-            headers={"Authorization": f"Bearer {settings.api_key}"},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-
-        choice = data["choices"][0]
-        content = choice["message"]["content"] or ""
-        usage = data.get("usage", {})
-        inp = usage.get("prompt_tokens", 0)
-        out = usage.get("completion_tokens", 0)
-        cost = estimate_cost(model, inp, out)
-        self._input_tokens += inp
-        self._output_tokens += out
-        self._cost += cost
-
+            body["format"] = (
+                "json" if response_format == {"type": "json_object"} else response_format
+            )
+        response = await self._client.post("/api/chat", json=body)
+        response.raise_for_status()
+        payload = read_object(response.content)
+        try:
+            result = _Chat.model_validate(payload)
+        except ValueError:
+            raise ValueError("invalid_ollama_response") from None
+        if not result.done or result.model.removesuffix(":latest") != model.removesuffix(":latest"):
+            raise ValueError("incomplete_or_mismatched_response")
+        if "remote_host" in payload or "remote_model" in payload or "error" in payload:
+            raise ValueError("unexpected_ollama_response")
         return LLMResponse(
-            content=content,
-            model=data.get("model", model),
-            usage_input_tokens=inp,
-            usage_output_tokens=out,
-            cost=cost,
-            finish_reason=choice.get("finish_reason", ""),
+            content=result.message.content,
+            model=result.model,
+            usage_input_tokens=result.prompt_eval_count,
+            usage_output_tokens=result.eval_count,
+            finish_reason=result.done_reason,
         )
 
     async def chat_json(
@@ -108,23 +146,16 @@ class LLMClient:
         model: str,
         messages: list[dict[str, str]],
         temperature: float = 0.0,
+        max_tokens: int | None = None,
+        response_format: dict | None = None,
     ) -> LLMResponse:
         return await self.chat(
             model=model,
             messages=messages,
             temperature=temperature,
-            response_format={"type": "json_object"},
+            max_tokens=max_tokens,
+            response_format=response_format or {"type": "json_object"},
         )
 
     async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None
-
-    def usage_snapshot(self) -> dict[str, float | int]:
-        return {
-            "input_tokens": self._input_tokens,
-            "output_tokens": self._output_tokens,
-            "total_tokens": self._input_tokens + self._output_tokens,
-            "cost": self._cost,
-        }
+        await self._client.aclose()

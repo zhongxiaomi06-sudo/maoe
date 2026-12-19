@@ -1,0 +1,5 @@
+Desktop: preview cancelled, reload while running, one dispatch, file and feedback OK
+Adoption and reuse: previous document recovered with zero new calls
+Two additional local cases passed without model use
+Desktop: knowledge approval and history, opt-in handoff, QuickJS, deletion OK
+Mobile emulation: separate workspace, tracker download and offline persistence OK

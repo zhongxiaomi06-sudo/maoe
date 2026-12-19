@@ -1,0 +1,2 @@
+1440 900 passed: decisions, reload, history, search, files, checklist, exports, isolation
+390 844 passed: decisions, reload, history, search, files, checklist, exports, isolation

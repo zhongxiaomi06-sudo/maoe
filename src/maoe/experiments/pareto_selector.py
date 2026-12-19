@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
-from maoe.experiments.evaluator import CandidateEvaluation
+from maoe.experiments.evaluator import CandidateEvaluation, EvaluationMode
 from maoe.models.workflow import GoalConstraints, GoalQuality, WorkflowVariant
 
 
 class ParetoSelection(BaseModel):
-    recommended_workflow_id: str
+    mode: EvaluationMode
+    recommended_workflow_id: str | None
     frontier_workflow_ids: list[str]
     rejected: dict[str, list[str]] = Field(default_factory=dict)
     reason: str
@@ -19,21 +20,32 @@ class ParetoSelector:
         evaluations: list[CandidateEvaluation],
         constraints: GoalConstraints,
         quality: GoalQuality,
-        preferred_variant: WorkflowVariant = WorkflowVariant.BALANCED,
+        preferred_variant: WorkflowVariant | None = WorkflowVariant.BALANCED,
+        *,
+        mode: EvaluationMode | None = None,
     ) -> ParetoSelection:
-        if not evaluations:
-            raise ValueError("at least one candidate evaluation is required")
+        mode = mode or (evaluations[0].mode if evaluations else "prediction")
+        if any(item.mode != mode for item in evaluations):
+            raise ValueError("cannot compare predictions and measurements together")
+        if len({item.workflow_id for item in evaluations}) != len(evaluations):
+            raise ValueError("duplicate workflow ID")
 
         feasible: list[CandidateEvaluation] = []
         rejected: dict[str, list[str]] = {}
         for evaluation in evaluations:
-            reasons = self._constraint_failures(evaluation, constraints, quality)
+            reasons = evaluation.rejection_codes(constraints, quality)
             if reasons:
                 rejected[evaluation.workflow_id] = reasons
             else:
                 feasible.append(evaluation)
         if not feasible:
-            raise ValueError("no candidate satisfies hard constraints")
+            return ParetoSelection(
+                mode=mode,
+                recommended_workflow_id=None,
+                frontier_workflow_ids=[],
+                rejected=rejected,
+                reason="no candidate satisfies hard constraints",
+            )
 
         frontier = [
             candidate
@@ -54,11 +66,13 @@ class ParetoSelector:
                 item.quality,
                 item.reliability,
                 -item.cost,
+                -item.tokens,
                 -item.latency_seconds,
                 -item.risk.value,
             ),
         )
         return ParetoSelection(
+            mode=mode,
             recommended_workflow_id=recommended.workflow_id,
             frontier_workflow_ids=sorted(item.workflow_id for item in frontier),
             rejected=rejected,
@@ -69,30 +83,12 @@ class ParetoSelector:
         )
 
     @staticmethod
-    def _constraint_failures(
-        evaluation: CandidateEvaluation,
-        constraints: GoalConstraints,
-        quality: GoalQuality,
-    ) -> list[str]:
-        failures: list[str] = []
-        if not evaluation.passed:
-            failures.append("quality gate failed")
-        if evaluation.cost > constraints.budget:
-            failures.append("cost budget exceeded")
-        if evaluation.latency_seconds > constraints.deadline_seconds:
-            failures.append("deadline exceeded")
-        if evaluation.quality < quality.minimum_score:
-            failures.append("minimum quality not met")
-        if evaluation.risk > constraints.allowed_risk:
-            failures.append("allowed risk exceeded")
-        return failures
-
-    @staticmethod
     def _dominates(left: CandidateEvaluation, right: CandidateEvaluation) -> bool:
         no_worse = (
             left.quality >= right.quality
             and left.reliability >= right.reliability
             and left.cost <= right.cost
+            and left.tokens <= right.tokens
             and left.latency_seconds <= right.latency_seconds
             and left.risk <= right.risk
         )
@@ -100,6 +96,7 @@ class ParetoSelector:
             left.quality > right.quality
             or left.reliability > right.reliability
             or left.cost < right.cost
+            or left.tokens < right.tokens
             or left.latency_seconds < right.latency_seconds
             or left.risk < right.risk
         )

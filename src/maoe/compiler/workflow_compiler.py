@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 
 from maoe.compiler.capability_graph import CapabilityPlanner
@@ -41,34 +42,31 @@ class WorkflowCompiler:
         self.checker = WorkflowTypeChecker(self.registry)
 
     def compile(self, goal: str | GoalIR, **goal_options: object) -> CompileResult:
+        if isinstance(goal, GoalIR) and goal_options:
+            raise ValueError("set constraints on GoalIR directly")
         goal_ir = goal if isinstance(goal, GoalIR) else self.lowerer.lower(goal, **goal_options)
         capability_graph = self.planner.plan(goal_ir)
         candidates: list[CandidateWorkflow] = []
+        issues: list[CompileIssue] = []
 
         for variant in WorkflowVariant:
-            candidates.append(self._build_candidate(goal_ir, variant))
+            try:
+                candidates.append(self._build_candidate(goal_ir, variant))
+            except StaticValidationError as error:
+                issues.extend(
+                    issue.model_copy(update={"variant": variant}) for issue in error.issues
+                )
 
         shared = self._shared_nodes(candidates)
         candidates = [
             candidate.model_copy(update={"shared_node_ids": sorted(shared)})
             for candidate in candidates
         ]
-        recommendation = self._recommend(goal_ir, candidates)
+        return CompileResult.build(goal_ir, capability_graph, candidates, issues)
 
-        unsigned = {
-            "goal_ir": goal_ir.model_dump(mode="json"),
-            "capability_graph": capability_graph.model_dump(mode="json"),
-            "candidates": [candidate.model_dump(mode="json") for candidate in candidates],
-            "recommendation": recommendation.value,
-        }
-        lock_digest = sha256(self._canonical(unsigned).encode()).hexdigest()
-        return CompileResult(
-            goal_ir=goal_ir,
-            capability_graph=capability_graph,
-            candidates=candidates,
-            recommendation=recommendation,
-            lock_digest=lock_digest,
-        )
+    def read_lockfile(self, path: Path | None = None) -> CompileResult:
+        source = path or self.root / "workflow.lock.json"
+        return CompileResult.from_lock_payload(json.loads(source.read_text(encoding="utf-8")))
 
     def write_lockfile(self, result: CompileResult, path: Path | None = None) -> Path:
         destination = path or self.root / "workflow.lock.json"
@@ -87,8 +85,6 @@ class WorkflowCompiler:
         capability_provider: dict[str, str] = {}
 
         def bind(capability: str, stack: tuple[str, ...]) -> None:
-            if capability in environment or capability in capability_provider:
-                return
             if capability in stack:
                 raise StaticValidationError(
                     [
@@ -99,6 +95,8 @@ class WorkflowCompiler:
                         )
                     ]
                 )
+            if capability in environment or capability in capability_provider:
+                return
 
             matches = self.registry.search(
                 capability,
@@ -130,6 +128,19 @@ class WorkflowCompiler:
 
         nodes: list[WorkflowNode] = []
         for skill_id, capsule in sorted(selected.items()):
+            if not (
+                isfinite(capsule.resources.expected_cost)
+                and isfinite(capsule.resources.expected_seconds)
+            ):
+                raise StaticValidationError(
+                    [
+                        CompileIssue(
+                            code="invalid_estimate",
+                            message=f"{skill_id} declares a non-finite resource estimate",
+                            node_id=skill_id,
+                        )
+                    ]
+                )
             dependencies = sorted(
                 {
                     capability_provider[requirement]
@@ -160,22 +171,10 @@ class WorkflowCompiler:
 
         dag = WorkflowDAG(nodes=nodes)
         validation_goal = goal.model_copy(update={"deliverables": required_outputs})
-        issues = self.checker.validate(validation_goal, dag)
+        issues = self.checker.validate_structure(validation_goal, dag)
         if issues:
             raise StaticValidationError(issues)
 
-        total_cost = sum(node.expected_cost for node in nodes)
-        total_tokens = sum(node.expected_tokens for node in nodes)
-        layer_seconds = [
-            max((dag.node_map()[node_id].expected_seconds for node_id in layer), default=0.0)
-            for layer in dag.layers()
-        ]
-        expected_seconds = sum(layer_seconds)
-        qualities = [selected[node.skill_id].quality.minimum_score for node in nodes]
-        reliability = [selected[node.skill_id].historical_success for node in nodes]
-        predicted_quality = min(qualities, default=0.0)
-        predicted_reliability = min(reliability, default=0.0)
-        risk = max((node.risk for node in nodes), default=RiskLevel.LOW)
         workflow_payload = {
             "goal": goal.fingerprint,
             "variant": variant.value,
@@ -187,21 +186,16 @@ class WorkflowCompiler:
             variant=variant,
             workflow_id=workflow_id,
             dag=dag,
-            estimated_cost=round(total_cost, 8),
-            estimated_tokens=total_tokens,
-            estimated_seconds=round(expected_seconds, 3),
-            predicted_quality=round(predicted_quality, 4),
-            predicted_reliability=round(predicted_reliability, 4),
-            risk=risk,
+            **self.checker.estimate(dag).model_dump(),
             risks=[
                 f"{node.skill_id} has {node.risk.name.lower()} risk"
                 for node in nodes
                 if node.risk >= RiskLevel.MEDIUM
             ],
             rationale=[
-                f"variant={variant.value} uses {VARIANT_MODEL_TIERS[variant]} model tier",
-                f"bound {len(nodes)} verified skills for {len(required_outputs)} outputs",
-                f"static validation passed within ${goal.constraints.budget:.4f} budget",
+                f"variant={variant.value} assumes {VARIANT_MODEL_TIERS[variant]} model tier",
+                f"{len(nodes)} declared skills for {len(required_outputs)} outputs",
+                "based on capsule metadata only, without execution or artifact reuse",
             ],
         )
 
@@ -244,7 +238,7 @@ class WorkflowCompiler:
 
     @staticmethod
     def _shared_nodes(candidates: list[CandidateWorkflow]) -> set[str]:
-        if not candidates:
+        if len(candidates) < 2:
             return set()
         signatures: list[dict[str, str]] = []
         for candidate in candidates:
@@ -268,26 +262,6 @@ class WorkflowCompiler:
             for node_id in common
             if len({signature[node_id] for signature in signatures}) == 1
         }
-
-    @staticmethod
-    def _recommend(goal: GoalIR, candidates: list[CandidateWorkflow]) -> WorkflowVariant:
-        feasible = [
-            candidate
-            for candidate in candidates
-            if candidate.estimated_cost <= goal.constraints.budget
-            and candidate.estimated_tokens <= goal.constraints.token_budget
-            and candidate.estimated_seconds <= goal.constraints.deadline_seconds
-            and candidate.predicted_quality >= goal.quality.minimum_score
-            and candidate.risk <= goal.constraints.allowed_risk
-        ]
-        for preferred in (
-            WorkflowVariant.BALANCED,
-            WorkflowVariant.ECONOMY,
-            WorkflowVariant.QUALITY,
-        ):
-            if any(candidate.variant == preferred for candidate in feasible):
-                return preferred
-        return min(candidates, key=lambda item: item.estimated_cost).variant
 
     @staticmethod
     def _canonical(value: object) -> str:

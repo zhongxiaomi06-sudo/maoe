@@ -1,10 +1,22 @@
-"""Predefined benchmark task definitions."""
+"""Archived prompts for manual review only. They have no executable oracles."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 
-from benchmarks.metrics import TaskCategory
+
+class TaskCategory(StrEnum):
+    """Categories of benchmark tasks."""
+
+    CODE_GENERATION = "code_generation"
+    LOGIC_REASONING = "logic_reasoning"
+    DEBUGGING = "debugging"
+    REFACTORING = "refactoring"
+    DOCUMENTATION = "documentation"
+    TEST_WRITING = "test_writing"
+    ANALYSIS = "analysis"
+    PLANNING = "planning"
 
 
 @dataclass
@@ -15,7 +27,7 @@ class BenchmarkTask:
     category: TaskCategory
     id: str
     tags: list[str] = field(default_factory=list)
-    # Expected quality markers - strings the output should contain as a basic pass check
+    # Reading aids only. Matching these does not establish correctness.
     expected_markers: list[str] = field(default_factory=list)
     # Minimum acceptable subtask count
     min_subtasks: int = 1

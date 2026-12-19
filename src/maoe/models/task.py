@@ -11,12 +11,14 @@ class TaskStatus(StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    BLOCKED = "blocked"
     ESCALATED = "escalated"
 
 
 class SubTask(BaseModel):
-    id: str
-    description: str
+    id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    description: str = Field(min_length=1)
+    role: str = Field(default="worker", min_length=1, max_length=80)
     dependencies: list[str] = Field(default_factory=list)
     status: TaskStatus = TaskStatus.PENDING
     complexity_score: float | None = None
@@ -25,6 +27,9 @@ class SubTask(BaseModel):
     assigned_tier: str | None = None
     token_budget: int | None = None
     output: str | None = None
+    output_sha256: str | None = None
+    quality_score: float | None = None
+    blocked_by: list[str] = Field(default_factory=list)
     quality_pass: bool | None = None
     attempts: int = 0
     max_attempts: int = 3
@@ -52,15 +57,27 @@ class TaskGraph(BaseModel):
         self.adjacency[subtask.id] = list(subtask.dependencies)
 
     def get_execution_order(self) -> list[list[SubTask]]:
+        nodes = self.task.subtasks
+        if not 1 <= len(nodes) <= 64:
+            raise ValueError("invalid_node_count")
+        ids = {s.id for s in nodes}
+        if len(ids) != len(nodes):
+            raise ValueError("duplicate_id")
+        for node in nodes:
+            if not node.description.strip() or not node.role.strip():
+                raise ValueError("blank_description_or_role")
+            if len(set(node.dependencies)) != len(node.dependencies):
+                raise ValueError("duplicate_dependency")
+            if not ids.issuperset(node.dependencies):
+                raise ValueError("unknown_dependency")
         deps = {s.id: set(s.dependencies) for s in self.task.subtasks}
         remaining = {s.id for s in self.task.subtasks}
-        lookup = {s.id: s for s in self.task.subtasks}
         layers: list[list[SubTask]] = []
 
         while remaining:
-            ready = [lookup[n] for n in remaining if not deps[n]]
+            ready = [s for s in nodes if s.id in remaining and not deps[s.id]]
             if not ready:
-                msg = "Circular dependency detected in task graph"
+                msg = "dependency_cycle"
                 raise ValueError(msg)
             layers.append(ready)
             ready_ids = {s.id for s in ready}

@@ -1,0 +1,8 @@
+slot update_slots: id  0 | task 0 | new prompt, n_ctx_slot = 16384, n_keep = 4, task.n_tokens = 161
+[GIN] 2026/12/19 - 20:49:17 | 200 |   9.47182625s |       127.0.0.1 | POST     "/v1/chat/completions"
+slot update_slots: id  0 | task 8 | new prompt, n_ctx_slot = 16384, n_keep = 4, task.n_tokens = 13472
+[GIN] 2026/12/19 - 20:51:06 | 500 |         1m58s |       127.0.0.1 | POST     "/v1/chat/completions"
+slot update_slots: id  0 | task 27 | new prompt, n_ctx_slot = 16384, n_keep = 4, task.n_tokens = 161
+[GIN] 2026/12/19 - 20:51:27 | 200 |  1.482881583s |       127.0.0.1 | POST     "/v1/chat/completions"
+slot update_slots: id  0 | task 35 | new prompt, n_ctx_slot = 16384, n_keep = 4, task.n_tokens = 144
+[GIN] 2026/12/19 - 20:51:29 | 200 |  3.059883333s |       127.0.0.1 | POST     "/v1/chat/completions"

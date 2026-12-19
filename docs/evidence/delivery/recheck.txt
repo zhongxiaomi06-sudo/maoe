@@ -1,0 +1,2 @@
+QuickJS WASM 通过 5/5 个独立用例。
+QuickJS WASM 通过 4/4 个独立用例。

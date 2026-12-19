@@ -39,7 +39,7 @@ class EconomistReport:
 
 
 class TokenEconomist:
-    def __init__(self, global_budget: int = 100_000) -> None:
+    def __init__(self, global_budget: int = 32_000) -> None:
         self._global_budget = global_budget
         self._spent: dict[str, int] = {}
 
@@ -60,7 +60,7 @@ class TokenEconomist:
         for sid, complexity_val, tier in subtasks:
             share = weights[sid] / total_weight if total_weight > 0 else 1.0 / max(len(subtasks), 1)
             budget = int(self._global_budget * share)
-            budget = max(1000, min(budget, 64000))
+            budget = min(budget, 64000)
 
             cost = budget * TIER_BUDGET_SHARE.get(tier, 0.25) * 0.0001
 

@@ -1,0 +1,64 @@
+.venv/bin/pytest -q --cov=maoe --cov-report=term --tb=short
+........................................................................ [ 36%]
+........................................................................ [ 73%]
+....................................................                     [100%]
+================================ tests coverage ================================
+______________ coverage: platform darwin, python 3.12.13-final-0 _______________
+
+Name                                          Stmts   Miss  Cover
+-----------------------------------------------------------------
+src/maoe/__init__.py                              0      0   100%
+src/maoe/__main__.py                              2      2     0%
+src/maoe/benchmarks/__init__.py                  35      1    97%
+src/maoe/benchmarks/fixture.py                   69      3    96%
+src/maoe/benchmarks/local.py                     63      3    95%
+src/maoe/benchmarks/runner.py                    81      4    95%
+src/maoe/bootstrap/__init__.py                    2      0   100%
+src/maoe/bootstrap/loader.py                     68     11    84%
+src/maoe/compiler/__init__.py                     4      0   100%
+src/maoe/compiler/capability_graph.py            29      1    97%
+src/maoe/compiler/goal_ir.py                     25      4    84%
+src/maoe/compiler/type_checker.py                85      9    89%
+src/maoe/compiler/workflow_compiler.py          103      2    98%
+src/maoe/config/__init__.py                      32      2    94%
+src/maoe/config/settings.py                       2      2     0%
+src/maoe/economist/__init__.py                    2      0   100%
+src/maoe/economist/token_economist.py            48      0   100%
+src/maoe/evaluator/__init__.py                    2      0   100%
+src/maoe/evaluator/complexity_eval.py            19      0   100%
+src/maoe/experiments/__init__.py                  5      0   100%
+src/maoe/experiments/candidate_lab.py            55      2    96%
+src/maoe/experiments/early_stopper.py            45      6    87%
+src/maoe/experiments/evaluator.py                37      0   100%
+src/maoe/experiments/pareto_selector.py          35      1    97%
+src/maoe/llm/__init__.py                          2      0   100%
+src/maoe/llm/client.py                           83      2    98%
+src/maoe/llm/contracts.py                        31      0   100%
+src/maoe/main.py                                152     20    87%
+src/maoe/models/__init__.py                       7      0   100%
+src/maoe/models/capsule.py                      106      7    93%
+src/maoe/models/complexity.py                    17      0   100%
+src/maoe/models/routing.py                       28      0   100%
+src/maoe/models/task.py                          76      3    96%
+src/maoe/models/workflow.py                     184      3    98%
+src/maoe/orchestrator/__init__.py                 2      0   100%
+src/maoe/orchestrator/agent_orchestrator.py     277     26    91%
+src/maoe/orchestrator/budget.py                 102      4    96%
+src/maoe/orchestrator/orders.py                  45      2    96%
+src/maoe/orchestrator/scheduler.py               55      0   100%
+src/maoe/parser/__init__.py                       2      0   100%
+src/maoe/parser/task_parser.py                   44      1    98%
+src/maoe/quality/__init__.py                      2      0   100%
+src/maoe/quality/quality_gate.py                 44      0   100%
+src/maoe/registry/__init__.py                     2      0   100%
+src/maoe/registry/skill_registry.py             110     16    85%
+src/maoe/router/__init__.py                       2      0   100%
+src/maoe/router/model_router.py                  32      2    94%
+src/maoe/runtime/__init__.py                      3      0   100%
+src/maoe/runtime/journal.py                      97      2    98%
+src/maoe/runtime/redaction.py                    20      1    95%
+src/maoe/runtime/run_store.py                    91     14    85%
+src/maoe/runtime/state.py                        65      0   100%
+-----------------------------------------------------------------
+TOTAL                                          2529    156    94%
+196 passed in 6.45s

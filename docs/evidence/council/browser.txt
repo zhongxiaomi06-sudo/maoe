@@ -1,0 +1,3 @@
+{'width': 1440, 'height': 920} read-only replay + selection + cancellation: no POST
+offline replay: draft isolation, input length, rejection, adoption, reload, export privacy and stale-tab guard passed
+{'width': 390, 'height': 844} read-only replay + selection + cancellation: no POST

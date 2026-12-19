@@ -1,28 +1,44 @@
 from __future__ import annotations
 
-import json
 import uuid
 from dataclasses import dataclass
+from typing import Annotated
 
-from loguru import logger
+from pydantic import Field, StringConstraints, field_validator
 
 from maoe.llm import LLMClient
+from maoe.llm.contracts import StrictReply, messages
 from maoe.models.task import SubTask, Task
 
 DECOMPOSE_PROMPT = """Break the user request into concrete, actionable sub-tasks.
+Use one node for a simple answer. For complex goals, split independent work and add a
+final synthesis node that depends on the supporting outputs. Preserve the requested
+language and constraints in self-contained descriptions. Specify only text deliverables.
+Use 1 to {max_subtasks} nodes. IDs must be unique. List direct dependencies by exact ID.
+Return JSON like {{"subtasks":[{{"id":"a","description":"...","role":"writer",
+"dependencies":[]}}]}}."""
 
-Each sub-task must:
-1. Be self-contained and independently executable
-2. Have clear dependencies on other sub-tasks (use exact sub-task IDs)
-3. Be specific enough for a developer to implement
-4. Produce at most {max_subtasks} sub-tasks total — do NOT exceed this limit
+_NodeID = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
 
-Respond in JSON format:
-{{"subtasks": [
-  {{"id": "st-1", "description": "...", "dependencies": []}}
-]}}
 
-User request: {description}"""
+class _Node(StrictReply):
+    id: _NodeID
+    description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    role: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)] = (
+        "worker"
+    )
+    dependencies: list[_NodeID]
+
+    @field_validator("dependencies")
+    @classmethod
+    def unique_dependencies(cls, ids: list[str]) -> list[str]:
+        if len(ids) != len(set(ids)):
+            raise ValueError("duplicate_dependency")
+        return ids
+
+
+class _Plan(StrictReply):
+    subtasks: list[_Node] = Field(min_length=1)
 
 
 @dataclass
@@ -33,54 +49,27 @@ class ParseResult:
 
 
 class TaskParser:
-    def __init__(self, llm: LLMClient, model: str = "gpt-4o-mini") -> None:
+    def __init__(self, llm: LLMClient, model: str = "local") -> None:
         self._llm = llm
         self._model = model
 
     async def parse(self, description: str, max_subtasks: int = 8) -> ParseResult:
-        task_id = f"task-{uuid.uuid4().hex[:8]}"
-        task = Task(id=task_id, description=description)
-
-        subtasks = await self._decompose_with_llm(description, max_subtasks)
-        subtasks = subtasks[:max_subtasks]
-        for s in subtasks:
-            task.subtasks.append(s)
-
-        dep_count = sum(len(s.dependencies) for s in subtasks)
-        logger.info(
-            "Parsed task: {} subtasks, {} dependencies",
-            len(subtasks),
-            dep_count,
-        )
-        return ParseResult(task=task, subtask_count=len(subtasks), dependency_count=dep_count)
-
-    async def _decompose_with_llm(self, description: str, max_subtasks: int = 8) -> list[SubTask]:
-        prompt = DECOMPOSE_PROMPT.format(description=description, max_subtasks=max_subtasks)
-        resp = await self._llm.chat_json(
+        if not description.strip() or not 1 <= max_subtasks <= 64:
+            raise ValueError("invalid_planning_request")
+        schema = _Plan.model_json_schema()
+        schema["properties"]["subtasks"]["maxItems"] = max_subtasks
+        response = await self._llm.chat_json(
             model=self._model,
-            messages=[
-                {"role": "system", "content": "You are a precise task decomposition engine."},
-                {"role": "user", "content": prompt},
-            ],
+            messages=messages(
+                "You are a precise task decomposition engine. Return only the plan.",
+                DECOMPOSE_PROMPT.format(max_subtasks=max_subtasks),
+                description=description,
+            ),
+            response_format=schema,
         )
-
-        try:
-            data = json.loads(resp.content)
-        except json.JSONDecodeError as e:
-            logger.warning("Failed to parse LLM response as JSON: {}", e)
-            return [SubTask(id="st-1", description=description)]
-
-        results: list[SubTask] = []
-        for item in data.get("subtasks", []):
-            results.append(
-                SubTask(
-                    id=item.get("id", f"st-{len(results) + 1}"),
-                    description=item.get("description", ""),
-                    dependencies=item.get("dependencies", []),
-                )
-            )
-
-        if not results:
-            results.append(SubTask(id="st-1", description=description))
-
-        return results
+        plan = _Plan.parse(response.content)
+        if len(plan.subtasks) > max_subtasks:
+            raise ValueError("too_many_subtasks")
+        nodes = [SubTask(**node.model_dump()) for node in plan.subtasks]
+        task = Task(id=f"task-{uuid.uuid4().hex[:8]}", description=description, subtasks=nodes)
+        return ParseResult(task, len(nodes), sum(len(node.dependencies) for node in nodes))

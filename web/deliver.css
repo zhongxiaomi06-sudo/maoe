@@ -1,0 +1,40 @@
+article.delivery{padding-top:36px;max-width:790px}
+.delivery .explain{font-size:14px;margin:14px 0 24px}
+.delivery .meetingTitle{margin-bottom:16px}
+.deliveryBox{padding:18px 20px 16px;border-radius:15px;border:1px solid #cedcd7;box-shadow:0 3px 10px #18393306}
+.deliveryBox:focus-within{border-color:#5e9a91;box-shadow:0 0 0 3px #1574620d}
+.deliveryBox label{margin:0;color:#21665b;font-weight:600;font-size:13px}
+.deliveryBox textarea{font-size:16px;line-height:1.8;margin:9px 0;padding:0;border:0;outline:0;min-height:112px}
+.workOptions,.railHeading,.workFeedback{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.workOptions{border-top:1px solid var(--border);padding-top:13px}
+.workOptions select{font:inherit;background:#f3f7f6;padding:9px;border:0;border-radius:8px;max-width:100%}
+.checkline{display:flex;gap:5px 18px;align-items:center;flex-wrap:wrap;margin:15px 0}
+.checkline label,.contextList label{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--sub);margin:0;cursor:pointer}
+.checkline input,.contextList input{width:15px;height:15px;margin:0;accent-color:var(--accent);flex:none}
+.contextList{margin-top:15px;padding:10px 0 17px;border-bottom:1px solid var(--border)}
+.contextList label{align-items:flex-start;margin:14px 0}
+.contextList input{margin-top:3px}
+.contextList summary{font-size:14px}
+.contextList span,.contextList small,.deliveryTrace small{display:block;overflow-wrap:anywhere;white-space:pre-wrap}
+.sampleTasks{margin:27px 0 16px}
+.sampleTasks .option{padding:14px 6px;border-bottom:1px solid #eef2f0;border-radius:0}
+.sampleTasks .option>.icon,.deliveryRail .option>.icon{align-self:flex-start;margin-top:2px}
+.sampleTasks .option small{font-size:13px;color:var(--sub)}
+.deliveryRail h3{font-size:15px;margin:0 0 16px}
+.deliveryRail .access{margin:13px 0}
+.deliveryRail .tiny{margin:12px 0;line-height:1.85}
+.deliveryRail .railHeading{border-top:1px solid var(--border);margin:22px 0 8px;padding-top:21px}
+.railHeading h3{margin:0}
+.deliveryRail .option{padding-block:11px}
+.selectedRun{background:var(--wash);color:var(--green)}
+.stepLine{display:flex;align-items:center;gap:10px;margin:13px 0;font-size:13px}
+.stepLine small{display:block;margin-top:3px;overflow-wrap:anywhere}
+.stepLine>small{margin-left:auto;white-space:nowrap}
+.stepNo{display:grid;place-items:center;flex:none;color:var(--accent);background:var(--wash);width:25px;height:25px;border-radius:50%}
+.fileView{font:14px/1.8 var(--mono);background:#f6f8f7;white-space:pre-wrap;overflow-wrap:anywhere;padding:18px;border-radius:12px;max-height:420px;overflow:auto}
+.workFeedback{justify-content:flex-start;color:var(--sub);font-size:13px}
+.workFeedback button{font-size:13px;padding:5px 10px}
+.deliveryTrace summary{font-size:14px}
+.delivery .subject{white-space:pre-wrap}
+.notes .entry .row{gap:18px;margin-top:11px}
+@media(max-width:800px){article.delivery{padding-top:22px}.deliveryBox{padding:14px}.workOptions select{font-size:13px;max-width:52%}.workOptions .primary{padding:7px 9px}.delivery .actions{gap:8px}.delivery .actions button{font-size:13px;padding:7px 10px}}

@@ -1,62 +1,44 @@
 from __future__ import annotations
 
-import json
-
-from loguru import logger
+from pydantic import Field
 
 from maoe.llm import LLMClient
+from maoe.llm.contracts import Score, StrictReply, messages
 from maoe.models.complexity import ComplexityLevel, ComplexityScore
 
 COMPLEXITY_PROMPT = """Analyze the complexity of this sub-task.
+Level 1=trivial, 2=simple, 3=moderate, 4=complex, 5=critical.
+Consider scope, difficulty, dependencies and domain knowledge.
+Return JSON with integer level, numeric score from 0 to 1, a short reasoning string
+and optional factors mapping factor names to scores from 0 to 1."""
 
-Respond in JSON format:
-{{"level": 1-5, "score": 0.0-1.0, "reasoning": "...",
-  "factors": {{"scope": 0.0-1.0, "difficulty": 0.0-1.0,
-               "dependencies": 0.0-1.0, "domain_knowledge": 0.0-1.0}}}}
 
-Rules: level 1=trivial, 2=simple, 3=moderate, 4=complex, 5=critical.
-Consider: scope, difficulty, dependencies, domain knowledge.
-
-Sub-task: {description}"""
+class _Complexity(StrictReply):
+    level: int = Field(ge=1, le=5)
+    score: Score
+    reasoning: str = ""
+    factors: dict[str, Score] = Field(default_factory=dict)
 
 
 class ComplexityEval:
-    def __init__(self, llm: LLMClient, model: str = "gpt-4o-mini") -> None:
+    def __init__(self, llm: LLMClient, model: str = "local") -> None:
         self._llm = llm
         self._model = model
 
     async def evaluate(self, description: str) -> ComplexityScore:
-        return await self._evaluate_with_llm(description)
-
-    async def _evaluate_with_llm(self, description: str) -> ComplexityScore:
-        prompt = COMPLEXITY_PROMPT.format(description=description)
-        resp = await self._llm.chat_json(
+        response = await self._llm.chat_json(
             model=self._model,
-            messages=[
-                {"role": "system", "content": "You are a complexity analysis engine."},
-                {"role": "user", "content": prompt},
-            ],
+            messages=messages(
+                "You are a complexity analysis engine. Classify the task without executing it.",
+                COMPLEXITY_PROMPT,
+                description=description,
+            ),
+            response_format=_Complexity.model_json_schema(),
         )
-
-        try:
-            data = json.loads(resp.content)
-        except json.JSONDecodeError:
-            logger.warning("Failed to parse complexity JSON, using defaults")
-            return ComplexityScore(
-                level=ComplexityLevel.MODERATE,
-                score=0.5,
-                reasoning="Fallback: could not parse LLM response",
-            )
-
-        level_val = data.get("level", 3)
-        if isinstance(level_val, int) and 1 <= level_val <= 5:
-            level = ComplexityLevel(level_val)
-        else:
-            level = ComplexityLevel.MODERATE
-
+        data = _Complexity.parse(response.content)
         return ComplexityScore(
-            level=level,
-            score=min(1.0, max(0.0, data.get("score", 0.5))),
-            reasoning=data.get("reasoning", ""),
-            factors=data.get("factors", {}),
+            level=ComplexityLevel(data.level),
+            score=data.score,
+            reasoning=data.reasoning,
+            factors=data.factors,
         )

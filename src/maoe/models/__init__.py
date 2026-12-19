@@ -28,7 +28,7 @@ from maoe.models.workflow import (
     WorkflowVariant,
 )
 
-__all__ = [
+__all__ += [
     "CandidateWorkflow",
     "CapabilityGraph",
     "CertificationLevel",

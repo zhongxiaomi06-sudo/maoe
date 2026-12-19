@@ -1,0 +1,225 @@
+{
+  "sha256": "eda03937d1e8ebe048a2702624b95997fd970e9df67ca19b272240cbeb5afb3e",
+  "payload": {
+    "version": 1,
+    "run_id": "run-9c88da153e7b46c3b3081d913831293f",
+    "goal": "orders",
+    "config": {
+      "strategy": "ready",
+      "max_concurrent": 4,
+      "max_attempts": 3,
+      "token_budget": 32000,
+      "call_budget": 64,
+      "deadline_seconds": 300.0,
+      "timeout_seconds": 90.0,
+      "context_bytes": 16384,
+      "max_output_tokens": 1024,
+      "model": null,
+      "strong_model": null,
+      "quality_model": null,
+      "port": 11434,
+      "force_tier": null,
+      "enable_quality_gate": true,
+      "enable_escalation": true,
+      "minimum_score": 0.7
+    },
+    "backend": "orders",
+    "source": "[\n  {\"id\": \"A1\", \"channel\": \"online\", \"cents\": 1299},\n  {\"id\": \"B2\", \"channel\": \"store\", \"cents\": 880},\n  {\"id\": \"C3\", \"channel\": \"online\", \"cents\": -299},\n  {\"id\": \"D4\", \"channel\": \"store\", \"cents\": 120}\n]\n",
+    "status": "completed",
+    "error": null,
+    "nodes": [
+      {
+        "id": "validate",
+        "description": "Validate unique transaction IDs",
+        "role": "validator",
+        "dependencies": [],
+        "status": "completed",
+        "complexity_score": null,
+        "complexity_level": null,
+        "assigned_model": null,
+        "assigned_tier": null,
+        "token_budget": null,
+        "output": "[{\"id\":\"A1\",\"channel\":\"online\",\"cents\":1299},{\"id\":\"B2\",\"channel\":\"store\",\"cents\":880},{\"id\":\"C3\",\"channel\":\"online\",\"cents\":-299},{\"id\":\"D4\",\"channel\":\"store\",\"cents\":120}]",
+        "output_sha256": "65e49a4dda1f0780e8e8347bcde710031930212c81dade7fdf9ca9330c5bcaeb",
+        "quality_score": null,
+        "blocked_by": [],
+        "quality_pass": true,
+        "attempts": 1,
+        "max_attempts": 3,
+        "error": null,
+        "escalation_count": 0
+      },
+      {
+        "id": "total",
+        "description": "Sum signed cents",
+        "role": "accountant",
+        "dependencies": [
+          "validate"
+        ],
+        "status": "completed",
+        "complexity_score": null,
+        "complexity_level": null,
+        "assigned_model": null,
+        "assigned_tier": null,
+        "token_budget": null,
+        "output": "{\"count\": 4, \"cents\": 2000}",
+        "output_sha256": "b6bb2a85489e4786661bca7f9dbba9ddbff1faa9e440d4a67d707467acff667a",
+        "quality_score": null,
+        "blocked_by": [],
+        "quality_pass": null,
+        "attempts": 1,
+        "max_attempts": 3,
+        "error": null,
+        "escalation_count": 0
+      },
+      {
+        "id": "groups",
+        "description": "Aggregate by channel",
+        "role": "analyst",
+        "dependencies": [
+          "validate"
+        ],
+        "status": "completed",
+        "complexity_score": null,
+        "complexity_level": null,
+        "assigned_model": null,
+        "assigned_tier": null,
+        "token_budget": null,
+        "output": "{\"online\": [2, 1000], \"store\": [2, 1000]}",
+        "output_sha256": "ad3a20d0c56d1e86822ee68381e3728fe6922a0145c3cf15010c33058c8c509a",
+        "quality_score": null,
+        "blocked_by": [],
+        "quality_pass": null,
+        "attempts": 1,
+        "max_attempts": 3,
+        "error": null,
+        "escalation_count": 0
+      },
+      {
+        "id": "report",
+        "description": "Reconcile totals and publish",
+        "role": "reviewer",
+        "dependencies": [
+          "total",
+          "groups"
+        ],
+        "status": "completed",
+        "complexity_score": null,
+        "complexity_level": null,
+        "assigned_model": null,
+        "assigned_tier": null,
+        "token_budget": null,
+        "output": "# 订单对账\n\n| 渠道 | 笔数 | 净额（分） |\n|---|---:|---:|\n| online | 2 | 1000 |\n| store | 2 | 1000 |\n| **合计** | 4 | 2000 |\n",
+        "output_sha256": "6a7ad6f4cfc97616bf5aa325354cab4ec535889dbfdadaf7a6d7ffcfdaa616e9",
+        "quality_score": null,
+        "blocked_by": [],
+        "quality_pass": true,
+        "attempts": 1,
+        "max_attempts": 3,
+        "error": null,
+        "escalation_count": 0
+      }
+    ],
+    "calls": 0,
+    "tokens": 0,
+    "cost": 0.0,
+    "usage_known": true,
+    "overrun": false,
+    "reserved": 0,
+    "elapsed": 0.010466916835866868,
+    "events": [
+      {
+        "sequence": 1,
+        "type": "planned",
+        "elapsed_seconds": 0.0005548748886212707,
+        "node_ids": [
+          "validate",
+          "total",
+          "groups",
+          "report"
+        ]
+      },
+      {
+        "sequence": 2,
+        "type": "node_started",
+        "elapsed_seconds": 0.0012742499820888042,
+        "node_id": "validate",
+        "depth": 3
+      },
+      {
+        "sequence": 3,
+        "type": "node_finished",
+        "elapsed_seconds": 0.002448124927468598,
+        "node_id": "validate",
+        "status": "completed",
+        "error": null,
+        "sha256": "65e49a4dda1f0780e8e8347bcde710031930212c81dade7fdf9ca9330c5bcaeb"
+      },
+      {
+        "sequence": 4,
+        "type": "node_started",
+        "elapsed_seconds": 0.002953916904516518,
+        "node_id": "total",
+        "depth": 2
+      },
+      {
+        "sequence": 5,
+        "type": "node_finished",
+        "elapsed_seconds": 0.004717957926914096,
+        "node_id": "total",
+        "status": "completed",
+        "error": null,
+        "sha256": "b6bb2a85489e4786661bca7f9dbba9ddbff1faa9e440d4a67d707467acff667a"
+      },
+      {
+        "sequence": 6,
+        "type": "paused",
+        "elapsed_seconds": 0.00560137489810586,
+        "error": null
+      },
+      {
+        "sequence": 7,
+        "type": "resumed",
+        "elapsed_seconds": 0.005646041827276349
+      },
+      {
+        "sequence": 8,
+        "type": "node_started",
+        "elapsed_seconds": 0.0064574588323011994,
+        "node_id": "groups",
+        "depth": 2
+      },
+      {
+        "sequence": 9,
+        "type": "node_finished",
+        "elapsed_seconds": 0.008226666832342744,
+        "node_id": "groups",
+        "status": "completed",
+        "error": null,
+        "sha256": "ad3a20d0c56d1e86822ee68381e3728fe6922a0145c3cf15010c33058c8c509a"
+      },
+      {
+        "sequence": 10,
+        "type": "node_started",
+        "elapsed_seconds": 0.008764708880335093,
+        "node_id": "report",
+        "depth": 1
+      },
+      {
+        "sequence": 11,
+        "type": "node_finished",
+        "elapsed_seconds": 0.009645833866670728,
+        "node_id": "report",
+        "status": "completed",
+        "error": null,
+        "sha256": "6a7ad6f4cfc97616bf5aa325354cab4ec535889dbfdadaf7a6d7ffcfdaa616e9"
+      },
+      {
+        "sequence": 12,
+        "type": "completed",
+        "elapsed_seconds": 0.010466916835866868,
+        "error": null
+      }
+    ]
+  }
+}

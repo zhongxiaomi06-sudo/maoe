@@ -23,3 +23,12 @@ benchmarks/results/
 
 # OS
 .DS_Store
+
+dist/
+build/
+*.log
+*.tmp
+
+# Local redaction list and original personalized capture
+/.maoe/private-names.txt
+/docs/evidence/workspace/overview.png

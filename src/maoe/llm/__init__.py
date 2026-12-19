@@ -1,3 +1,3 @@
-from maoe.llm.client import LLMClient, LLMResponse, estimate_cost
+from maoe.llm.client import LLMClient, LLMResponse, LocalModelError
 
-__all__ = ["LLMClient", "estimate_cost", "LLMResponse"]
+__all__ = ["LLMClient", "LLMResponse", "LocalModelError"]

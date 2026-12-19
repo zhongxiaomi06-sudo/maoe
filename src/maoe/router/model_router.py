@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from loguru import logger
-
 from maoe.models.complexity import ComplexityLevel
 from maoe.models.routing import (
     DEFAULT_MODELS,
@@ -33,7 +31,7 @@ def _next_tier(current: ModelTier) -> ModelTier | None:
 
 class ModelRouter:
     def __init__(self, models: list[ModelCapability] | None = None) -> None:
-        self._models = models or DEFAULT_MODELS
+        self._models = DEFAULT_MODELS if models is None else models
         self._model_by_tier: dict[ModelTier, ModelCapability] = {
             m.tier: m for m in self._models
         }
@@ -47,19 +45,13 @@ class ModelRouter:
         force_tier: ModelTier | None = None,
     ) -> RoutingDecision:
         tier = force_tier or COMPLEXITY_TO_TIER.get(complexity_level, ModelTier.BALANCED)
-        model_cap = self._model_by_tier.get(tier, self._model_by_tier[ModelTier.BALANCED])
+        if tier not in self._model_by_tier:
+            raise ValueError("unavailable_model_tier")
+        model_cap = self._model_by_tier[tier]
 
         cost = (
             (estimated_input / 1000 * model_cap.cost_per_1k_input)
             + (estimated_output / 1000 * model_cap.cost_per_1k_output)
-        )
-
-        logger.debug(
-            "Routed {} -> {} (tier={}, est_cost=${:.6f})",
-            subtask_id,
-            model_cap.name,
-            tier,
-            cost,
         )
 
         return RoutingDecision(

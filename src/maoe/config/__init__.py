@@ -1,35 +1,43 @@
+"""Immutable run settings. No environment, credentials or dotenv lookup."""
+
 from __future__ import annotations
 
-from pydantic_settings import BaseSettings, SettingsConfigDict
+import re
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from maoe.models.routing import ModelTier
 
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_prefix="MAOE_",
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
+class RunConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    api_base_url: str = "https://api.openai-next.com/v1"
-    api_key: str = ""
+    strategy: Literal["serial", "ready", "critical"] = "ready"
+    max_concurrent: int = Field(4, ge=1, le=32)
+    max_attempts: int = Field(3, ge=1, le=8)
+    token_budget: int = Field(32_000, ge=0)
+    call_budget: int = Field(64, ge=0, le=512)
+    deadline_seconds: float = Field(300, gt=0)
+    timeout_seconds: float = Field(90, gt=0)
+    context_bytes: int = Field(16_384, ge=1, le=262_144)
+    max_output_tokens: int = Field(1024, ge=1, le=8192)
+    model: str | None = Field(None, min_length=1, max_length=128)
+    strong_model: str | None = Field(None, min_length=1, max_length=128)
+    quality_model: str | None = Field(None, min_length=1, max_length=128)
+    port: int = Field(11434, ge=1, le=65535)
+    force_tier: ModelTier | None = None
+    enable_quality_gate: bool = True
+    enable_escalation: bool = True
+    minimum_score: float = Field(0.7, ge=0, le=1)
 
-    default_model: str = "gpt-4o-mini"
-    max_concurrent_tasks: int = 5
-    default_token_budget: int = 32000
-    max_attempts_per_task: int = 3
-    quality_check_model: str = "gpt-4o-mini"
-
-    log_level: str = "INFO"
-    log_format: str = "{time:HH:mm:ss} | {level:<7} | {message}"
-
-    def model_config_dict(self) -> dict:
-        return {
-            "fast": {"model": "gpt-4o-mini", "max_tokens": 16384},
-            "balanced": {"model": "gpt-4o", "max_tokens": 32768},
-            "powerful": {"model": "gpt-5", "max_tokens": 65536},
-            "critical": {"model": "gpt-5.5", "max_tokens": 131072},
-        }
-
-
-settings = Settings()
+    @model_validator(mode="after")
+    def validate_models(self) -> RunConfig:
+        for label in (self.model, self.quality_model, self.strong_model):
+            if label and (
+                label.startswith("sk-") or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*", label)
+            ):
+                raise ValueError("invalid model name")
+        if self.strong_model and not self.model:
+            raise ValueError("strong_model requires a primary local model")
+        return self

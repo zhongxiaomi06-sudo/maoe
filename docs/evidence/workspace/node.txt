@@ -1,0 +1,32 @@
+✔ only verified loopback, pinned model, plain messages, bounded generation (4.925834ms)
+✔ reject role injection, metadata, non-text and oversize input before networking (0.985208ms)
+✔ discussion and independent review have distinct roles and limits (4.169791ms)
+✔ draft and plan use strict Ollama schemas and return JSON text (1.619083ms)
+✔ reject malformed drafts and lists before rendering, even with constrained decoding (4.6695ms)
+✔ no prompt sent when cloud status, digest or inventory cannot be verified (1.1125ms)
+✔ reject redirects, invalid metering, partial, oversized or tool responses (1.867458ms)
+✔ one active request, shared deadline and release after timeout (0.611583ms)
+✔ all replies must include evidence, uncertainty, owner and action (5.59175ms)
+✔ review precedes edit; output remains pending and other projects stay private (1.934792ms)
+✔ private hand edits and rejected proposals do not enter later prompts (0.740708ms)
+✔ failed second call cannot publish or modify the original (0.855958ms)
+✔ finished text is independently checked; assessment does not rewrite it (1.168875ms)
+✔ dsh | fixed routes, no local inference by default, releases port (57.390958ms)
+✔ dsh | chat validates origin, size and roles, redacts errors (12.260958ms)
+未找到可用的 DeepSeek Harness，已降级为 Node.js 本机服务。
+✔ node | fixed routes, no local inference by default, releases port (7.439917ms)
+未找到可用的 DeepSeek Harness，已降级为 Node.js 本机服务。
+✔ node | chat validates origin, size and roles, redacts errors (8.233084ms)
+✔ both formats keep the entire latest version, history, and reference names only (6.757042ms)
+✔ checklist has editable controls, and markdown retains completion state (0.919917ms)
+✔ both exports suppress absent sections (0.225416ms)
+✔ initial idea appears once and the undated demo has no epoch timestamp (0.155334ms)
+✔ markup and resource references cannot escape text, print script is static (1.524458ms)
+ℹ tests 22
+ℹ suites 0
+ℹ pass 22
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 188.99525

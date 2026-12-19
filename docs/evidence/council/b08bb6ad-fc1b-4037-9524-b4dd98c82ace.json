@@ -1,0 +1,98 @@
+{
+  "when": "2026-12-19T11:27:34.425Z",
+  "host": {
+    "host": "dsh",
+    "version": "0.1.1-rc.2",
+    "local": false,
+    "council": true
+  },
+  "profiles": [
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "via": "火山方舟 · DSH pi-ai",
+      "provider": "ark",
+      "model": "deepseek-v4-1-flash-261017",
+      "ready": true
+    },
+    {
+      "id": "kimi",
+      "name": "Kimi",
+      "via": "Kimi Code CLI · OAuth",
+      "provider": "maoe-kimi",
+      "model": "kimi-code/k3.1-pro",
+      "ready": true
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "via": "Codex CLI · ChatGPT",
+      "provider": "maoe-codex",
+      "model": "gpt-6.3-astra",
+      "ready": true
+    }
+  ],
+  "input": {
+    "text": "我们试用了两种工作方式。甲组 10 人中 8 人按时交稿，乙组 20 人中 14 人按时交稿。所以乙组更高效，应该立即让所有人改用乙组的做法。",
+    "request": "核对这个判断，保留原始数字。区分按时人数、按时率与效率，给出一个可以采取的下一步。"
+  },
+  "complete": {
+    "event": "complete",
+    "run": "b08bb6ad-fc1b-4037-9524-b4dd98c82ace",
+    "lead": {
+      "id": "deepseek",
+      "why": "以要求和证据核对为主，让 DeepSeek 在交叉检查后执笔。"
+    },
+    "elapsed": 1635,
+    "sent": 3,
+    "status": "incomplete",
+    "changed": false,
+    "rows": [
+      {
+        "id": "deepseek",
+        "phase": "blind",
+        "sequence": 1,
+        "reads": [],
+        "provider": "ark",
+        "model": "deepseek-v4-1-flash-261017",
+        "responseModel": null,
+        "childId": "3091e166-ebcd-4db4-973f-3f3703c51063",
+        "input": 284,
+        "output": 46,
+        "ms": 1180,
+        "text": "判断：不能推出乙组更高效。依据：甲组按时率8/10，乙组14/20，甲组更高；且样本小，未证效率。下一步：统一计量口径并扩大样本。",
+        "code": null
+      },
+      {
+        "id": "kimi",
+        "phase": "blind",
+        "sequence": 2,
+        "reads": [],
+        "provider": "maoe-kimi",
+        "model": "kimi-code/k3.1-pro",
+        "responseModel": null,
+        "childId": "15ea86b4-b4b7-4e5e-ad98-7f2cc32d64e4",
+        "input": null,
+        "output": null,
+        "ms": 1634,
+        "text": null,
+        "code": "PROTOCOL"
+      },
+      {
+        "id": "codex",
+        "phase": "blind",
+        "sequence": 3,
+        "reads": [],
+        "provider": "maoe-codex",
+        "model": "gpt-6.3-astra",
+        "responseModel": null,
+        "childId": "4b7501f8-d542-4510-a263-1326817a7f99",
+        "input": null,
+        "output": null,
+        "ms": 164,
+        "text": null,
+        "code": "PROTOCOL"
+      }
+    ]
+  }
+}

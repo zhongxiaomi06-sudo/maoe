@@ -1,3 +1,3 @@
-from maoe.config import settings
+from maoe.config import RunConfig
 
-__all__ = ["settings"]
+__all__ = ["RunConfig"]

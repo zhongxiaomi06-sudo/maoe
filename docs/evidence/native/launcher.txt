@@ -1,0 +1,10 @@
+正在启动 DeepSeek Harness … 已连接本机 Qwen
+Verified signed launch, owner and MAOE plugin {
+  host: 'dsh',
+  native: true,
+  version: '0.3.0-rc.4',
+  council: true,
+  delivery: true,
+  local: true
+}
+Local Qwen verified 11 + 12 = 23 111 tokens 5570 ms

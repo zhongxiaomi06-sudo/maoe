@@ -1,0 +1,133 @@
+{
+  "mode": "live",
+  "host": {
+    "host": "dsh",
+    "native": true,
+    "version": "0.3.0-rc.4",
+    "council": true,
+    "delivery": true,
+    "local": false
+  },
+  "request": {
+    "text": "甲方案测试了 40 次，成功 32 次。乙方案测试了 20 次，成功 18 次。甲的成功次数更多，因此甲的成功率更高，应立刻淘汰乙。",
+    "request": "核对原始数据和结论，说明证据局限，给出下一步。请保留原始次数。"
+  },
+  "run": {
+    "event": "complete",
+    "run": "3ef53ba5-d4ea-49aa-b778-d9f3e3ce9d72",
+    "lead": {
+      "id": "deepseek",
+      "why": "以要求和证据核对为主，让 DeepSeek 在交叉检查后执笔。"
+    },
+    "elapsed": 26013,
+    "sent": 6,
+    "status": "complete",
+    "changed": true,
+    "rows": [
+      {
+        "id": "deepseek",
+        "phase": "blind",
+        "sequence": 1,
+        "reads": [],
+        "provider": "maoe-ark",
+        "model": "deepseek-v4-1-flash-261017",
+        "responseModel": null,
+        "childId": null,
+        "input": 180,
+        "output": 47,
+        "ms": 1248,
+        "text": "判断：不能推出甲成功率更高并淘汰乙。依据：甲32/40为80%，乙18/20为90%；甲仅成功次数多。局限：样本小。下一步：补测并作统计比较。",
+        "code": null
+      },
+      {
+        "id": "kimi",
+        "phase": "blind",
+        "sequence": 2,
+        "reads": [],
+        "provider": "maoe-kimi",
+        "model": "kimi-code/k3.1-pro",
+        "responseModel": "k3.1-pro",
+        "childId": null,
+        "input": 479,
+        "output": 218,
+        "ms": 10338,
+        "text": "结论不成立：甲40次成功32次，成功率80%；乙20次成功18次，为90%，次数多不等于率高。样本少且不等，不能据此淘汰；应统一测试场景、扩大样本并检验差异。",
+        "code": null
+      },
+      {
+        "id": "codex",
+        "phase": "blind",
+        "sequence": 3,
+        "reads": [],
+        "provider": "maoe-codex",
+        "model": "gpt-6.1-terra",
+        "responseModel": null,
+        "childId": null,
+        "input": 7959,
+        "output": 55,
+        "ms": 11482,
+        "text": "判断：不能据此淘汰乙。依据：甲32/40＝80%，乙18/20＝90%；次数不同，且测试条件与样本不确定性未知。下一步统一条件，扩大样本复测。",
+        "code": null
+      },
+      {
+        "id": "kimi",
+        "phase": "challenge",
+        "sequence": 4,
+        "reads": [
+          1,
+          2,
+          3
+        ],
+        "provider": "maoe-kimi",
+        "model": "kimi-code/k3.1-pro",
+        "responseModel": "k3.1-pro",
+        "childId": null,
+        "input": 645,
+        "output": 242,
+        "ms": 10352,
+        "text": "DeepSeek称“样本小”，但遗漏测试条件：若甲在严苛场景、乙在宽松场景，补测后仍为80%与90%，也不能直接归因方案优劣；其判断须以同条件随机比较为前提。原始数据保留：甲40次成功32次，乙20次成功18次。",
+        "code": null
+      },
+      {
+        "id": "codex",
+        "phase": "challenge",
+        "sequence": 5,
+        "reads": [
+          1,
+          2,
+          3
+        ],
+        "provider": "maoe-codex",
+        "model": "gpt-6.1-terra",
+        "responseModel": null,
+        "childId": null,
+        "input": 8151,
+        "output": 60,
+        "ms": 12822,
+        "text": "Kimi称“样本少且不等”，但测试条件是否一致也未说明：若甲乙使用不同难度任务，成功率便不可直接比较。应保留甲32/40、乙18/20，在统一条件下补测比较。",
+        "code": null
+      },
+      {
+        "id": "deepseek",
+        "phase": "revision",
+        "sequence": 6,
+        "reads": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "provider": "maoe-ark",
+        "model": "deepseek-v4-1-flash-261017",
+        "responseModel": null,
+        "childId": null,
+        "input": 488,
+        "output": 106,
+        "ms": 1708,
+        "text": "甲方案测试40次、成功32次（80%），乙方案测试20次、成功18次（90%）；甲仅成功次数更多，不能据此认定甲成功率更高或淘汰乙。原始材料未说明两方案测试条件是否一致、抽样是否随机，且样本量较小，故上述比较仅为条件性结论：仅当测试条件相同时，才可按成功率比较。下一步应统一测试场景与难度、采用随机分配、扩大样本复测，并作统计比较后再决策。",
+        "code": null
+      }
+    ]
+  }
+}

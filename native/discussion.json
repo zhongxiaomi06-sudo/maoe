@@ -1,0 +1,56 @@
+[
+  {
+    "insert": [
+      {
+        "id": "maoe-discussion",
+        "name": "@deepseek-ai/dsh-agent-preset",
+        "config": {
+          "id": "maoe",
+          "order": 1,
+          "plugins": [
+            {
+              "id": "persona",
+              "name": "@deepseek-ai/dsh-persona",
+              "config": {
+                "prefix": "你是 MAOE 的讨论助手，当前模型为 {{model}}。根据对话帮用户整理需求，说明已知事实和待验证假设。缺少决定性信息时，每次只问一个问题。简明直接，沿用用户的语言。这个模式只做讨论，不访问文件、不使用工具，也不要声称已经执行或交付。",
+                "complete": true,
+                "includeRuntimeContext": false
+              }
+            },
+            {
+              "id": "tool-registry-native",
+              "name": "@deepseek-ai/dsh-tool-registry-native",
+              "config": {
+                "allow": []
+              }
+            },
+            {
+              "id": "compaction",
+              "name": "cordis:group",
+              "group": true,
+              "isolate": {
+                "compaction": true
+              },
+              "config": [
+                {
+                  "id": "compaction-basic",
+                  "name": "@deepseek-ai/dsh-compaction-basic"
+                },
+                {
+                  "id": "command-compact",
+                  "name": "@deepseek-ai/dsh-command-compact"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "id": "agent-preset-registry",
+    "config": {
+      "default": "maoe"
+    }
+  }
+]

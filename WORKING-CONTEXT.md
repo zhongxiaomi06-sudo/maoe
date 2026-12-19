@@ -1,20 +1,16 @@
-# WORKING-CONTEXT
+# MAOE working context
 
-## Current state
+- Start with [006 official Web and login](docs/native.md). DSH Skills, Jobs and Storage handle bounded deliverables. Confirmed requests can incur charges. Do not replay unresolved provider calls.
+- The official DSH Web CLI hosts MAOE at /maoe/ as an authenticated Cordis plugin. The old 005 host is for regression only. Keep credentials, unrelated personal memories and operational data out of Git.
 
-- Core execution path exists in `src/maoe`.
-- Result serialization and usage accounting are being tightened.
-- Bootstrap files and manifest skeleton are now present.
+- Historical workspace 004 used the installed DSH runtime and three opt-in cloud providers. Read [council operations](docs/council.md) before running any live integration check. Browser replay and default test commands are offline.
+- Workspace 003 local discussion still uses one Qwen model or rules.
 
-## Open gaps
+## Python CLI 0.2
 
-- Skill registry implementation.
-- Workflow compiler and candidate laboratory.
-- Deterministic benchmark harness.
-- Rich load trace persistence.
-
-## Next delivery target
-
-- Make the current engine produce real usage/cost data.
-- Keep the CLI usable through JSON output.
-- Expand the bootstrap layer without breaking current tests.
+- Task execution lives in src/maoe/orchestrator and runtime/journal.py.
+- Metadata compilation lives in compiler, registry and experiments.
+- Offline and opt-in local trials live in src/maoe/benchmarks.
+- The execution journal and the legacy planning store use separate schemas.
+- No arbitrary shell adapter, paid provider, cross-run cache or production connector is enabled.
+- Re-run the locked tests and refer to docs/validation.md for measured evidence.

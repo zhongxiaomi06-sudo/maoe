@@ -28,16 +28,6 @@ def test_engine_result_model() -> None:
 
 
 class _FakeLLMClient:
-    def __init__(self) -> None:
-        self._input_tokens = 0
-        self._output_tokens = 0
-        self._cost = 0.0
-
-    def _record(self, input_tokens: int, output_tokens: int, cost: float) -> None:
-        self._input_tokens += input_tokens
-        self._output_tokens += output_tokens
-        self._cost += cost
-
     async def chat(
         self,
         model: str,
@@ -52,60 +42,40 @@ class _FakeLLMClient:
                 '{"subtasks":[{"id":"st-1","description":"Build the MAOE core",'
                 '"dependencies":[]}]}'
             )
-            self._record(100, 50, 0.005)
+            usage = (100, 50, 0.005)
         elif "Analyze the complexity" in prompt:
             content = (
                 '{"level":3,"score":0.6,"reasoning":"moderate",'
                 '"factors":{"scope":0.5,"difficulty":0.5,'
                 '"dependencies":0.5,"domain_knowledge":0.5}}'
             )
-            self._record(30, 12, 0.0012)
+            usage = (30, 12, 0.0012)
         elif "Execute the following sub-task" in prompt:
             content = "Implemented the MAOE core with bootstrap loading and cost tracking."
-            self._record(200, 120, 0.008)
+            usage = (200, 120, 0.008)
         elif "Evaluate whether the sub-task output meets requirements" in prompt:
             content = '{"pass":true,"score":0.95,"reasoning":"meets requirements","issues":[]}'
-            self._record(20, 10, 0.0008)
+            usage = (20, 10, 0.0008)
         else:
             content = "{}"
-            self._record(10, 5, 0.0001)
+            usage = (10, 5, 0.0001)
 
         return LLMResponse(
             content=content,
             model=model,
-            usage_input_tokens=0,
-            usage_output_tokens=0,
-            cost=0.0,
+            usage_input_tokens=usage[0],
+            usage_output_tokens=usage[1],
+            cost=usage[2],
             finish_reason="stop",
         )
-
-    async def chat_json(
-        self,
-        model: str,
-        messages: list[dict[str, str]],
-        temperature: float = 0.0,
-    ) -> LLMResponse:
-        return await self.chat(model=model, messages=messages, temperature=temperature)
-
-    def usage_snapshot(self) -> dict[str, float | int]:
-        return {
-            "input_tokens": self._input_tokens,
-            "output_tokens": self._output_tokens,
-            "total_tokens": self._input_tokens + self._output_tokens,
-            "cost": self._cost,
-        }
 
     async def close(self) -> None:
         return None
 
 
 @pytest.mark.asyncio
-async def test_engine_tracks_usage_and_serializes(monkeypatch: pytest.MonkeyPatch) -> None:
-    from maoe.orchestrator import agent_orchestrator as orchestrator_module
-
-    monkeypatch.setattr(orchestrator_module, "LLMClient", _FakeLLMClient)
-
-    engine = MAOEEngine()
+async def test_engine_tracks_usage_and_serializes() -> None:
+    engine = MAOEEngine(client=_FakeLLMClient())
     try:
         result = await engine.run("Build the MAOE core")
     finally:
@@ -116,3 +86,6 @@ async def test_engine_tracks_usage_and_serializes(monkeypatch: pytest.MonkeyPatc
     assert result.failed_count == 0
     assert result.total_tokens == 542
     assert result.total_cost == pytest.approx(0.015, rel=1e-6)
+    assert result.output.startswith("Implemented the MAOE core")
+    assert result.subtask_results[0].quality_score == 0.95
+    assert result.calls == 4

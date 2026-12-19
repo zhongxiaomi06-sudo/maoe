@@ -1,20 +1,13 @@
-# MAOE
+# MAOE 0.2
 
-MAOE is a skill-native workflow compiler for engineering tasks.
+MAOE coordinates local work over a validated task graph. The host owns resources,
+dispatch, evidence and artifact publication. Model outputs are untrusted data.
 
-The system accepts a user goal, compiles it into a capability graph, selects
-skills and agents under cost and risk constraints, and executes the resulting
-workflow with explicit trace, budget, and quality evidence.
+- Run orders locally or explicitly choose an installed Ollama model for text.
+- A completed run returns leaf outputs and a CLI delivery file.
+- A failed dependency blocks its successors. Independent results remain visible.
+- Review the journal before recovery. Do not replay uncertain model operations.
+- The skill catalog describes Python engineering workflows for prediction only.
+- Use an independent oracle when reporting accuracy.
 
-## Runtime contract
-
-- Load the core files first.
-- Only use registered agents, commands, and skills.
-- Keep execution bounded by budget, risk, and time limits.
-- Record load trace, decision trace, and output artifacts for every run.
-
-## Current focus
-
-- Stabilize the bootstrap and manifest path.
-- Make task execution deterministic enough to benchmark.
-- Keep the demo path short enough for competition review.
+See README.md, docs/architecture.md and docs/validation.md in the source repository.

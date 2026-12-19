@@ -1,0 +1,5 @@
+No-cookie request refused 401
+Authenticated DSH Web host and plugin client loaded 0.3.0-rc.4
+MAOE Probe ready after non-owner guard check
+Explicit reply transfer reached editable goal, transfer cleared
+Sidebar round-trip OK, no repeated reply or MAOE dispatch, no page errors

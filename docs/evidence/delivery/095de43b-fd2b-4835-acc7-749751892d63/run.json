@@ -1,0 +1,106 @@
+{
+  "id": "095de43b-fd2b-4835-acc7-749751892d63",
+  "request": {
+    "goal": "做一个实习投递记录工具。只需要公司、岗位、投递日期和进展四个字段。前两个字段是文本，第三个是日期，最后一个是文本。",
+    "context": "",
+    "kind": "app",
+    "review": false,
+    "repair": false
+  },
+  "plan": {
+    "title": "离线记录工具",
+    "pipeline": [
+      {
+        "skill": "build-tracker",
+        "label": "设计离线工具",
+        "stage": "write",
+        "role": "生成",
+        "route": {
+          "id": "deepseek",
+          "name": "DeepSeek",
+          "via": "火山方舟 · DSH pi-ai",
+          "provider": "ark",
+          "model": "deepseek-v4-1-flash-261017",
+          "ready": true,
+          "why": "离线小工具默认第 1 顺位，同类记录 0 次，未调分。用量和费用未知。"
+        },
+        "optional": false
+      },
+      {
+        "skill": "package-tracker",
+        "label": "校验字段并生成网页",
+        "stage": null,
+        "role": "本机",
+        "route": null,
+        "optional": false
+      }
+    ],
+    "limit": 1
+  },
+  "recipe": "a5b3a3f3f5742799d063fca47cfbde4b6660f257e609cc39a54ee889a0763583",
+  "log": [
+    {
+      "skill": "build-tracker",
+      "label": "设计离线工具",
+      "stage": "write",
+      "role": "生成",
+      "route": {
+        "id": "deepseek",
+        "name": "DeepSeek",
+        "via": "火山方舟 · DSH pi-ai",
+        "provider": "ark",
+        "model": "deepseek-v4-1-flash-261017",
+        "ready": true,
+        "why": "离线小工具默认第 1 顺位，同类记录 0 次，未调分。用量和费用未知。"
+      },
+      "optional": false,
+      "state": "done",
+      "started": 1797682509089,
+      "skillVersion": "281e5ca4d17c",
+      "ms": 1168,
+      "input": 309,
+      "output": 76,
+      "childId": "455d2672-4425-4566-80dd-96d8de1468e4",
+      "responseModel": null,
+      "text": "{\"title\":\"实习投递记录工具\",\"purpose\":\"离线记录实习投递的公司、岗位、投递日期和进展，便于跟踪投递进度。\",\"fields\":[{\"label\":\"公司\",\"type\":\"text\"},{\"label\":\"岗位\",\"type\":\"text\"},{\"label\":\"投递日期\",\"type\":\"date\"},{\"label\":\"进展\",\"type\":\"text\"}]}"
+    },
+    {
+      "skill": "package-tracker",
+      "label": "校验字段并生成网页",
+      "stage": null,
+      "role": "本机",
+      "route": null,
+      "optional": false,
+      "state": "done",
+      "started": 1797682510281,
+      "skillVersion": "7df82a674455",
+      "ms": 11,
+      "text": "已校验 4 个字段和类型，用本机模板生成离线工具。请下载后试录一条。"
+    }
+  ],
+  "work": {
+    "draft": "{\"title\":\"实习投递记录工具\",\"purpose\":\"离线记录实习投递的公司、岗位、投递日期和进展，便于跟踪投递进度。\",\"fields\":[{\"label\":\"公司\",\"type\":\"text\"},{\"label\":\"岗位\",\"type\":\"text\"},{\"label\":\"投递日期\",\"type\":\"date\"},{\"label\":\"进展\",\"type\":\"text\"}]}",
+    "report": "已校验 4 个字段和类型，用本机模板生成离线工具。请下载后试录一条。",
+    "retry": false,
+    "files": [
+      {
+        "name": "index.html",
+        "content": "<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'sha256-vv1Vg3mxCQOTRcAVYKHcRbc2mheRw8Kxu8/NBeuZeSQ='; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\">\n<title>离线记录本</title>\n<style>\n*{box-sizing:border-box}body{margin:0 auto;padding:6vh 22px;max-width:840px;font:15px/1.65 system-ui;color:#182d2c;background:#f6f7f3}\nheader,article,nav{display:flex;align-items:center;gap:14px}header,nav{justify-content:space-between;flex-wrap:wrap}\nheader>div,#fields label,article section{min-width:0;overflow-wrap:anywhere}\nsmall{letter-spacing:.12em;color:#146955}h1{font-size:34px;margin:3px 0 0}p{color:#65736e;margin:5px 0;overflow-wrap:anywhere}\ninput,button{font:inherit;border:1px solid #dfe4df;border-radius:9px;padding:9px;background:white;max-width:100%}\nbutton{cursor:pointer;font-size:14px;white-space:nowrap;color:#116457}#add,.done{background:#126956;color:white;padding:9px 18px}\nform{background:white;padding:22px;border:1px solid #e3e9e4;border-radius:15px;margin:25px 0}\n#fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:14px;margin-bottom:18px}\n#fields input{display:block;width:100%;margin-top:4px}section{flex:1;overflow-wrap:anywhere}article{padding:20px 0;border-bottom:1px solid #dfe2de}\n.del{background:none;color:#79554c;border:none}footer{margin-top:40px;color:#61726e;font-size:13px}\n</style>\n<header><div><small>MAOE　/　个人记录</small><h1 id=\"title\"></h1></div><button id=\"backup\">导出数据</button></header>\n<p id=\"about\"></p><form id=\"form\"><div id=\"fields\"></div><button id=\"add\">添加记录</button></form>\n<nav><strong id=\"count\"></strong><input id=\"search\" type=\"search\" placeholder=\"搜索记录\"><label><input type=\"checkbox\" id=\"open\"> 只看待办</label></nav>\n<main id=\"list\"></main><footer id=\"note\">仅保存在当前浏览器和文件地址。请定期导出，移动文件前先备份。</footer>\n<script>(function tracker(id, blueprint){\n  const $=x=>document.getElementById(x)\n  const el=(tag,content)=>{const n=document.createElement(tag);n.textContent=content;return n}\n  const key='maoe-list-'+id\n  document.title=$('title').textContent=blueprint.title\n  $('about').textContent=blueprint.purpose\n  const fields=blueprint.fields.map(({label,type},i)=>{\n    const wrapper=el('label',label)\n    const input=document.createElement('input')\n    input.type=type\n    if(type==='number')input.step='any'\n    input.maxLength=200\n    input.required=i===0\n    wrapper.append(input)\n    $('fields').append(wrapper)\n    return input\n  })\n  let entries=[]\n  try{\n    const existing=JSON.parse(localStorage.getItem(key)||'[]')\n    if(!Array.isArray(existing)||!existing.every(x=>x && typeof x.done==='boolean' &&\n      Array.isArray(x.values)&&x.values.length===fields.length&&x.values.every(v=>typeof v==='string')))throw Error()\n    entries=existing\n  }catch{\n    $('note').textContent='暂时无法载入本机数据，请勿清理浏览器。'\n    $('backup').disabled=$('add').disabled=true\n  }\n  function persist(next) {\n    try{localStorage.setItem(key,JSON.stringify(next))}\n    catch{$('note').textContent='浏览器不允许保存，修改未写入。';return false}\n    entries=next;paint(); return true\n  }\n  function paint(){\n    $('list').replaceChildren()\n    const needle=$('search').value.trim().toLowerCase()\n    const shown=entries.filter(x=>x.values.join(' ').toLowerCase().includes(needle)&&(!$('open').checked||!x.done))\n    $('count').textContent=entries.length+' 条记录 · '+entries.filter(x=>x.done).length+' 条已完成'\n    for(const x of shown){\n      const row=el('article','')\n      const toggle=el('button',x.done?'已完成':'标记完成')\n      toggle.className=x.done?'done':''\n      toggle.onclick=()=>persist(entries.map(r=>r===x?{...x,done:!x.done}:r))\n      const detail=el('section','')\n      detail.append(el('strong',x.values[0]))\n      x.values.slice(1).forEach((v,i)=>{if(v)detail.append(el('p',blueprint.fields[i+1].label+'　'+v))})\n      const del=el('button','删除')\n      del.className='del'\n      del.onclick=()=>{if(confirm('删除这条记录？'))persist(entries.filter(r=>r!==x))}\n      row.append(toggle,detail,del);$('list').append(row)\n    }\n    if(!shown.length)$('list').append(el('p',entries.length?'没有匹配的记录':'从上面添加第一条记录。'))\n  }\n  $('form').onsubmit=e=>{\n    e.preventDefault()\n    if($('add').disabled)return\n    const values=fields.map(n=>n.value.trim())\n    if(!values[0])return\n    if(persist([{values,done:false},...entries])){$('form').reset();$('search').value='';paint();fields[0].focus()}\n  }\n  $('open').onchange=$('search').oninput=paint\n  $('backup').onclick=()=>{\n    const a=document.createElement('a')\n    a.href=URL.createObjectURL(new Blob([JSON.stringify({blueprint,entries},null,2)],{type:'application/json'}))\n    a.download='records.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)\n  }\n  paint()\n})(\"495a1e2b-640c-4c65-8ca3-8deae5c62247\",{\"title\":\"实习投递记录工具\",\"purpose\":\"离线记录实习投递的公司、岗位、投递日期和进展，便于跟踪投递进度。\",\"fields\":[{\"label\":\"公司\",\"type\":\"text\"},{\"label\":\"岗位\",\"type\":\"text\"},{\"label\":\"投递日期\",\"type\":\"date\"},{\"label\":\"进展\",\"type\":\"text\"}]})</script></html>"
+      },
+      {
+        "name": "fields.json",
+        "content": "{\n  \"title\": \"实习投递记录工具\",\n  \"purpose\": \"离线记录实习投递的公司、岗位、投递日期和进展，便于跟踪投递进度。\",\n  \"fields\": [\n    {\n      \"label\": \"公司\",\n      \"type\": \"text\"\n    },\n    {\n      \"label\": \"岗位\",\n      \"type\": \"text\"\n    },\n    {\n      \"label\": \"投递日期\",\n      \"type\": \"date\"\n    },\n    {\n      \"label\": \"进展\",\n      \"type\": \"text\"\n    }\n  ]\n}"
+      }
+    ]
+  },
+  "learn": true,
+  "feedback": null,
+  "next": 2,
+  "started": 1797682509070,
+  "until": 1797683409070,
+  "status": "complete",
+  "jobId": "maoe-1",
+  "resumed": 0,
+  "code": null,
+  "updated": 1797682510302
+}
