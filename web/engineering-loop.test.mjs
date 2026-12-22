@@ -210,7 +210,53 @@ test('断言失败后仅在订阅额度内返工，没有合格产物不得进�
   await a.unchanged()
 })
 
-test('越界路径、无断言、伪造审批和预览后源码漂移均在派单前拒绝',requiresSandbox,async()=>{
+for(const scoped of [false,true])test('冻结测试为空时不复核、返工或交付 '+(scoped?'已有测试':'模型出题'),requiresSandbox,async()=>{
+  const content="import test from 'node:test';import assert from 'node:assert/strict';test('increments',()=>{})"
+  const a=await setup(call=>call.phase==='TEST'?{content}:call.phase==='IMPLEMENT'?
+    {files:{[app]:wrong}}:{approved:true,reason:'不应进入此步'},{existing:scoped})
+  if(scoped)await writeFile(join(a.root,spec),content)
+  const patch=scoped?{context:[spec],sourceMode:'scoped'}:{}
+  const {approval}=await a.preview({files:[app],ui:undefined,...patch})
+  const result=await a.send('run',approval)
+  assert.equal(result.status,'failed')
+  assert.equal(result.code,'TEST_EVIDENCE')
+  assert.equal(result.bundle,undefined)
+  assert.equal(result.steps.at(-1).phase,'tests')
+  assert.equal(result.steps.at(-1).ok,false)
+  assert.deepEqual(a.calls.map(x=>x.phase),scoped?['IMPLEMENT']:['TEST','IMPLEMENT'])
+  await assert.rejects(a.send('accept',approval),{code:'STALE'})
+  if(scoped)assert.equal(await readFile(join(a.root,spec),'utf8'),content)
+  else await a.unchanged()
+})
+
+test('终验会独立拒绝旧检查点中的具名空测试，不能沿用旧版通过标记',requiresSandbox,async()=>{
+  const a=await setup()
+  const {approval}=await a.preview({files:[app],ui:undefined})
+  const dir=join(a.home,'.maoe-independent','engineering',approval)
+  // Simulate a pre-fix review checkpoint. No release is needed: evidence
+  // must be rechecked before even attempting to verify a candidate bundle.
+  const files=JSON.stringify({[app]:wrong,[spec]:"import './app.mjs';import test from 'node:test';"+
+    "import assert from 'node:assert/strict';test('increments',()=>{})"})
+  const frame=sha(files)
+  const state={status:'needs_review',frame,steps:[{phase:'tests',ok:true}]}
+  await writeFile(join(dir,frame+'.files.json'),files,{mode:0o600})
+  await writeFile(join(dir,'state.json'),JSON.stringify(state),{mode:0o600})
+  await assert.rejects(a.send('accept',approval),{code:'TEST_EVIDENCE'})
+  assert.equal((await a.send('status',approval)).status,'needs_review')
+  assert.equal(a.calls.length,0)
+  await a.unchanged()
+})
+
+test('只有材料或只支持语法检查的目标在派单前阻断，页面仍可使用独立交互判据',requiresSandbox,async()=>{
+  const a=await setup()
+  for(const path of ['src/notes.md','src/main.py','src/style.css'])
+    await assert.rejects(a.preview({files:[path],ui:undefined}),{code:'TEST_TARGET'})
+  assert.equal((await a.preview({files:[entry]})).status,'preview')
+  assert.equal(a.calls.length,0)
+  await a.unchanged()
+})
+
+test('越界路径、无界面断言、伪造审批和预览后源码漂移均在派单前拒绝',requiresSandbox,async()=>{
   const a=await setup(response,{existing:true})
   for(const patch of [
     {project:'other'},{files:['../outside.mjs',entry]},{files:['other/main.mjs',entry]},
@@ -341,5 +387,105 @@ test('已落盘回执后进程退出，只恢复未完成步骤，不重复出�
   assert.equal(result.status,'needs_review',JSON.stringify(result))
   assert.deepEqual(a.calls.map(c=>c.phase),['IMPLEMENT','REVIEW'])
   assert.equal(result.steps[0].input,51)
+  await a.unchanged()
+})
+
+for(const action of ['run','resume'])test(action+' 预检停单仅取消本单，未发起的请求不占用额度',requiresSandbox,async()=>{
+  const a=await setup(()=>assert.fail('停单后不应派单'))
+  const {approval}=await a.preview()
+  const other=await a.preview({goal:'另一份独立的计数器验收需求'})
+  if(action==='resume'){
+    // Interrupt the first scope recheck after the running checkpoint, before
+    // the initial assignment. No forged state files or provider calls.
+    const context=a.fixture.context
+    let calls=0
+    a.fixture.context=async()=>{
+      if(++calls===2)throw Object.assign(Error(),{code:'CLOUD_UNREACHABLE'})
+      return context()
+    }
+    assert.equal((await a.send('run',approval)).status,'interrupted')
+    a.fixture.context=context
+  }
+  const entered=Promise.withResolvers(),release=Promise.withResolvers()
+  const remote=a.fixture.remote
+  a.fixture.remote=async()=>{entered.resolve();await release.promise;return remote()}
+  const work=a.send(action,approval)
+  await Promise.race([entered.promise,work])
+  let inactive,cancelled
+  try{
+    inactive=await a.send('stop',other.approval)
+    cancelled=await a.send('stop',approval)
+  }finally{release.resolve()}
+  const result=await work
+  assert.equal(inactive.status,'preview')
+  assert.equal(existsSync(join(a.home,'.maoe-independent','engineering',other.approval,'stop.json')),false)
+  assert.equal(cancelled.status,'stopped')
+  assert.equal(result.status,'stopped')
+  assert.equal(result.code,'CANCELLED')
+  assert.deepEqual(result.steps,[])
+  assert.equal((await a.send('status',approval)).status,'stopped')
+  assert.equal((await a.send('run',approval)).status,'stopped')
+  assert.equal(a.calls.length,0)
+  await a.unchanged()
+})
+
+test('派单准备落盘后停单，撤销未发请求且不标记未知用量',requiresSandbox,async t=>{
+  const a=await setup(()=>assert.fail('派发前必须检查停止标记'))
+  const {approval}=await a.preview()
+  const task=join(a.home,'.maoe-independent','engineering',approval,'test-1.task.md')
+  // Pause precisely after the delegate's final preparatory write. Waiting for
+  // the periodic cancellation poll instead would mask the dispatch race.
+  const {default:fs}=await import('node:fs/promises')
+  const {syncBuiltinESMExports}=await import('node:module')
+  const original=fs.writeFile
+  let stops=0
+  const hook=t.mock.method(fs,'writeFile',async(path,...args)=>{
+    await original(path,...args)
+    if(path===task){
+      stops++
+      await a.send('stop',approval)
+    }
+  })
+  syncBuiltinESMExports()
+  let result
+  try{result=await a.send('run',approval)}
+  finally{hook.mock.restore();syncBuiltinESMExports()}
+  assert.equal(stops,1)
+  assert.equal(result.status,'stopped')
+  assert.equal(result.code,'CANCELLED')
+  assert.deepEqual(result.steps,[])
+  assert.equal(a.calls.length,0)
+  assert.equal((await a.send('status',approval)).status,'stopped')
+  await a.unchanged()
+})
+
+test('有历史回执的恢复在重新核验时停单，保留原调用而不新增未知用量',requiresSandbox,async()=>{
+  const a=await setup(()=>assert.fail('恢复中止后不得发起新请求'))
+  const {approval}=await a.preview({files:[app],ui:undefined})
+  const child=spawnSync(process.execPath,['--input-type=module','-e',[
+    'import {engineer} from '+JSON.stringify(new URL('./engineering-loop.mjs',import.meta.url).href),
+    'const home=process.env.HOME',
+    'console.log=()=>process.exit(86)', // delegate emits its first durable receipt
+    'await engineer({action:"run",approval:process.argv[1]},{',
+    '  context:async()=>({id:"demo",home,owner:home,linked:true}),',
+    '  remote:async()=>({full:"example/demo",repository:42,private:true,verified:true}),',
+    '  driver:async({model})=>({model,threadModel:model,harness:"native-v1",rerouted:false,',
+    '    input:51,output:14,text:'+JSON.stringify(JSON.stringify({content:checks}))+'})',
+    '})',
+  ].join('\n'),approval],{cwd:a.home,env:{HOME:a.home,PATH:'/usr/bin:/bin'},timeout:15000})
+  assert.equal(child.status,86)
+  const prior=await a.send('status',approval)
+  assert.equal(prior.status,'interrupted')
+  assert.equal(prior.steps.length,1)
+  const context=a.fixture.context
+  let contexts=0
+  a.fixture.context=async()=>{
+    if(++contexts===2)await a.send('stop',approval)
+    return context()
+  }
+  const result=await a.send('resume',approval)
+  assert.equal(result.status,'stopped')
+  assert.deepEqual(result.steps,prior.steps)
+  assert.equal(a.calls.length,0)
   await a.unchanged()
 })

@@ -92,6 +92,43 @@ if (!available) {
     assert.equal((await run(['source.mjs'])).ok,true)
   })
 
+  test('engineering control requires a live assertion in each case and a loaded candidate module', async t => {
+    const {put, run} = await fixture(t)
+    const target = 'math.mjs', file = 'math.test.mjs'
+    await put(target, 'export const increment = x => x + 1')
+    await put('reference.mjs', 'export const increment = x => x + 1')
+    const module = "import {increment} from './math.mjs';"
+    const valid = "test('increments',()=>assert.equal(increment(2),3));"
+    const options = {classify:true,collectNames:true,targets:[target]}
+    const check = async code => {
+      await put(file, code)
+      return run([file,target,'reference.mjs'],undefined,options)
+    }
+    for (const code of [
+      imports + module + valid,
+      imports + module + "test('default',()=>assert(increment(-1)===0))",
+      imports + "test('dynamic',async()=>{assert.ok(true);const m=await import('./math.mjs');assert.equal(m.increment(0),1)})",
+      "import {test} from 'node:test';import {strictEqual as eq} from 'node:assert';" + module +
+        "test('async',async()=>eq(await increment(0),1));test('next',()=>eq(increment(1),2))",
+    ]) {
+      const result = await check(code)
+      assert.ok(result.ok, result.output)
+    }
+    for (const code of [
+      imports + "test('empty',()=>{})",
+      imports + module + "test('dead',()=>{if(false)assert.equal(increment(0),1)})",
+      imports + module + "assert.equal(increment(1),2);test('empty',()=>{})",
+      imports + module + valid + "test('also empty',()=>increment(2))",
+      imports + "test('unrelated',()=>assert.ok(true))",
+      imports + module.replace('math','reference') + valid,
+    ]) {
+      const result = await check(code)
+      assert.equal(result.ok,false)
+      assert.equal(result.classification,'evidence',result.output)
+    }
+    assert.equal((await check(imports + module + valid.replace(',3)',',4)'))).classification,'assertion')
+  })
+
   test('maintenance blocks mixed errors, unavailable dependencies and incomplete or invalid suites', async t => {
     const {put, run} = await fixture(t)
     const red = "test('known assertion',()=>assert.equal(41,42));"

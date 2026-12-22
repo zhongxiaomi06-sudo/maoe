@@ -6,6 +6,7 @@ import {allowed,clean,selectedSource} from './project-files.mjs'
 import {ensureProjectGit} from './git-policy.mjs'
 import {cloudProject} from './cloud-git.mjs'
 import {validateUI} from './engineering-ui.mjs'
+import {moduleTarget} from './project-tests.mjs'
 import {digest,insist,routes} from './studio-delegate.mjs'
 
 const check=v=>insist(v,'INPUT')
@@ -46,6 +47,7 @@ function specOf(input,p){
     check(ui&&validateUI(ui,paths)&&field(JSON.stringify(ui),4000))
     check(paths.filter(p=>p.endsWith('.html')).length===1)
   }
+  insist(files.some(moduleTarget)||(ui&&files.some(f=>/\.(?:html|css)$/.test(f))),'TEST_TARGET')
   return {project:p.id,sourceMode,goal,files,context,subscriptions:{kimi:subscriptions.kimi,codex:subscriptions.codex},
     timeoutMs,maxRepairs,...(ui?{ui}:{}),...(feedbackId?{feedbackId}:{}),tests}
 }

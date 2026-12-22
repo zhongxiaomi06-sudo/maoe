@@ -19,6 +19,8 @@ const states = {
   accepted:['已验收','已记录本机确认。请从交付目录取用独立版本。'],
 }
 const issues = {
+  TEST_TARGET:'需要可导入的实现模块，或带交互验收的 HTML、CSS。仅材料和语法检查无法验收功能。',
+  TEST_EVIDENCE:'冻结测试缺少断言或实现加载证据。请核对每个用例内直接使用的 node:assert 断言和本单模块，重新预览。',
   TEST_ENVIRONMENT:'本机缺少受限测试环境，未派发返工。请核对 Mac 平台与依赖。',
   UI_ENVIRONMENT:'浏览器环境或验收进程不可用。已暂停自动返工，请先检查本机 Chrome 和 Playwright。',
   CLOUD_AUTH:'GitHub 账号与登记不符或需要重新登录。', CLOUD_UNREACHABLE:'GitHub 远端暂不可达，请重新核验。',

@@ -1,6 +1,7 @@
 // One approval, one project, one finite state machine. Only the host can write
 // files, run checks and package a revision. CLI and DSH share the same records.
 import {randomUUID} from 'node:crypto'
+import {lstatSync} from 'node:fs'
 import {join} from 'node:path'
 import {lstat,mkdir,mkdtemp,readdir,rename,rm,unlink} from 'node:fs/promises'
 import {accountContext} from './account-link.mjs'
@@ -35,7 +36,7 @@ function live(pid){
   if(!Number.isSafeInteger(pid)||pid<=0)return false
   try{process.kill(pid,0);return true}catch{return false}
 }
-async function claim(root,approval,recover){
+async function claim(root,approval,action){
   const path=join(root,'active.json'),prior=await optional(path)
   if(prior){
     insist(!live(prior.pid),'BUSY')
@@ -45,21 +46,23 @@ async function claim(root,approval,recover){
     try{
       const now=await optional(path)
       insist(now?.nonce===prior.nonce&&!live(now.pid),'BUSY')
-      insist(recover||now.approval!==approval,'INTERRUPTED')
+      insist(action==='resume'||now.approval!==approval,'INTERRUPTED')
       await unlink(path)
     }finally{await unlink(lock)}
   }
   const nonce=randomUUID()
-  await save(path,json({approval,pid:process.pid,nonce})).catch(()=>insist(false,'BUSY'))
+  await save(path,json({approval,action,pid:process.pid,nonce})).catch(()=>insist(false,'BUSY'))
   return async()=>{if((await optional(path))?.nonce===nonce)await unlink(path)}
 }
 
-async function localCheck(dir,files,ui,signal){
+async function localCheck(dir,files,{ui,files:targets},signal){
   const work=await mkdtemp(join(dir,'check-'))
   try{
     for(const [name,text] of Object.entries(files))await writeSource(work,name,text,{createOnly:true})
-    const r=await runChecks(work,Object.keys(files),signal,{classify:true,collectNames:true})
+    const r=await runChecks(work,Object.keys(files),signal,{classify:true,collectNames:true,targets})
     insist(!/^(?:当前平台无法提供受限检查|缺少受限运行环境)/.test(r.output),'TEST_ENVIRONMENT')
+    if(r.classification==='evidence')return {ok:false,code:'TEST_EVIDENCE',
+      steps:[{phase:'tests',ok:false,report:r.output}]}
     const unit={phase:'tests',ok:r.ok===true&&r.names?.length>0,
       report:r.ok?'隔离测试通过 '+r.names.length+' 项':r.classification==='assertion'?'断言未通过':'构建、语法或测试运行失败'}
     const steps=[unit]
@@ -110,6 +113,10 @@ async function record(dir,id,approval){
     const unconfirmed=state.pending&&!await exists(join(dir,state.pending.node+'.receipt.json'))
     state.status=unconfirmed?'check_usage':'interrupted'
   }
+  // Preflight can still be awaiting the remote, or exit before writing the
+  // first checkpoint. A stop must survive either case without hiding usage.
+  if((!state||state.status==='interrupted')&&await exists(join(dir,'stop.json')))
+    return {meta,state:{...state,status:'stopped',code:'CANCELLED'}}
   return {meta,state}
 }
 async function checkpoint(dir,files){
@@ -128,11 +135,15 @@ async function execute({ctx,run,dir,root,state,controller,fixture,saveState}){
   const stop=join(dir,'stop.json'),historyDir=join(root,'history')
   await ensure(historyDir)
   const signal=controller.signal
+  // No asynchronous gap between this check and entering the native driver.
+  const checkActive=()=>insist(!signal.aborted&&Date.now()<state.deadline&&
+    !lstatSync(stop,{throwIfNoEntry:false}),'CANCELLED')
   const guard=async(online=false)=>{
-    insist(!signal.aborted&&!await exists(stop)&&Date.now()<state.deadline,'CANCELLED')
+    checkActive()
     await verify(await ctx(),online)
-    insist(!signal.aborted,'CANCELLED')
+    checkActive()
   }
+  checkActive()
   const profiles=await Promise.all(Object.entries(spec.subscriptions).map(async ([id,total])=>({
     id,authorized:true,subscription:true,busy:false,capabilities:['code','review','long'],
     remainingCalls:total-state.steps.filter(s=>s.id===id).length,
@@ -147,6 +158,7 @@ async function execute({ctx,run,dir,root,state,controller,fixture,saveState}){
     await guard()
     const kind=phase==='implement'?'implement':'review'
     const prompt=requestText(phase,spec,current,state.feedback)
+    const fresh=!state.pending
     let step=state.pending
     if(!step){
       const exclude=kind==='implement'?[state.tester,state.author&&Object.keys(roles).find(x=>x!==state.author)]:[state.author]
@@ -166,10 +178,19 @@ async function execute({ctx,run,dir,root,state,controller,fixture,saveState}){
       step=state.steps.at(-1)
       insist(step.node===state.pending.node,'CHANGED')
     }
-    let text
+    let text,dispatched=false
     try{
-      text=await delegate({dir,node:step.node,role:roles[step.id],prompt,signal,deep:true,driver:fixture?.driver})
+      checkActive()
+      text=await delegate({dir,node:step.node,role:roles[step.id],prompt,signal,deep:true,driver:fixture?.driver,
+        beforeDispatch:()=>{insist(fresh,'CHECK_USAGE');checkActive();dispatched=true}})
     }catch(error){
+      if(!dispatched&&error.code==='CANCELLED'){
+        if(fresh){
+          state.steps.pop()
+          delete state.pending
+        }
+        throw error
+      }
       // A failed native request can still have observed usage. Keep that
       // lower bound without clearing the pending reservation or retrying.
       const partial=await optional(join(dir,step.node+'.failure.json')).catch(()=>null)
@@ -213,8 +234,12 @@ async function execute({ctx,run,dir,root,state,controller,fixture,saveState}){
       step.ok=true
       state.phase='validate'
     }else if(state.phase==='validate'){
-      const checks=await localCheck(dir,current,spec.ui,signal)
+      const checks=await localCheck(dir,current,spec,signal)
       await guard()
+      if(checks.code==='TEST_EVIDENCE'){
+        state.steps.push(...checks.steps)
+        insist(false,checks.code)
+      }
       const writer=state.steps.findLast(x=>x.phase==='implement')
       writer.ok=checks.ok
       await metric(writer,checks.ok)
@@ -294,17 +319,27 @@ export async function engineer(args,fixture){
   insist(typeof approval==='string'&&sha.test(approval)&&['status','stop','run','resume','accept'].includes(action),'INPUT')
   const dir=join(root,approval),statePath=join(dir,'state.json')
   const {meta,state:old}=await record(dir,id,approval)
-  if(action==='stop'&&old?.status==='running')
-    await save(join(dir,'stop.json'),json({at:Date.now()})).catch(e=>{if(e.code!=='EEXIST')throw e})
-  if(['stop','status'].includes(action)||(action==='run'&&old))return view(meta,old,dir)
-  const release=await claim(root,approval,action==='resume')
+  if(action==='stop'){
+    const active=!old||old.status==='interrupted'?await optional(join(root,'active.json')):null
+    if(old?.status==='running'||(active?.approval===approval&&live(active.pid)&&
+        active.action===(old?'resume':'run'))){
+      await save(join(dir,'stop.json'),json({at:Date.now()})).catch(e=>{if(e.code!=='EEXIST')throw e})
+      return view(meta,(await record(dir,id,approval)).state,dir)
+    }
+    return view(meta,old,dir)
+  }
+  if(action==='status'||(action==='run'&&old))return view(meta,old,dir)
+  const release=await claim(root,approval,action)
   try{
     const {state:prior}=await record(dir,id,approval)
     if(action==='run'&&prior)return view(meta,prior,dir)
+    if(action==='resume'&&prior?.status==='stopped'&&old?.status==='interrupted')return view(meta,prior,dir)
     if(action!=='run')insist(prior?.status===(action==='resume'?'interrupted':'needs_review'),'STALE')
     const {tests,...input}=meta.spec
     const run=await contract(account,input,fixture?.remote)
     insist(run.approval===approval,'CHANGED')
+    if(action!=='accept'&&await exists(join(dir,'stop.json')))
+      return view(meta,(await record(dir,id,approval)).state,dir)
     const state=prior??{status:'running',steps:[],phase:tests.some(t=>input.context.includes(t))?'implement':'test',
       repairs:0,deadline:Date.now()+input.timeoutMs,frame:await checkpoint(dir,run.base)}
     const saveState=async()=>{
@@ -313,7 +348,8 @@ export async function engineer(args,fixture){
     }
     if(action==='accept'){
       const files=await restore(dir,state.frame)
-      const again=await localCheck(dir,files,input.ui,signal??AbortSignal.timeout(90000))
+      const again=await localCheck(dir,files,input,signal??AbortSignal.timeout(90000))
+      insist(again.code!=='TEST_EVIDENCE','TEST_EVIDENCE')
       insist(again.ok,'RECHECK')
       await run.verify(await ctx())
       const fresh=await verifyBundle({dir:join(dir,'release'),base:run.base,files,head:meta.stamp.git.head,approval})
@@ -324,6 +360,7 @@ export async function engineer(args,fixture){
       await saveState()
       return view(meta,state,dir)
     }
+    const replay=prior?.pending
     state.status='running'
     delete state.code
     state.pid=process.pid
@@ -338,6 +375,10 @@ export async function engineer(args,fixture){
       await execute({ctx,run,dir,root,state,controller,fixture,saveState})
     }catch(e){
       state.code=codeOf(e)
+      // Cancelling a receipt replay cannot create a new unknown charge.
+      // Retain the original step and never refund it or hide a missing receipt.
+      if(state.code==='CANCELLED'&&replay&&state.pending===replay&&await exists(join(dir,replay.node+'.receipt.json')))
+        delete state.pending
       state.status=state.pending?'check_usage':controller.signal.aborted||state.code==='CANCELLED'?'stopped':
         ['TEST_ENVIRONMENT','UI_ENVIRONMENT','CLOUD_UNREACHABLE','CLOUD_UNAVAILABLE','CLOUD_AUTH'].includes(state.code)?'interrupted':'failed'
       if(Date.now()>=state.deadline)state.code='TIMEOUT'

@@ -26,7 +26,7 @@ export function applyLines(snapshot,patch,allowed){
   }
   return source.join('\n')
 }
-export async function delegate({dir,node,role,prompt,images,deep=true,driver,snapshot,allowed,signal:abort}) {
+export async function delegate({dir,node,role,prompt,images,deep=true,driver,snapshot,allowed,signal:abort,beforeDispatch}) {
   insist(/^[a-z][a-z0-9-]{1,39}$/.test(node)&&Object.hasOwn(routes,role),'INVALID_JOB')
   insist(abort===undefined||abort instanceof AbortSignal,'INVALID_JOB')
   insist(!abort?.aborted,'CANCELLED')
@@ -64,6 +64,9 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
       await save(join(source,'SOURCES.md'),snapshot)
       return kimiWork({...args,[STUDIO_CODE_ORDER]:true,dir:source,prompt:'请读取两份文件并完成本次修订，只交付完整修订后的代码正文。'})
     }
+    // Synchronous final gate for the engineering host, after request staging.
+    // Receipt replays return above and never enter this branch.
+    beforeDispatch?.()
     r=await (driver?driver(args):snapshot!==undefined?revise():head?codexProject({...args,tools:[],invoke:async()=>insist(false,'TOOL_DENIED'),
       [STUDIO_NATIVE]:{draft:true,maxTokens,files:[]}}):callKimi({...args,[STUDIO_CODE_ORDER]:true}))
     signal.throwIfAborted()

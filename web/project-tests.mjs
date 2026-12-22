@@ -2,6 +2,7 @@
 // project itself. No shell, package scripts, dependency install or environment
 // inheritance. The OS policy is the boundary; Node permissions are additional.
 import {spawn} from 'node:child_process'
+import assert from 'node:assert'
 import {randomUUID} from 'node:crypto'
 import {lstat, mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
@@ -41,6 +42,7 @@ const types = new Map([
 ])
 const MAX_OUTPUT = 48 * 1024
 const problem = output => ({ok: false, output})
+export const moduleTarget = path => /\.(?:[mc]?js|m?ts|json)$/.test(path)
 
 function diagnostic(text, work) {
   const safe = sanitizeText(text.replaceAll(work + '/', '').replaceAll(NODE, 'node'))
@@ -52,7 +54,7 @@ function diagnostic(text, work) {
 // The maintenance path uses actual node:test events. A log line mentioning
 // ERR_ASSERTION or an Error with that code is not an AssertionError. This
 // fixed reporter runs inside the same sandbox without any extra file access.
-async function* checkReporter(events, prefix, collectNames) {
+async function* checkReporter(events, prefix, collectNames, control) {
   const {AssertionError} = await import('node:assert')
   const {inspect} = await import('node:util')
   const show = value => inspect(value, {customInspect: false, depth: 2, maxArrayLength: 6,
@@ -65,7 +67,7 @@ async function* checkReporter(events, prefix, collectNames) {
     if (type !== 'test:fail' && type !== 'test:pass') continue
     const leaf = data.details.type === 'test'
     if (leaf) tests++
-    if (leaf && collectNames && type === 'test:pass') {
+    if (leaf && collectNames && (type === 'test:pass' || control)) {
       if (names.length < 64 && data.name.length <= 512) names.push(data.name)
       else valid = false
     }
@@ -78,6 +80,7 @@ async function* checkReporter(events, prefix, collectNames) {
       cause instanceof AssertionError && cause.code === 'ERR_ASSERTION'
     if (assertion) assertions++
     else valid = false
+    if (control && cause?.operator !== control) valid = false
     if (messages.length < 3) {
       const name = String(data.name).slice(0, 160)
       const details = assertion ? '\nexpected: '+show(cause.expected)+'\nactual: '+show(cause.actual)+
@@ -95,17 +98,62 @@ async function* checkReporter(events, prefix, collectNames) {
 
 // Frame the summary separately from ordinary test output. This prevents a
 // printed sample transcript being parsed as a result, not a security boundary.
-function reporter(prefix, collectNames) {
+function reporter(prefix, collectNames, control) {
   const source = 'export default events=>('+checkReporter.toString()+')(events,'+
-    JSON.stringify(prefix)+','+(collectNames===true)+')'
+    JSON.stringify(prefix)+','+(collectNames===true)+','+JSON.stringify(control)+')'
   return 'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
 }
 
-function classified(out, err, work, code, prefix, collectNames) {
+function observeModules(targets, token) {
+  // Observe the *successful* run. An early injected assertion failure in
+  // the control could prevent a legitimate later dynamic import.
+  const source = `import {registerHooks} from 'node:module'
+    import {pathToFileURL} from 'node:url'
+    const targets=new Set(${JSON.stringify(targets)}.map(file=>pathToFileURL(file).href))
+    registerHooks({load(url,ctx,next){
+      const value=next(url,ctx)
+      if(targets.has(url))process.stdout.write('\\n${token} loaded\\n')
+      return value
+    }})`
+  return 'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
+}
+
+// After a green engineering run, rerun the same bytes in a fresh sandbox.
+// Only the test's own assert imports are faulted. A genuinely exercised
+// assertion must now fail each leaf with the probe's operator. This does
+// not measure the semantic strength of the comparison.
+function negativeControl(token) {
+  const exports = Object.keys(assert).filter(k => !['AssertionError','Assert'].includes(k))
+  const stub = `import {AssertionError, Assert} from 'node:assert'
+    const fail=()=>{throw new AssertionError({operator:${JSON.stringify(token)},message:'control'})}
+    for(const key of ${JSON.stringify(exports)})fail[key]=fail
+    Object.assign(fail,{AssertionError,Assert})
+    export default fail
+    export {AssertionError,Assert,${exports.map(k=>'fail as '+k).join(',')}}`
+  const source = `import {registerHooks} from 'node:module'
+    import {pathToFileURL} from 'node:url'
+    const entry=pathToFileURL(process.argv[1]).href
+    registerHooks({
+      resolve(id,ctx,next){
+        if(ctx.parentURL===entry && ['node:assert','node:assert/strict','assert','assert/strict'].includes(id))
+          return {url:'data:text/javascript;base64,${Buffer.from(stub).toString('base64')}',shortCircuit:true}
+        return next(id,ctx)
+      }
+    })`
+  return 'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
+}
+
+function classified(out, err, work, code, prefix, collectNames, probe) {
   const reports = out.split('\n').filter(line => line.startsWith(prefix))
   let report
   if (reports.length === 1) {
     try { report = JSON.parse(reports[0].slice(prefix.length)) } catch { /* incomplete */ }
+  }
+  if (probe?.control) {
+    const sameCases = Array.isArray(report?.names) &&
+      JSON.stringify(report.names.sort()) === JSON.stringify([...probe.names].sort())
+    return {ok: sameCases && code === 1 && !err.trim() && report.complete === true &&
+      report.tests === probe.names.length && report.failed === report.tests && report.assertions === report.tests}
   }
   const details = Array.isArray(report?.messages) && report.messages.every(m => typeof m === 'string') ?
     report.messages.join('\n') : ''
@@ -121,6 +169,9 @@ function classified(out, err, work, code, prefix, collectNames) {
           name.length <= 512 && !/[\r\n]/.test(name) && sanitizeText(name) === name)) {
         return problem('测试名称未通过检查')
       }
+      if (probe && !out.split('\n').includes(probe.token+' loaded')) {
+        return {ok:false, classification:'evidence', output:'测试没有加载本单的实现模块'}
+      }
       return {ok:true, count:report.tests, names:report.names}
     }
     if (code === 1 && report.failed > 0 && report.assertions > 0 && details) {
@@ -132,17 +183,19 @@ function classified(out, err, work, code, prefix, collectNames) {
 
 // Kill even a test with a blocked event loop or a handler for SIGTERM.
 // No fork is permitted in the sandbox. Wait for process exit before cleanup.
-function isolated(work, kind, path, signal, classify = false, collectNames = false) {
+function isolated(work, kind, path, signal, classify = false, collectNames = false, probe) {
   const py = kind === 'Python', ts = kind === 'TypeScript', test = kind === 'test'
   const program = py ? PYTHON : NODE
   const file = './' + path
   const prefix = test && classify ? 'MAOE_TEST_RESULT_'+randomUUID()+' ' : null
+  const preload = probe && (probe.control ? negativeControl(probe.token) : observeModules(probe.targets,probe.token))
   const args = py ? ['-I', '-B', '-S', '-c', PY_PARSE, file] : [
     '--permission', '--allow-fs-read=' + work, '--no-addons', '--no-global-search-paths',
     '--disable-sigusr1', '--disable-proto=throw', '--disallow-code-generation-from-strings',
     '--max-old-space-size=96', '--disable-wasm-trap-handler', '--no-warnings',
     ...ts ? ['--input-type=module', '--experimental-vm-modules', '--eval', TS_PARSE]
-      : ['--jitless', test ? '--test-reporter='+(prefix ? reporter(prefix,collectNames) : 'tap') : '--check'],
+      : ['--jitless', ...(preload ? ['--import='+preload] : []),
+          test ? '--test-reporter='+(prefix ? reporter(prefix,collectNames,probe?.control && probe.token) : 'tap') : '--check'],
     '--', file,
   ]
   if (signal.aborted) return Promise.resolve(problem('检查已取消或超时'))
@@ -175,7 +228,7 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
       if (reason) return resolve(problem(reason))
       const out = Buffer.concat(stdout).toString('utf8')
       const err = Buffer.concat(stderr).toString('utf8')
-      if (prefix && !endedBy) return resolve(classified(out, err, work, code, prefix, collectNames))
+      if (prefix && !endedBy) return resolve(classified(out, err, work, code, prefix, collectNames, probe))
       if (code !== 0 || endedBy) {
         const hint = diagnostic(err + '\n' + out, work)
         return resolve(problem('隔离检查失败' + (hint ? '\n' + hint : '，请检查运行环境或依赖')))
@@ -199,8 +252,12 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
   })
 }
 
-export async function runChecks(dir, paths, signal, {classify = false, collectNames = false} = {}) {
+export async function runChecks(dir, paths, signal, {classify = false, collectNames = false, targets} = {}) {
   if (collectNames && !classify) return problem('收集测试名称需要结构化检查')
+  if (targets !== undefined && (!collectNames || !Array.isArray(targets) || !targets.length ||
+      !targets.every(f => Array.isArray(paths) && paths.includes(f) && !f.endsWith('.test.mjs')))) {
+    return problem('需要本单的实现文件清单')
+  }
   if (process.platform !== 'darwin' || process.arch !== 'arm64') {
     return problem('当前平台无法提供受限检查，只支持安装了 sandbox-exec 的 Apple 芯片 Mac')
   }
@@ -250,19 +307,29 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
       if (!result.ok) return problem(path + ' ' + kind + ' 语法检查未通过。' + result.output)
     }
     let total = 0
-    const failures = [], names = []
+    const failures = [], names = [], controls = []
+    const modules = targets?.filter(moduleTarget)
     for (const path of tests) {
-      const result = await isolated(work, 'test', path, stop, classify, collectNames)
+      const observe = modules?.length ? {targets:modules, token:randomUUID()} : undefined
+      const result = await isolated(work, 'test', path, stop, classify, collectNames, observe)
+      if (result.classification === 'evidence') return result
       if (result.classification === 'assertion') {
         failures.push(path+' '+result.output)
         continue
       }
       if (!result.ok) return problem(path + ' ' + result.output)
+      if (targets) controls.push({path, names: result.names})
       if (collectNames) names.push(...result.names)
       total += result.count
     }
     if (stop.aborted) return problem('检查已取消或超时')
     if (failures.length) return {ok:false, classification:'assertion', output:failures.join('\n').slice(0, 2000)}
+    for (const {path,names} of controls) {
+      const probe = {names,token:randomUUID(),control:true}
+      const check = await isolated(work,'test',path,stop,true,true,probe)
+      if (stop.aborted) return problem('检查已取消或超时')
+      if (!check.ok) return {ok:false,classification:'evidence',output:'未验证每项测试的断言'}
+    }
     const output = [
       syntax.length ? '语法与解析检查通过 ' + syntax.length + ' 个文件。' : '',
       syntax.some(p => types.get(extname(p)) === 'TypeScript') ? 'TypeScript 仅检查可擦除语法，不检查类型。' : '',
