@@ -96,7 +96,7 @@ export function createSpeech({dir,isConfigured,resolveSecret,saveSecret,fetchImp
       let media
       if(prior){
         ensure(!prior.taskId.includes(secret),'UNCERTAIN')
-        media=await service.collect(prior.taskId,signal)
+        media=await service.collect(prior.taskId,signal,body.style)
       }else{
         await mkdir(dir,{mode:0o700,recursive:true})
         ensure(!(await lookup(id)),'BUSY')

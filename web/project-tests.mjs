@@ -4,15 +4,17 @@
 import {spawn} from 'node:child_process'
 import assert from 'node:assert'
 import {randomUUID} from 'node:crypto'
-import {lstat, mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises'
+import {copyFile, lstat, mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {dirname, extname, join} from 'node:path'
 import {fileURLToPath} from 'node:url'
 import {allowed, readSource} from './project-files.mjs'
+import {checkCSS} from './project-css.mjs'
 import {sanitizeText} from './research-sources.mjs'
 
 const SANDBOX = '/usr/bin/sandbox-exec'
 const NODE = fileURLToPath(new URL('../native/runtime/node_modules/node-bin-darwin-arm64/bin/node', import.meta.url))
+const TYPESCRIPT = fileURLToPath(new URL('./node_modules/typescript/lib/typescript.js', import.meta.url))
 const PYTHON_ROOT = '/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework'
 const PYTHON = PYTHON_ROOT + '/Versions/3.9/Resources/Python.app/Contents/MacOS/Python'
 const PROFILE = `(version 1)
@@ -34,11 +36,23 @@ const TS_PARSE = `import {stripTypeScriptTypes} from 'node:module'
 import {readFileSync} from 'node:fs'
 import {SourceTextModule} from 'node:vm'
 new SourceTextModule(stripTypeScriptTypes(readFileSync(process.argv[1],'utf8'),{mode:'strip'}))`
+// This process sees only the pinned parser and inert text. No project
+// tsconfig, plugins, compiler host, resolution, emit or evaluation.
+const TSX_PARSE = `const ts=require('./parser.cjs')
+if(ts.version!=='5.9.3')process.exit(2)
+const text=require('node:fs').readFileSync(process.argv[1],'utf8')
+const file=ts.createSourceFile('input.tsx',text,ts.ScriptTarget.Latest,false,ts.ScriptKind.TSX)
+const first=file.parseDiagnostics[0]
+if(first){
+  const at=file.getLineAndCharacterOfPosition(first.start??0)
+  process.stderr.write('TSXError: '+(at.line+1)+':'+(at.character+1)+' TS'+first.code+'\\n')
+  process.exitCode=1
+}`
 const PY_PARSE = "import sys; compile(open(sys.argv[1], encoding='utf-8-sig').read(), sys.argv[1], 'exec', dont_inherit=True)"
 const types = new Map([
   ['.json', 'JSON'], ['.js', 'JavaScript'], ['.mjs', 'JavaScript'], ['.cjs', 'JavaScript'],
   ['.ts', 'TypeScript'], ['.mts', 'TypeScript'], ['.py', 'Python'],
-  ['.html', 'asset'], ['.css', 'asset'], ['.md', 'asset'],
+  ['.html', 'asset'], ['.css', 'CSS'], ['.tsx', 'TSX'], ['.md', 'asset'],
 ])
 const MAX_OUTPUT = 48 * 1024
 const problem = output => ({ok: false, output})
@@ -194,6 +208,7 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
     '--disable-sigusr1', '--disable-proto=throw', '--disallow-code-generation-from-strings',
     '--max-old-space-size=96', '--disable-wasm-trap-handler', '--no-warnings',
     ...ts ? ['--input-type=module', '--experimental-vm-modules', '--eval', TS_PARSE]
+      : kind === 'TSX' ? ['--jitless', '--input-type=commonjs', '--eval', TSX_PARSE]
       : ['--jitless', ...(preload ? ['--import='+preload] : []),
           test ? '--test-reporter='+(prefix ? reporter(prefix,collectNames,probe?.control && probe.token) : 'tap') : '--check'],
     '--', file,
@@ -228,6 +243,7 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
       if (reason) return resolve(problem(reason))
       const out = Buffer.concat(stdout).toString('utf8')
       const err = Buffer.concat(stderr).toString('utf8')
+      if (kind === 'TSX' && code === 2) return resolve(problem('缺少受限运行环境 TypeScript 5.9.3'))
       if (prefix && !endedBy) return resolve(classified(out, err, work, code, prefix, collectNames, probe))
       if (code !== 0 || endedBy) {
         const hint = diagnostic(err + '\n' + out, work)
@@ -268,7 +284,7 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
   }
   const deadline = AbortSignal.timeout(16000)
   const stop = signal ? AbortSignal.any([signal, deadline]) : deadline
-  let work
+  let work, parser
   try {
     if (stop.aborted) return problem('检查已取消')
     const programs = [SANDBOX, NODE]
@@ -289,8 +305,28 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
       if (kind === 'JSON') {
         try { JSON.parse(text) } catch { return problem(path + ' 的 JSON 无法解析') }
       }
+      if (kind === 'CSS') {
+        const error = checkCSS(text)
+        if (error) return problem(path + ' ' + error)
+      }
       if (kind === 'asset') assets.push(path)
       else syntax.push(path)
+      if (kind === 'TSX') {
+        if (!parser) {
+          if (await realpath(TYPESCRIPT).catch(() => '') !== TYPESCRIPT ||
+              !(await lstat(TYPESCRIPT)).isFile()) return problem('缺少受限运行环境 TypeScript，未检查 TSX')
+          parser = await realpath(await mkdtemp(join(tmpdir(), 'maoe-tsx-')))
+          await copyFile(TYPESCRIPT,join(parser,'parser.cjs'))
+        }
+        // Keep .tsx files out of the executable workspace, including tests
+        // which try to load unrecognized extensions through require().
+        const file = 'input-' + syntax.length + '.txt'
+        await writeFile(join(parser,file),text,{flag:'wx',mode:0o400})
+        const result = await isolated(parser,kind,file,stop)
+        if (!result.ok && result.output.startsWith('缺少受限运行环境')) return result
+        if (!result.ok) return problem(path + ' TSX 语法检查未通过。' + result.output)
+        continue
+      }
       if (path.endsWith('.test.mjs')) {
         if (!text.includes('node:test')) return problem(path + ' 未使用 node:test')
         tests.push(path)
@@ -302,13 +338,17 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
     if (classify && !tests.length) return problem('维护检查要求至少一个获批的 .test.mjs 测试文件')
     for (const path of syntax) {
       const kind = types.get(extname(path))
-      if (kind === 'JSON') continue
+      if (['JSON','CSS','TSX'].includes(kind)) continue
       const result = await isolated(work, kind, path, stop)
       if (!result.ok) return problem(path + ' ' + kind + ' 语法检查未通过。' + result.output)
     }
     let total = 0
     const failures = [], names = [], controls = []
     const modules = targets?.filter(moduleTarget)
+    if (targets && !modules.length && !(paths.some(p=>p.endsWith('.html')) &&
+        targets.some(p=>/\.(?:css|html)$/.test(p)))) {
+      return {ok:false,classification:'evidence',output:'仅有静态检查目标，无法验证实现模块或页面交互'}
+    }
     for (const path of tests) {
       const observe = modules?.length ? {targets:modules, token:randomUUID()} : undefined
       const result = await isolated(work, 'test', path, stop, classify, collectNames, observe)
@@ -330,17 +370,23 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
       if (stop.aborted) return problem('检查已取消或超时')
       if (!check.ok) return {ok:false,classification:'evidence',output:'未验证每项测试的断言'}
     }
+    const staticReport = [
+      paths.some(p => p.endsWith('.css')) ? 'CSS 仅检查结构，未验证属性兼容性或视觉效果。' : '',
+      paths.some(p => p.endsWith('.tsx')) ? 'TSX 仅检查语法，未检查类型、解析依赖、执行框架构建或验证视觉效果。' : '',
+    ].filter(Boolean).join('\n')
     const output = [
       syntax.length ? '语法与解析检查通过 ' + syntax.length + ' 个文件。' : '',
+      staticReport,
       syntax.some(p => types.get(extname(p)) === 'TypeScript') ? 'TypeScript 仅检查可擦除语法，不检查类型。' : '',
       assets.length ? '仅作为材料读取，未验收内容或外观的文件有 ' + assets.join('、') + '。' : '',
       total ? 'node:test 共 ' + total + ' 项通过，运行了 ' + tests.length + ' 个测试文件。'
         : '本阶段没有运行 node:test，不能据此确认功能通过。',
     ].filter(Boolean).join('\n')
-    return {ok: Boolean(syntax.length), output: output.slice(0, 1500), ...(collectNames ? {names} : {})}
+    return {ok: Boolean(syntax.length), output: output.slice(0, 1500),
+      ...(staticReport ? {staticReport} : {}), ...(collectNames ? {names} : {})}
   } catch {
     return problem('检查未完成，请核对副本路径、文件权限和隔离运行环境')
   } finally {
-    if (work) await rm(work, {recursive: true, force: true})
+    await Promise.all([work,parser].filter(Boolean).map(dir=>rm(dir,{recursive:true,force:true})))
   }
 }

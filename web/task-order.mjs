@@ -84,8 +84,28 @@ export async function taskOrder({action, input, approval, signal}, fixture) {
   const base = join(home,'.maoe-independent'), root = join(base,'orders')
   await directory(base)
   const spec = ['preview','run'].includes(action) ? validate(input,id) : null
-  if (spec && !fixture) await (await import('./cloud-gate.mjs')).verifyProjectCloud(account)
-  const key = spec && digest(json(['order-v1',identity,routes,spec]))
+  let lease,binding,ticket
+  try {
+    if (spec && !fixture) {
+      binding = await (await import('./cloud-gate.mjs')).verifyProjectCloud(account,
+        {hold:action==='run' ? lock=>{lease=lock} : undefined})
+      if (spec.feedbackId) {
+        const {createIntake} = await import('./intake.mjs')
+        const intake = createIntake(join(base,'intake'))
+        const resolve = () => intake.feedback(id,spec.feedbackId)
+        ticket = await resolve()
+        if (lease) lease.checkTicket = async () => insist(json(ticket)===json(await resolve()),'FEEDBACK')
+      }
+    }
+    // A synthetic exercise remains separate evidence. It cannot close an
+    // engineering ticket or inherit its spending approval.
+    const identityScope = binding ? digest(json([identity,binding,ticket])) : identity
+    return await executeOrder({id,home,action,approval,signal,driver,fixture,context,identity,root,spec,lease,identityScope})
+  } finally { await lease?.release() }
+}
+
+async function executeOrder({id,home,action,approval,signal,driver,fixture,context,identity,root,spec,lease,identityScope}) {
+  const key = spec && digest(json(['order-v2',identityScope,routes,spec]))
   if (action === 'preview') approval = key
   insist(typeof approval === 'string' && hash.test(approval) && (!spec || key === approval), 'APPROVAL')
   const dir = join(root,approval), record = join(dir,'preview.json'), stop = join(dir,'stop.json')
@@ -114,6 +134,8 @@ export async function taskOrder({action, input, approval, signal}, fixture) {
   const result = {project:id, approval, status:'failed', steps:[], automaticReview:'pending'}
   if (spec.feedbackId) result.feedbackId = spec.feedbackId
   const guard = async () => {
+    await lease?.verify()
+    await lease?.checkTicket?.()
     const now = await context()
     insist(now.linked === true && now.id === id && now.home === home &&
       await directory(home,id !== 'maoe') === identity && await directory(dir) === instance, 'SCOPE')

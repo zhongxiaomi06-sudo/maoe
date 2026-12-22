@@ -12,6 +12,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -70,7 +71,75 @@ def lock(folder):
         yield
 
 
+@contextlib.contextmanager
+def project_lock(identity):
+    """Share a stable inode with the JS controller, independently of the lab PID lock."""
+    check(isinstance(identity, str) and re.fullmatch(r"[0-9]+-[0-9]+", identity), "项目身份异常")
+    owner = Path.home()
+    check(
+        owner.is_absolute()
+        and ".." not in owner.parts
+        and REGISTRY == owner / ".maoe-independent/intake/projects"
+        and LABS not in ROOT.parents
+        and not (ROOT.parent / "binding.json").exists(),
+        "请使用主仓控制器",
+    )
+    with contextlib.ExitStack() as stack:
+
+        def opened(name, flags, parent=None):
+            fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        # Resolve every component relative to an open directory. O_NOFOLLOW
+        # on just the final lock file cannot protect a redirected parent.
+        directory = os.O_RDONLY | os.O_DIRECTORY
+        current = opened(owner.anchor, directory)
+        for part in owner.parts[1:]:
+            current = opened(part, directory, current)
+        check(os.fstat(current).st_uid == os.getuid(), "主控目录异常")
+        for part in (".maoe-independent", "project-locks"):
+            if part == "project-locks":
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=current)
+            current = opened(part, directory, current)
+            st = os.fstat(current)
+            check(st.st_uid == os.getuid() and not st.st_mode & 0o077, "项目锁目录不私有")
+
+        name = identity + ".lock"
+        fd = opened(name, os.O_CREAT | os.O_RDWR, current)
+        st = os.fstat(fd)
+        check(
+            stat.S_ISREG(st.st_mode)
+            and st.st_uid == os.getuid()
+            and st.st_nlink == 1
+            and stat.S_IMODE(st.st_mode) == 0o600,
+            "项目锁文件异常",
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as err:
+            raise ValueError("本项目正在执行或复检，请稍后重试") from err
+        check(
+            os.path.samestat(st, os.stat(name, dir_fd=current, follow_symlinks=False)),
+            "项目锁已变更",
+        )
+        # Never unlink. Closing the descriptor releases the lock even on exit.
+        yield
+
+
+def protect(key):
+    """Hold an existing registration for a manual test, without executing commands."""
+    info = profile(key, allow_main=True)
+    with project_lock(info["identity"]):
+        check(profile(key, allow_main=True) == info, "项目登记已变更")
+        print(f"{key} 已进入测试保护，按回车或关闭输入结束保护。", flush=True)
+        sys.stdin.readline()
+
+
 def git(repo, *args):
+    if args and args[0] == "status":
+        args = ("--no-optional-locks", *args)  # Do not refresh the index during inspection.
     return subprocess.check_output(
         ["git", "--no-replace-objects", "-C", str(repo), *args], text=True, stderr=subprocess.PIPE
     ).strip()
@@ -332,7 +401,11 @@ def create(key, linked=False):
             (folder / "binding.json").chmod(0o600)
             (folder / "启动.command").write_text(launcher(key))
             (folder / "启动.command").chmod(0o700)
-            folder.rename(dest)
+            # The intake subprocess has already released its own project lock.
+            # Only publish this checkout if its registration is still current.
+            with project_lock(master["identity"]):
+                check(profile(key) == master, "主登记已变化，请重新关联")
+                folder.rename(dest)
     if not linked:
         print(dest / "启动.command")
 
@@ -545,7 +618,8 @@ def run(key, no_open, models, offline=False):
 def refresh(key):
     """Only advance to a local, clean main. Never overwrite a project experiment."""
     folder, tool, _, record = binding(key)
-    with lock(folder):
+    with lock(folder), project_lock(record["identity"]):
+        check(binding(key)[3] == record, "绑定已变化，请重新复核")
         check(
             git(ROOT, "branch", "--show-current") == "main"
             and not git(ROOT, "status", "--porcelain"),
@@ -647,7 +721,9 @@ def inspect_changes(tool, record):
 
 def review(key, approved=None):
     folder, tool, _, record = binding(key)
-    with lock(folder):
+    guard = project_lock(record["identity"]) if approved else contextlib.nullcontext()
+    with lock(folder), guard:
+        check(binding(key)[3] == record, "绑定已变化，请重新复核")
         head, summary = inspect_changes(tool, record)
         print(summary)
         if not approved:
@@ -709,6 +785,7 @@ def main():
             "review",
             "pr",
             "refresh",
+            "protect",
             "check",
             "save",
             "handoff",
@@ -771,16 +848,22 @@ def main():
     if args.action == "create":
         create(args.id)
     elif args.action in ("check", "save", "handoff"):
-        folder, tool, home, record = binding(args.id)
+        folder, _, home, record = binding(args.id)
         with lock(folder):
+            check(binding(args.id)[3] == record, "绑定已变化，请重新复核")
+            # Older checkouts do not arbitrate writes with the shared project lock.
+            # The current controller owns that lock. Keep only the lab's store
+            # and disable all account/model access, including for linked labs.
             subprocess.run(
-                [node(tool), "tools/intake.mjs", args.action, args.id],
-                cwd=tool,
-                env=environment(home, args.id, record["port"]),
+                [node(ROOT), "tools/intake.mjs", args.action, args.id],
+                cwd=ROOT,
+                env=environment(home, args.id, record["port"], models=False),
                 check=True,
             )
     elif args.action == "refresh":
         refresh(args.id)
+    elif args.action == "protect":
+        protect(args.id)
     elif args.action == "run":
         return run(args.id, args.no_open, args.models, args.offline)
     elif args.action in ("review", "pr"):

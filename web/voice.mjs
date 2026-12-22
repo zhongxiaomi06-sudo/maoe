@@ -166,8 +166,8 @@ function downloadURL(value, sign, style) {
   const url = new URL(value)
   check(!url.username && !url.password && !url.href.includes(sign) && !decodeURIComponent(url.href).includes(sign))
   if (url.hostname === dashHost) {
-    // Resumed jobs carry only a task ID. Preserve the provider's signed query
-    // verbatim and upgrade the scheme before issuing any network request.
+    // Standalone task lookup may lack a style. A stored take supplies its
+    // original model on resume. Preserve the signed query byte for byte.
     check(style === undefined || style === '5' || style === '6')
     check(['http:', 'https:'].includes(url.protocol) && !url.port && value === url.href &&
       !value.includes('#') && /^\/(?:[\w.-]+\/)*[\w.-]+\.wav$/.test(url.pathname))
@@ -176,15 +176,17 @@ function downloadURL(value, sign, style) {
   return url.href
 }
 
-// DashScope's 48 kHz mono PCM16 output can retain both streaming length
-// markers. Only replace that exact pair after receiving whole samples.
+// DashScope's 24/48 kHz mono PCM16 output can retain both streaming length
+// markers. Only repair this exact pair after receiving complete samples.
 function finalizeDashWav(bytes, headers) {
   const length = headers.get('content-length')
   check(!headers.has('content-range') && (length === null || length === String(bytes.length)))
-  check(bytes.length > 44 && bytes.length % 2 === 0 && bytes.toString('latin1', 0, 4) === 'RIFF' &&
+  check(bytes.length > 44 && bytes.length % 2 === 0)
+  const rate = bytes.readUInt32LE(24)
+  check((rate === 24000 || rate === 48000) && bytes.toString('latin1', 0, 4) === 'RIFF' &&
     bytes.toString('latin1', 8, 16) === 'WAVEfmt ' && bytes.readUInt32LE(16) === 16 &&
-    bytes.readUInt16LE(20) === 1 && bytes.readUInt16LE(22) === 1 && bytes.readUInt32LE(24) === 48000 &&
-    bytes.readUInt32LE(28) === 96000 && bytes.readUInt16LE(32) === 2 && bytes.readUInt16LE(34) === 16 &&
+    bytes.readUInt16LE(20) === 1 && bytes.readUInt16LE(22) === 1 &&
+    bytes.readUInt32LE(28) === rate * 2 && bytes.readUInt16LE(32) === 2 && bytes.readUInt16LE(34) === 16 &&
     bytes.toString('latin1', 36, 40) === 'data')
   const riff = bytes.readUInt32LE(4), data = bytes.readUInt32LE(40)
   if (riff === bytes.length - 8 && data === bytes.length - 44) return
@@ -290,13 +292,14 @@ export function voiceService({resolveSecret, fetchImpl = fetch, delay = wait}) {
     return {list, total: data.total}
   }
 
-  async function run(mode, input, external, onAccepted) {
+  async function run(mode, input, external, onAccepted, resumeStyle) {
     const timeout = AbortSignal.timeout(90000)
     try {
       const signal = external ? AbortSignal.any([external, timeout]) : timeout
       signal.throwIfAborted()
       let body, style, pagination
-      if (mode === 'collect') check(identifier(input), 'INPUT')
+      if (mode === 'collect') check(identifier(input) &&
+        (resumeStyle === undefined || voiceModels.some(m => m.style === resumeStyle)), 'INPUT')
       else if (mode === 'speakers') {
         const {page = 1, pageSize = 10} = parameters(input, {
           page: n => n === undefined || (Number.isSafeInteger(n) && n > 0),
@@ -315,7 +318,7 @@ export function voiceService({resolveSecret, fetchImpl = fetch, delay = wait}) {
       if (mode === 'speakers') return await listSpeakers(pagination, sign, signal)
       if (mode === 'collect') {
         check(!String(input).includes(sign), 'INPUT')
-        return await poll(input, sign, signal)
+        return await poll(input, sign, signal, resumeStyle)
       }
       check(!body.includes(JSON.stringify(sign).slice(1, -1)), 'INPUT')
 
@@ -337,7 +340,7 @@ export function voiceService({resolveSecret, fetchImpl = fetch, delay = wait}) {
   }
   return {
     render: (input, signal, onAccepted) => run('render', input, signal, onAccepted),
-    collect: (taskId, signal) => run('collect', taskId, signal),
+    collect: (taskId, signal, style) => run('collect', taskId, signal, undefined, style),
     speakers: (input = {}, signal) => run('speakers', input, signal),
   }
 }

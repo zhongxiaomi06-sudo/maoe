@@ -1,7 +1,9 @@
 // The project root is already selected by the host. Never use Git's upward
 // discovery to turn an enclosing repository into this project's authority.
 import {execFile} from 'node:child_process'
-import {lstat,mkdir,realpath,rmdir} from 'node:fs/promises'
+import {constants} from 'node:fs'
+import {createHash} from 'node:crypto'
+import {lstat,mkdir,realpath,rmdir,open} from 'node:fs/promises'
 import {homedir} from 'node:os'
 import {dirname,isAbsolute,join,resolve,sep} from 'node:path'
 
@@ -88,6 +90,40 @@ async function readHead(root,dir){
   }
   check(oid.test(head)&&await git(root,['rev-parse','--verify','HEAD^{commit}'])===head)
   return head
+}
+
+// Only hashes leave this function. Reading the raw index avoids git status
+// refreshing the very cache we are trying to protect, even for unborn HEAD.
+async function metadata(path){
+  const f=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
+    .catch(e=>{if(e.code!=='ENOENT')throw e})
+  if(!f)return null
+  try{
+    const st=await f.stat()
+    check(st.isFile()&&st.nlink===1&&st.size<=128*1024*1024)
+    const digest=createHash('sha256')
+    let n=0
+    for await(const chunk of f.createReadStream({autoClose:false})){
+      n+=chunk.length
+      check(n<=st.size)
+      digest.update(chunk)
+    }
+    const after=await lstat(path)
+    check(n===st.size&&st.size===after.size&&identity(st)===identity(after)&&st.ctimeMs===after.ctimeMs,'CHANGED')
+    return digest.digest('hex')
+  }finally{await f.close()}
+}
+
+export async function gitBaseline(root){
+  const {head,identity}=await ensureProjectGit(root)
+  const dir=join(root,'.git')
+  const [pointer,index,tracking]=await Promise.all([
+    metadata(join(dir,'HEAD')),metadata(join(dir,'index')),
+    git(root,['for-each-ref','--format=%(refname)%00%(objectname)%00%(symref)','refs/remotes/'])
+  ])
+  check(pointer&&await directory(dir)===identity,'CHANGED')
+  const state=createHash('sha256').update(JSON.stringify([pointer,index,tracking])).digest('hex')
+  return {identity,head,state}
 }
 
 export async function ensureProjectGit(root,{initialize=false}={}){

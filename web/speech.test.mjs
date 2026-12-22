@@ -208,6 +208,84 @@ test('accepted jobs resume using GET only, unacknowledged jobs never silently re
   assert.equal(f.calls.length, 5)
 })
 
+const dashURL = 'https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/output/test.wav?temporary=fixture'
+const dashReady = json({status:2,voiceUrl:dashURL})
+function streamAudio(rate,corrupt=false) {
+  const data = Buffer.from(wav)
+  data.writeUInt32LE(0x7fffffbf,4)
+  data.writeUInt32LE(rate,24)
+  data.writeUInt32LE(rate*2+(corrupt ? 1 : 0),28)
+  data.writeUInt32LE(0x7fffff9b,40)
+  data.writeInt16LE(-1234,44)
+  return () => new Response(data,{headers:{'content-type':'audio/x-wav'}})
+}
+
+test('24/48 kHz completed takes recover via the same task after restart and malformed media without rebilling',async t => {
+  for (const [style,rate] of [['5',24000],['6',48000]]) {
+    const f = await fixture(t)
+    const input = {style,modelParams:{format:'wav'}}
+    const q = await f.quote(input)
+    f.queue.push(accepted,lost,dashReady,streamAudio(rate,true),dashReady,streamAudio(rate))
+    await assert.rejects(f.take(q,input),{code:'NETWORK'})
+    f.restart()
+    assert.equal((await f.quote(input)).pending,true)
+    await assert.rejects(f.take(q,{...input,approvedCharacters:0}),{code:'PROTOCOL'})
+    assert.deepEqual(await readdir(f.dir),[q.id+'.json'])
+    f.restart()
+    assert.equal((await f.quote(input)).pending,true)
+    const body = {action:'render',...line,...input,id:q.id,approvedCharacters:0}
+    const resumed = await endpoint(f)(body)
+    assert.equal(resumed.body.source,'resume')
+    assert.equal(resumed.body.format,'wav')
+    const buffer = Buffer.from(resumed.body.audio,'base64')
+    assert.equal(buffer.readUInt32LE(4),buffer.length-8)
+    assert.equal(buffer.readUInt32LE(24),rate)
+    assert.equal(buffer.readUInt32LE(28),rate*2)
+    assert.equal(buffer.readUInt32LE(40),buffer.length-44)
+    assert.equal(buffer.readInt16LE(44),-1234)
+    f.restart()
+    assert.equal((await f.quote(input)).cached,true)
+    const cached = await endpoint(f)(body)
+    assert.equal(cached.body.source,'cache')
+    assert.equal(cached.body.audio,resumed.body.audio)
+    assert.equal((await f.speech.studioTake({...line,...input})).cached,true)
+    assert.deepEqual(f.calls.map(c => c.method),['POST','GET','GET','GET','GET','GET'])
+    assert.deepEqual(JSON.parse(f.calls[0].body).modelParams,input.modelParams)
+    for (const index of [1,2,4]) assert.equal(f.calls[index].url,f.calls[1].url)
+    for (const index of [3,5]) assert.equal(f.calls[index].sign,null)
+  }
+})
+
+test('a persisted task cannot bypass the model restriction on a DashScope download',async t => {
+  const f = await fixture(t)
+  const q = await f.quote()
+  f.queue.push(accepted,dashReady,dashReady,streamAudio(48000))
+  await assert.rejects(f.take(q),{code:'PROTOCOL'})
+  f.restart()
+  await assert.rejects(f.take(q,{approvedCharacters:0}),{code:'PROTOCOL'})
+  assert.deepEqual(f.calls.map(c => c.method),['POST','GET','GET'])
+  assert.equal((await f.quote()).pending,true)
+})
+
+test('an interrupted download with whole PCM samples is not cached and can be retried without another POST',async t => {
+  const f = await fixture(t)
+  const input = {style:'5'}
+  const q = await f.quote(input)
+  const first = new Uint8Array(await streamAudio(24000)().arrayBuffer())
+  let sent = false
+  const interrupted = () => new Response(new ReadableStream({pull(controller) {
+    if (sent) controller.error(Error('synthetic transport failure'))
+    else { sent = true; controller.enqueue(first) }
+  }}),{headers:{'content-type':'audio/x-wav'}})
+  f.queue.push(accepted,dashReady,interrupted,dashReady,streamAudio(24000))
+  await assert.rejects(f.take(q,input),{code:'NETWORK',message:'NETWORK'})
+  assert.deepEqual(await readdir(f.dir),[q.id+'.json'])
+  f.restart()
+  assert.equal((await f.take(q,{...input,approvedCharacters:0})).source,'resume')
+  assert.deepEqual(f.calls.map(c => c.method),['POST','GET','GET','GET','GET'])
+  assert.equal(f.calls[1].url,f.calls[3].url)
+})
+
 test('local enrollment requires consent and valid library access, never overwrites credentials',async t=>{
   const f=await fixture(t,false)
   const connect={action:'connect',saveLocally:true,sign:oneTime}

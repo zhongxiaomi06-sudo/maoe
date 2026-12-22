@@ -19,6 +19,9 @@ const states = {
   accepted:['已验收','已记录本机确认。请从交付目录取用独立版本。'],
 }
 const issues = {
+  FEEDBACK:'未找到本项目有效的反馈。请从项目接入页的原记录创建工单。',
+  FEEDBACK_BUSY:'该反馈已有关联工单，请从原回执继续或核对用量，不能重复派发。',
+  LOCK_UNAVAILABLE:'项目保护锁不可用。请核对本机权限和系统 Python，未开始派发。',
   TEST_TARGET:'需要可导入的实现模块，或带交互验收的 HTML、CSS。仅材料和语法检查无法验收功能。',
   TEST_EVIDENCE:'冻结测试缺少断言或实现加载证据。请核对每个用例内直接使用的 node:assert 断言和本单模块，重新预览。',
   TEST_ENVIRONMENT:'本机缺少受限测试环境，未派发返工。请核对 Mac 平台与依赖。',
@@ -28,7 +31,7 @@ const issues = {
   INPUT:'请检查目标、相对路径、测试步骤和授权上限。',
   NO_CHANGE:'没有产生可交付的改动。', CHANGED:'版本或授权范围已变动，请重新核对并预览。',
   SCOPE:'请核对项目与文件范围。涉及已有文件时，需明确允许发送所选源码。', NOT_LINKED:'请先关联本项目的主控账号。',
-  NO_ROUTE:'当前订阅、用量或剩余时间无法满足任务要求。', BUSY:'本项目有任务正在处理，请刷新记录。',
+  NO_ROUTE:'当前订阅、用量或剩余时间无法满足任务要求。', BUSY:'该项目正在其他窗口运行或受测试保护。请核对记录后再试。',
   REMOTE:'请核对已登记项目的 GitHub 远端。', APPROVAL:'授权摘要已失效，请重新预览。',
   CLOUD_REQUIRED:'请先为本项目关联可验证的 GitHub 仓库。', CLOUD_MISMATCH:'GitHub 仓库已变更，请重新核对。',
   MISSING:'请检查只读文件是否存在。', LIMIT:'本单超出可发送的文件大小或调用上限。',
@@ -173,7 +176,7 @@ function render(order) {
   if (order.ui?.steps) rows.push(['页面验收',[order.ui.entry,...order.ui.steps.map(s =>
     [s.action,s.selector,s.value].filter(v => v !== undefined).join(' '))].join('\n')])
   if (order.tests?.length) rows.push(['冻结测试',order.tests.join('\n')])
-  if (order.feedbackId) rows.push(['反馈编号',order.feedbackId])
+  if (order.feedbackId) rows.push(['反馈编号',order.feedbackId],['已返工',(order.repairs||0)+' 次'])
   rows.push(['审批摘要',el('code',approval)])
   $('scope').replaceChildren(el('h3','本单范围'),facts(rows))
   $('progress').replaceChildren()
@@ -304,6 +307,17 @@ async function init() {
     }
     lock(false)
     await historyList().catch(() => message('暂时无法读取本项目记录。'))
+    const target = new URLSearchParams(location.hash.slice(1))
+    if (target.has('order') || target.has('feedback')) {
+      if (target.get('project') !== project) return message('该反馈属于其他窗口。请从对应项目进入。')
+      const key = target.get('feedback')
+      if (validApproval(target.get('order'))) return submit('status',target.get('order'))
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(key))
+        return message('反馈编号无效，请返回项目接入重新选择。')
+      $('limits').open = true
+      $('feedback').value = key
+      message('已关联反馈 '+key.slice(0,8)+'，未带入正文。请填写可复现的步骤、预期结果和文件范围。预览后仍需单独授权。')
+    }
   } catch {
     $('connection').textContent = '无法核对当前项目'
     $('history').replaceChildren(el('p','请登录 DeepSeek Harness 后刷新。'))

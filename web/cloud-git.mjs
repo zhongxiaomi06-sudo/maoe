@@ -4,11 +4,12 @@ import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 import {homedir,userInfo} from 'node:os'
 import {join} from 'node:path'
-import {mkdir,writeFile,lstat,readdir,rmdir} from 'node:fs/promises'
+import {mkdir,writeFile,lstat,readdir} from 'node:fs/promises'
 import {setTimeout as delay} from 'node:timers/promises'
 import {createHash} from 'node:crypto'
 import {directory,registration} from './lab-entry.mjs'
 import {ensureProjectGit} from './git-policy.mjs'
+import {namedLock} from './project-lock.mjs'
 
 const exec=promisify(execFile)
 const gh='/opt/homebrew/bin/gh'
@@ -82,11 +83,11 @@ function defaultSlug(id){
 async function claim(dir,path,data){
   // Per-project locks do not protect a repository shared between two ids.
   // Serialize only the local scan and exclusive write, never a network call.
-  const lock=join(dir,'.lock-claim')
+  let release
   for(let attempt=0;;attempt++){
-    try{await mkdir(lock,{mode:0o700});break}
+    try{release=await namedLock(dir,'claim');break}
     catch(e){
-      check(e.code==='EEXIST'&&attempt<40,'CLOUD_BUSY')
+      check(e.code==='BUSY'&&attempt<40,'CLOUD_BUSY')
       await delay(50)
     }
   }
@@ -96,7 +97,7 @@ async function claim(dir,path,data){
         check((await registration(join(dir,name))).repository!==data.repository,'CLOUD_DUPLICATE')
     }
     await writeFile(path,JSON.stringify(data),{flag:'wx',mode:0o600})
-  }finally{await rmdir(lock)}
+  }finally{await release()}
 }
 export async function cloudProject(p,local,{owner=homedir(),initialize=false,slug,transport}={}){
   check(/^[a-z][a-z0-9_-]{1,60}$/.test(p.id)&&p.parked!==true&&await directory(p.root,false)===p.identity)
