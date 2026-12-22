@@ -46,6 +46,7 @@
   'use strict';
 
   const shapes = {
+    'mic': '<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/>',
     'align-left': '<path d="M21 5H3" /><path d="M15 12H3" /><path d="M17 19H3" />',
     'arrow-left': '<path d="m12 19-7-7 7-7" /><path d="M19 12H5" />',
     'arrow-right': '<path d="M5 12h14" /><path d="m12 5 7 7-7 7" />',

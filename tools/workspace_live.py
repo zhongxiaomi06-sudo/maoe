@@ -9,7 +9,7 @@ import re
 
 from playwright.sync_api import sync_playwright
 
-ORIGIN = "http://127.0.0.1:4827"
+ORIGIN = "http://127.0.0.1:4858"
 NAME = "迎新读书会参加指南"
 IDEA = (
     "想给第一次参加校园读书会的新同学做一页纸的参加指南，"

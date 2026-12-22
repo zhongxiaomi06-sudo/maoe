@@ -8,7 +8,7 @@
 
 ## 本地模型实测
 
-使用已安装的 `qwen2.5:7b`，量化 Q4_K_M，Ollama 0.30.7。模型清单摘要为 `845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e`。独立进程仅监听本机 11984 端口，服务日志确认云功能已关闭。推理并行数为 1，上下文窗口 8192。未下载模型，未使用外部工具或生产数据。
+使用已安装的 `qwen2.5:7b`，量化 Q4_K_M，Ollama 0.30.7。模型清单摘要为 `845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e`。独立进程仅监听本机 11985 端口，服务日志确认云功能已关闭。推理并行数为 1，上下文窗口 8192。未下载模型，未使用外部工具或生产数据。
 
 每次试验先规划，两个节点各算一个渠道，再由依赖它们的第三个节点合并。每个节点均有难度判断和文本生成。开启复核时再调用同一模型评审各节点。程序重新读取交付文件，按行去除首尾空白后核对精确文本，同时检查图结构、调用数和 token 合计。表内耗时从引擎启动运行到客户端关闭，包含本地落盘。点击样本查看完整记录。
 
@@ -30,16 +30,16 @@
 使用已有模型的可信 Ollama 实例。需要复现本次服务配置时可在独立终端启动以下本地服务。其他端口也可通过 `--port` 指定。
 
 ```sh
-OLLAMA_NO_CLOUD=1 OLLAMA_NOPRUNE=1 OLLAMA_HOST=127.0.0.1:11984 OLLAMA_NUM_PARALLEL=1 OLLAMA_CONTEXT_LENGTH=8192 ollama serve
+OLLAMA_NO_CLOUD=1 OLLAMA_NOPRUNE=1 OLLAMA_HOST=127.0.0.1:11985 OLLAMA_NUM_PARALLEL=1 OLLAMA_CONTEXT_LENGTH=8192 ollama serve
 ```
 
 在项目根目录运行四组命令。每轮会创建独立的运行目录。
 
 ```sh
-uv run maoe benchmark-local --model qwen2.5:7b --port 11984 --strategy serial
-uv run maoe benchmark-local --model qwen2.5:7b --port 11984 --no-review
-uv run maoe benchmark-local --model qwen2.5:7b --port 11984
-uv run maoe benchmark-local --model qwen2.5:7b --port 11984 --case asymmetric
+uv run maoe benchmark-local --model qwen2.5:7b --port 11985 --strategy serial
+uv run maoe benchmark-local --model qwen2.5:7b --port 11985 --no-review
+uv run maoe benchmark-local --model qwen2.5:7b --port 11985
+uv run maoe benchmark-local --model qwen2.5:7b --port 11985 --case asymmetric
 ```
 
 归档保留创建时的相对路径。用以下命令读取随仓库交付的副本，无需模型或网络。

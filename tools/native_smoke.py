@@ -39,7 +39,7 @@ def launch_address(process):
 
 
 @contextmanager
-def host(local=False):
+def host(local=False, *, research_snapshot=None):
     node = shutil.which("node")
     binary = Path(
         os.environ.get("DSH_BIN", ROOT / "native/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js")
@@ -62,6 +62,17 @@ def host(local=False):
         overlay[1]["config"] = {"provider": "maoe-local", "model": "qwen2.5:7b"}
     with TemporaryDirectory(prefix="maoe-native-") as folder:
         home = Path(folder).resolve()
+        if research_snapshot is not None:
+            # Seed the same default store that the unified DSH plugin reopens.
+            # Do not override MAOE_DELIVERY_DIR or bypass the real storage backend.
+            base = home / ".maoe-independent"
+            records = base / "records"
+            research = records / "research"
+            for directory in (base, records, research):
+                directory.mkdir(mode=0o700)
+            with (research / "maoe_research.json").open("x", encoding="utf-8") as target:
+                os.fchmod(target.fileno(), 0o600)
+                json.dump(research_snapshot, target, ensure_ascii=False)
         patch = home / "test.yml"
         patch.write_text(json.dumps(overlay, ensure_ascii=False))
         env = {

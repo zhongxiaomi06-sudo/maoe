@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const ark = {
-  provider: 'ark', model: 'deepseek-v4-1-flash-261017', via: '火山方舟 · DSH pi-ai',
+  provider: 'ark', model: 'deepseek-v4-1-flash-261214', via: '火山方舟 · DSH pi-ai',
   baseURL: 'https://ark.cn-beijing.volces.com/api/v3', key: 'ARK_API_KEY',
 }
 const official = {
@@ -14,14 +14,22 @@ const official = {
   baseURL: 'https://api.deepseek.com', key: 'DEEPSEEK_API_KEY',
 }
 
+export const independentProfile = () => join(homedir(), '.maoe-independent', 'profile')
+
 export async function readKey(parse, ref) {
   // Match DSH's owner-only file policy. Do not fall back to shell or project variables.
-  const path = join(homedir(), '.dsh', '.credentials.yaml')
+  if (ref !== ark.key && ref !== official.key) return
+  const profile = independentProfile()
+  const path = join(profile, '.credentials.yaml')
   try {
+    for (const parent of [join(profile, '..'), profile]) {
+      const st = await fs.lstat(parent)
+      if (!st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o022)) return
+    }
     const handle = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {
       const stat = await handle.stat()
-      if (!stat.isFile() || (stat.mode & 0o077) || stat.uid !== process.getuid() ||
+      if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) || stat.uid !== process.getuid() ||
           stat.size > 1024 * 1024) return
       const value = parse(await handle.readFile('utf8'), path).refs.get(ref)
       if (typeof value === 'string' && /^[!-~]{1,4096}$/.test(value)) return value

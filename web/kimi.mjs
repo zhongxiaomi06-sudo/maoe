@@ -4,11 +4,17 @@ import childProcess from 'node:child_process'
 import {mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile} from 'node:fs/promises'
 import {homedir, tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {reviewer, reviewImages, verifyVisual, visualInput} from './kimi-acp.mjs'
 
 const CLI = '/opt/homebrew/bin/kimi'
 const MODEL = 'kimi-code/k3.1-pro'
 const HOME = join(homedir(), '.kimi-code')
 const VIA = 'Kimi Code CLI · OAuth'
+// A host-only one-shot grant. JSON requests cannot opt into the larger
+// allowance reserved for authoring the independent Studio acceptance tests.
+export const STUDIO_TEST_ORDER = Symbol('Studio independent Kimi test author')
+export const STUDIO_CODE_ORDER = Symbol('Studio code generation over a private channel')
+export const STUDIO_TEST_LIMIT = Object.freeze({tokens:6144, chars:10000})
 const AGENT = `---
 name: maoe-reviewer
 description: Independent text reviewer for MAOE.
@@ -18,7 +24,7 @@ subagents: []
 你是独立审阅人。只处理本次提供的文本，返回最终答复。禁止工具调用、执行命令和访问外部资料。
 `
 // No global config, MCP servers, hooks, extra agents, custom endpoints or keys.
-const CONFIG = `default_model = "kimi-code/k3.1-pro"
+const config = (deep, visual, testOrder) => `default_model = "kimi-code/k3.1-pro"
 [providers."managed:kimi-code"]
 type = "kimi"
 base_url = "https://api.kimi.com/coding/v1"
@@ -27,11 +33,11 @@ oauth = { storage = "file", key = "oauth/kimi-code" }
 [models."kimi-code/k3.1-pro"]
 provider = "managed:kimi-code"
 model = "k3.1-pro"
-max_context_size = 32768
-capabilities = ["thinking", "always_thinking", "tool_use"]
+max_context_size = ${deep ? 65536 : 32768}
+capabilities = [${visual ? '"image_in", ' : ''}"thinking", "always_thinking", "tool_use"]
 support_efforts = ["low", "high", "max"]
-default_effort = "low"
-max_output_size = 2048
+default_effort = "${deep ? 'high' : 'low'}"
+max_output_size = ${deep ? 16384 : testOrder ? STUDIO_TEST_LIMIT.tokens : 2048}
 `
 
 function fail(code) {
@@ -48,14 +54,18 @@ function errorCode(error, stderr) {
   return 'UNAVAILABLE'
 }
 
-function run(args, cwd, home, timeout, signal) {
-  if (signal?.aborted) throw fail('TIMEOUT')
-  const env = {
+function environment(cwd, home) {
+  return {
     PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: cwd, KIMI_CODE_HOME: home,
     KIMI_DISABLE_TELEMETRY: '1', KIMI_DISABLE_CRON: '1', NO_COLOR: '1',
     KIMI_CODE_NO_AUTO_UPDATE: '1', KIMI_CODE_MODEL_CATALOG_REFRESH_ON_START: '0',
     KIMI_LOOP_MAX_ATTEMPTS_PER_STEP: '1', KIMI_LOOP_MAX_STEPS_PER_TURN: '1',
   }
+}
+
+function run(args, cwd, home, timeout, signal) {
+  if (signal?.aborted) throw fail('TIMEOUT')
+  const env = environment(cwd, home)
   return new Promise((resolve, reject) => {
     const options = {cwd, env, signal, timeout, killSignal: 'SIGKILL', maxBuffer: 128 * 1024}
     childProcess.execFile(CLI, args, options, (error, stdout, stderr) => {
@@ -103,24 +113,45 @@ function count(n) {
 
 // The CLI's stdout has no usage. Read only this run's isolated main-agent
 // journal. Never consult previous sessions or infer usage from text length.
-async function receipt(home) {
+async function journal(home, sessionId, author=false) {
   const sessions = join(home, 'sessions')
-  let wire
   try {
     const entries = await readdir(sessions, {recursive: true, withFileTypes: true})
     const files = entries.filter(e => e.isFile() && e.name === 'wire.jsonl' &&
       e.parentPath.endsWith('/agents/main'))
-    if (!files.length) return {model: null, input: null, output: null}
+    if (!files.length && !sessionId) return []
     if (files.length !== 1) throw fail('PROTOCOL')
+    if (sessionId && !files[0].parentPath.endsWith('/' + sessionId + '/agents/main')) throw fail('PROTOCOL')
     const path = join(files[0].parentPath, 'wire.jsonl')
-    if ((await stat(path)).size > 2_000_000) throw fail('LIMIT')
-    wire = jsonLines(await readFile(path, 'utf8'))
+    if ((await stat(path)).size > (author?12_000_000:2_000_000)) throw fail(author?'JOURNAL_LIMIT':'LIMIT')
+    return jsonLines(await readFile(path, 'utf8'))
   } catch (e) {
-    if (e.code === 'ENOENT') return {model: null, input: null, output: null}
+    if (e.code === 'ENOENT' && !sessionId) return []
     throw e
   }
-  let model = null, input = null, output = null, seen = false
+}
+
+function meter(wire) {
+  const turns = wire.filter(r => r?.type === 'usage.record' && r.usageScope === 'turn' && r.agentId === 'main')
+  if (turns.length > 1 || (turns[0]?.model && turns[0].model !== MODEL)) throw fail('PROTOCOL')
+  const u = turns[0]?.usage || {}
+  const parts = [u.inputOther, u.inputCacheRead ?? 0, u.inputCacheCreation ?? 0]
+  const input = parts.every(n => count(n) !== null) ? count(parts.reduce((a,b) => a+b)) : null
+  // CLI zeroes stand for missing usage, never free inference.
+  return {input:input || null, output:count(u.output) || null}
+}
+
+async function receipt(home, visual, testOrder = false, author=false) {
+  const wire = await journal(home, visual?.sessionId, author)
+  let model = null
   for (const item of wire) {
+    if (testOrder) {
+      if (item?.type === 'turn.step.retrying' || item?.event?.type === 'step.retrying') throw fail('NETWORK')
+      if (['tool.call', 'tool.result'].includes(item?.event?.type) ||
+          item?.event?.rawFinishReason === 'tool_calls' ||
+          (item?.type === 'profile.bind' && item.agentsMdPaths?.length)) throw fail('TOOL_DENIED')
+      if (item?.type === 'profile.bind' && item.thinkingEffort && item.thinkingEffort !== 'low') throw fail('PROTOCOL')
+    }
     if (item?.type === 'tool.started' ||
         (item?.type === 'llm.tools_snapshot' && item.tools?.length) ||
         (item?.type === 'profile.bind' && (item.activeToolNames?.length || item.subagents?.length))) {
@@ -134,48 +165,86 @@ async function receipt(home) {
     }
     if (item?.type === 'context.append_loop_event' && item.event?.type === 'step.end' &&
         ['length', 'max_tokens'].includes(item.event.rawFinishReason)) throw fail('LIMIT')
-    if (item?.type !== 'usage.record' || item.usageScope !== 'turn' || item.agentId !== 'main') continue
-    if (seen || (item.model && item.model !== MODEL)) throw fail('PROTOCOL')
-    seen = true
-    const u = item.usage || {}
-    const parts = [u.inputOther, u.inputCacheRead ?? 0, u.inputCacheCreation ?? 0]
-    if (parts.every(n => count(n) !== null)) input = count(parts.reduce((a, b) => a+b))
-    output = count(u.output)
   }
-  // With no usage chunk the CLI synthesizes zeroes. A non-empty prompt and
-  // response both require tokens, so those totals do not constitute evidence.
-  return {model, input: input || null, output: output || null}
+  return {model, ...meter(wire), ...(visual ? verifyVisual(wire, visual) : {})}
 }
 
-export async function callKimi({prompt, model, signal}) {
+async function observeFailure(error, home, sessionId, author=false) {
+  try {
+    const {input, output} = meter(await journal(home, sessionId, author))
+    if (input || output) error.observed = sessionId ? {partialInput:input, partialOutput:output} : {
+      ...(input ? {partialInput:input} : {}), ...(output ? {partialOutput:output} : {}),
+    }
+  } catch { /* A missing or ambiguous meter is unknown, never zero. */ }
+}
+
+function textAnswer(stdout, limit, testOrder) {
+  let text
+  for (const item of jsonLines(stdout)) {
+    if (item?.role === 'tool' || item?.tool_calls?.length || item?.function_call) throw fail('TOOL_DENIED')
+    if (testOrder && ['length', 'max_tokens'].includes(item?.finish_reason)) throw fail('LIMIT')
+    if (item?.role === 'meta') {
+      if (item.type === 'turn.step.retrying') throw fail('NETWORK')
+      continue
+    }
+    if (item?.role !== 'assistant' || typeof item.content !== 'string' || text !== undefined) throw fail('PROTOCOL')
+    if (testOrder && item.content.length > limit) throw fail('LIMIT')
+    text = item.content.trim()
+  }
+  if (!text) throw fail('PROTOCOL')
+  if (text.length > limit) throw fail('LIMIT')
+  return text
+}
+
+export async function callKimi({prompt, model, signal, deep = false, images, [STUDIO_TEST_ORDER]:testOrder, [STUDIO_CODE_ORDER]:codeOrder}) {
+  const author=codeOrder===true
+  if(author&&(!deep||testOrder!==undefined))throw fail('TOOL_DENIED')
   if (model !== MODEL) throw fail('UNAVAILABLE')
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.includes('\0')) throw fail('PROTOCOL')
   if (/^\s*\/goal\b/i.test(prompt)) throw fail('TOOL_DENIED')
-  if (Buffer.byteLength(prompt) > 48000) throw fail('LIMIT')
+  if (typeof deep !== 'boolean') throw fail('PROTOCOL')
+  if (testOrder !== undefined && (testOrder !== true || deep || images !== undefined ||
+      /^\s*\//.test(prompt))) throw fail('TOOL_DENIED')
+  if (Buffer.byteLength(prompt) > (deep ? 48 * 1024 : 48000)) throw fail('LIMIT')
   if (signal?.aborted) throw fail('TIMEOUT')
+  const visual = images === undefined ? null : visualInput(prompt, images)
   return isolated(async dir => {
     const home = join(dir, 'kimi'), work = join(dir, 'work'), skills = join(dir, 'skills')
     const agent = join(dir, 'review.md')
     for (const path of [home, work, skills]) await mkdir(path)
-    await writeFile(agent, AGENT)
-    await writeFile(join(home, 'config.toml'), CONFIG)
+    if (visual) {
+      // ACP does not inherit --agent-file. Override the default profile in
+      // this invocation's private home, then check the actual tool snapshot.
+      await mkdir(join(home, 'agents'))
+      await writeFile(join(home, 'agents','agent.md'), reviewer)
+    } else await writeFile(agent, AGENT)
+    await writeFile(join(home, 'config.toml'), config(deep, visual, testOrder))
     // Only the official CLI opens and refreshes its own login. No credential
     // content is read or copied by MAOE. rm removes this link, not its target.
     await symlink(join(HOME, 'credentials'), join(home, 'credentials'), 'dir')
-    const stdout = await run(['--skills-dir', skills, '--agent-file', agent, '--model', MODEL,
-      '--output-format', 'stream-json', '--prompt=' + prompt], work, home, 90000, signal)
-    let text
-    for (const item of jsonLines(stdout)) {
-      if (item?.role === 'tool' || item?.tool_calls?.length || item?.function_call) throw fail('TOOL_DENIED')
-      if (item?.role === 'meta') {
-        if (item.type === 'turn.step.retrying') throw fail('NETWORK')
-        continue
+    if (visual) {
+      const request = {...visual, model, effort:deep ? 'high' : 'low'}
+      try {
+        const text = await reviewImages(CLI, {...request, cwd:work, env:environment(work, home),
+          bind: id => { request.sessionId = id }, signal,
+          timeout:deep ? 540_000 : 90_000, limit:author ? 24_000 : deep ? 20_000 : 4500,author})
+        return {text, ...await receipt(home, request,false,author)}
+      } catch (err) {
+        // A failed turn may still cost tokens. Keep only the actual meter,
+        // never unverified text, path, session id or image acknowledgement.
+        if (request.sessionId) await observeFailure(err, home, request.sessionId,author)
+        throw err
       }
-      if (item?.role !== 'assistant' || typeof item.content !== 'string' || text !== undefined) throw fail('PROTOCOL')
-      text = item.content.trim()
     }
-    if (!text) throw fail('PROTOCOL')
-    if (text.length > 4500) throw fail('LIMIT')
-    return {text, ...await receipt(home)}
+    try {
+      const stdout = await run(['--skills-dir', skills, '--agent-file', agent, '--model', MODEL,
+        '--output-format', 'stream-json', '--prompt=' + prompt], work, home,
+        deep ? 540_000 : testOrder ? 180_000 : 90_000, signal)
+      const text = textAnswer(stdout, deep ? 20_000 : testOrder ? STUDIO_TEST_LIMIT.chars : 4500, testOrder)
+      return {text, ...await receipt(home, null, testOrder, author)}
+    } catch (err) {
+      if (testOrder||author) await observeFailure(err, home,undefined,author)
+      throw err
+    }
   })
 }

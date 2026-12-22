@@ -1,0 +1,83 @@
+:root {
+  --ink:#202927; --sub:#60716c; --line:#dfe6e3; --wash:#f4f8f6; --accent:#137469; --dark:#105d54;
+  font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  color:var(--ink); background:#fff; -webkit-font-smoothing:antialiased;
+}
+* { box-sizing:border-box }
+[hidden] { display:none !important }
+body,h1,h2,p,fieldset { margin:0 }
+header,.row,header a,#empty { display:flex; align-items:center }
+header { height:64px; border-bottom:1px solid var(--line); padding:0 clamp(18px,4vw,70px) }
+header a { gap:8px; color:var(--ink); font:700 21px "Avenir Next",sans-serif; letter-spacing:-.04em }
+header span { color:var(--sub); font:14px "Avenir Next",sans-serif; border-left:1px solid var(--line); padding-left:16px; margin-left:16px }
+button,a { cursor:pointer; color:var(--accent); font:inherit; font-weight:550; padding:0; background:none; border:0; text-decoration:none }
+button:hover,a:hover { color:var(--dark); text-decoration:underline; text-underline-offset:.25em }
+button:disabled { opacity:.52; cursor:default; text-decoration:none }
+#account { margin-left:auto; font-size:13px; padding:9px 0 }
+#account::after { content:""; display:inline-block; width:6px; height:6px; margin:0 3px 3px 10px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg) }
+#account[aria-expanded=true]::after { transform:translateY(3px) rotate(225deg) }
+main { width:min(91%,1060px); margin:clamp(24px,5vh,64px) auto 60px }
+#access { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; background:var(--wash); padding:14px 20px; margin-bottom:24px; border-radius:9px }
+#access input { flex:1; min-width:min(100%,260px); margin:0 }
+#connect { background:var(--accent); color:white; padding:8px 14px; border-radius:8px }
+#access small, #accessStatus { flex-basis:100% }
+#accessStatus:empty { display:none }
+h1 { font:650 clamp(27px,3vw,36px)/1.35 "Avenir Next","PingFang SC",sans-serif; letter-spacing:-.03em; margin-bottom:24px }
+.workspace { display:grid; grid-template-columns:minmax(0,1fr) minmax(300px,34%); gap:clamp(32px,5vw,78px) }
+.script,.controls,fieldset { min-width:0 }
+.script,.controls { display:flex; flex-direction:column }
+.row { justify-content:space-between; gap:10px }
+label,h2 { font-size:14px; font-weight:600 }
+small { font-size:13px; color:var(--sub); overflow-wrap:anywhere }
+#count,output { font:13px ui-monospace,Menlo,monospace; color:var(--sub) }
+input,select,textarea { width:100%; min-width:0; border:1px solid #d4dfda; background:#fff; border-radius:8px; padding:10px 12px; font:inherit; color:inherit; margin:8px 0 0 }
+::placeholder { color:#70807b; opacity:1 }
+:focus-visible { outline:2px solid #439b8d; outline-offset:2px }
+textarea {
+  flex:1; min-height:280px; resize:vertical; padding:14px 0 0; border:none; border-radius:0;
+  font:500 clamp(18px,1.7vw,22px)/46px "Songti SC",STSong,"Noto Serif CJK SC",serif;
+  background:repeating-linear-gradient(transparent 0 45px,var(--line) 45px 46px) 0 14px local;
+  caret-color:var(--accent);
+}
+textarea:focus { outline:none; background-image:repeating-linear-gradient(transparent 0 45px,#bad6cc 45px 46px) }
+.output { padding-top:26px }
+#empty { gap:14px; color:var(--sub); font-size:13px; padding:14px 18px; border-radius:9px; background:var(--wash); margin-top:10px }
+#empty svg { width:36px; color:#47958a; flex:none }
+audio { width:100%; display:block; margin-top:10px }
+#take { overflow-wrap:anywhere }
+#download { flex:none }
+.listenRow { display:flex; flex-wrap:wrap; align-items:center; gap:6px 14px; margin-top:12px }
+#listen { border:1px solid var(--line); border-radius:8px; padding:8px 12px; background:var(--wash) }
+#listenNote { flex:1 1 220px }
+#listenResult:not(:empty) { margin-top:12px; white-space:pre-wrap; overflow-wrap:anywhere }
+#listenResult.error { color:#a64025 }
+fieldset { padding:0; border:0 }
+fieldset > div { margin-top:20px }
+#speakers,#library button { font-size:13px }
+#library { border:1px solid var(--line); border-radius:8px; padding:10px; margin:8px 0 }
+#list { max-height:152px; overflow:auto }
+#list button { display:block; width:100%; padding:8px; text-align:left; overflow-wrap:anywhere; border-radius:5px }
+#list button:hover { background:var(--wash) }
+#library .row { border-top:1px solid var(--line); margin-top:6px; padding:8px 4px 0 }
+#selected,#approval small { display:block; margin-top:6px }
+#speed { padding:0; height:24px; cursor:pointer; accent-color:var(--accent) }
+.billing { margin-top:22px; padding-top:20px; border-top:1px solid var(--line) }
+#estimate { color:var(--sub) }
+#approval { margin-top:16px }
+#action { margin-top:16px; background:var(--accent); width:100%; padding:12px; border-radius:9px; color:white }
+#action:hover:enabled { background:var(--dark); text-decoration:none }
+#message:not(:empty) { margin-top:12px; font-size:13px; color:var(--dark) }
+#message.error { color:#a64025 }
+@media(max-width:740px) {
+  main { width:calc(100% - 40px); margin-top:22px }
+  .workspace { display:flex; flex-direction:column; gap:24px }
+  .script { display:contents }
+  .script > .row { margin-bottom:-22px }
+  .output { order:1; padding-top:0 }
+  textarea { flex:none; height:196px; min-height:150px }
+  #access { padding:14px }
+  #access label { width:100% }
+  input,select { font-size:16px }
+  #speakers,#library button { min-height:36px }
+}
+@media(max-width:430px) { header span { display:none } }

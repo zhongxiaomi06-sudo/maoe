@@ -1,6 +1,10 @@
 # 006 · 在 DeepSeek Harness 中使用 MAOE
 
-[双击启动](../启动%20MAOE.command) · [官方 Web](http://127.0.0.1:4827/) · [自动交付](http://127.0.0.1:4827/maoe/#delivery) · [三方会审](http://127.0.0.1:4827/maoe/#council) · [离线读书记录工具](evidence/native/157c0ed4-4997-4a1b-9839-98e4f298a59b.html)
+[独立配音](speech.md) 可直接从「协作」打开，无需新建项目。原有项目的配音也使用同一份回执和音频缓存。
+
+[双击启动](../启动%20MAOE.command) · [官方 Web](http://127.0.0.1:4857/) · [自动交付](http://127.0.0.1:4857/maoe/#delivery) · [三方会审](http://127.0.0.1:4857/maoe/#council) · [离线读书记录工具](evidence/native/157c0ed4-4997-4a1b-9839-98e4f298a59b.html)
+
+**008 更新**　原生输入栏已增加「协作」按钮和消息内协作记录。新入口和受限工具见[原生协作](cooperation.md)。本页保留原有安装与侧栏操作说明。
 
 ## 第一次用
 
@@ -11,6 +15,8 @@
 5. 想听不同意见，在 MAOE 项目中选一段文字，点「三方会审」。三方先独立回答，两方各自读前三条并提出质疑，执笔方读完五条再改稿。每轮最多派发六次。点击「返回 DeepSeek Harness」继续官方会话。会审与自动交付使用各自的预算，普通官方聊天不会自动触发会审。
 
 ## 如何用现有账号
+
+研究面板、当前通道路由、推理档位和新授权范围见 [007 研究与讨论](research.md)。下方验收记录保留 006 当时的环境信息。
 
 - **Codex**。本机 `codex login status` 显示 ChatGPT 登录。MAOE 的 [Codex 适配器](../web/codex.mjs)让官方 CLI 自己鉴权，使用临时工作目录、无历史会话和受限工具。没有要求用户粘贴 API Key，没有读取浏览器 Cookie。若另一台机器只有网页登录，安装官方 CLI 后用 `codex login` 完成浏览器授权。须符合[官方 ChatGPT 计划与登录条件](https://developers.openai.com/codex/auth/)。本版 CLI 桥要求可用的文件式登录，系统钥匙串专用模式未经验证。
 - **官方聊天页也想使用 Codex 时**，在原生模型设置里选择 `openai-codex` 的 ChatGPT 登录。这个操作由用户在浏览器里授权。它和 MAOE 已实测的 CLI 通道分别管理。本轮没有代用户重新登录或验证原生 OAuth 授权过程。参考 [DSH 官方多模型适配器](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.3.0-rc.4/packages/llm/llm-pi-ai)。
@@ -44,7 +50,7 @@ node "$DSH_BIN" --version
 "./启动 MAOE.command"
 ```
 
-- 通过 [启动器](../native/launch.mjs) 单独使用 `~/.maoe-dsh`，官方工作区与模型设置存入该目录。未把原 DSH 中所有插件、文件、账户或历史会话搬过来。MAOE 工作区和知识仍在原浏览器同源存储，任务记录沿用 `~/.maoe-deliveries` 的私有目录。数据在本机明文存储。其他同源或同进程插件属于信任边界。仅安装可信插件。
+- 通过 [启动器](../native/launch.mjs) 单独使用 `~/.maoe-independent/profile`，官方工作区与模型设置存入该目录。未把原 DSH 中所有插件、文件、账户或历史会话搬过来。MAOE 工作区和知识仍在原浏览器同源存储，任务记录沿用 `~/.maoe-independent/records` 的私有目录。数据在本机明文存储。其他同源或同进程插件属于信任边界。仅安装可信插件。
 - 旧版宿主只用于回归。旧的全局安装包已备份在 `~/.local/share/maoe/dsh-0.1.1-rc.2`，只含发行包。按 Control + C 关闭当前服务后可从该路径单独运行旧版。不要让两个进程同时写同一交付库。正式插件不导入旧宿主。
 - 安装期间，一次临时 npm 操作影响了 `/tmp/node_modules` 的 Puppeteer。已移开误装依赖，按原安装时间与缓存的 Chrome 159.0.8154.59 恢复 Puppeteer 26.1.0 并验证无头启动。没有原始锁文件，不能确认全部传递依赖逐字相同。
 - 该流程在本机验证。另一台机器需要安装官方客户端并登录。CLI 登录与原生登录不会相互复制。升级厂商版本后请重测，尤其是授权、模型名称、计量和插件加载。
@@ -71,10 +77,10 @@ python3 -B tools/native_smoke.py
 MAOE_TEST_LOCAL=1 python3 -B tools/native_smoke.py
 ```
 
-浏览器检查需要 Chrome 和 Python Playwright。最后一条需先启动本机空间并保持隔离 Ollama 在 11984。全新机器若没有旧版包，需另外准备旧发行包并设置 `DSH_LEGACY_BIN` 才能复验旧宿主。原生入口使用 `DSH_BIN`。
+浏览器检查需要 Chrome 和 Python Playwright。最后一条需先启动本机空间并保持隔离 Ollama 在 11985。全新机器若没有旧版包，需另外准备旧发行包并设置 `DSH_LEGACY_BIN` 才能复验旧宿主。原生入口使用 `DSH_BIN`。
 
 ## 公开版的个人信息
 
-侧栏使用通用称呼。需要防止模型在回复中提及本机姓名时，可在仓库根目录下的 `.maoe/private-names.txt` 中每行填写一个要保护的称呼，限制该文件仅本人可读并重启服务。该文件不随 Git 分发。服务端会审会替换输入中未出现的已配置称呼，自动交付遇到这类输出会停止。这个过滤只检查模型返回的文本，提交前仍需核对发送内容。
+侧栏使用通用称呼。需要防止模型在回复中提及本机姓名时，可在用户目录下的 `.maoe-independent/private-names.txt` 中每行填写一个要保护的称呼，限制该文件仅本人可读并重启服务。该文件不随 Git 分发。服务端会审会替换输入中未出现的已配置称呼，自动交付遇到这类输出会停止。这个过滤只检查模型返回的文本，提交前仍需核对发送内容。
 
 发布前用暂存文件在独立目录按两个锁文件安装，启动器 `--check` 通过。仅用离线缓存时缺少 QuickJS 包，允许从 npm 补齐后安装成功。本机 196 项 Python 和 118 项 Node 测试通过。首次全新目录运行有交付断言期望 `complete` 却得到 `blocked`，另建目录按相同锁文件安装后 118 项 Node 测试全部通过，首次失败的原因未定位。历史原始模型输出中的 Markdown 换行空格为保留逐字验收记录而未改。

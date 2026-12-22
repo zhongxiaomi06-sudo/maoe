@@ -1,0 +1,10 @@
+{
+  "name": "maoe-spatial-host",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "esbuild": "0.25.12",
+    "three": "0.180.0"
+  }
+}
