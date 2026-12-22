@@ -22,9 +22,11 @@ try{scoped=Boolean(await labEntry(import.meta.url,'launch'))}catch{
 }
 const unattended=flags.has('--no-open')
 const verify=flags.has('--check')
+const checkLinked=flags.has('--check-linked')
 const useLocal=flags.has('--local')
 const useArk=flags.has('--ark-profile')
-if([...flags].some(k=>!['--check','--local','--ark-profile','--no-open','--open'].includes(k))||
+if([...flags].some(k=>!['--check','--check-linked','--local','--ark-profile','--no-open','--open'].includes(k))||
+    (checkLinked&&(flags.size!==1||scoped))||
     (unattended&&flags.has('--open'))||(verify&&(useLocal||useArk||flags.has('--open')))){
   console.error('启动参数冲突。自检不加载模型或方舟配置，也不打开浏览器。')
   process.exit(2)
@@ -45,6 +47,7 @@ const env={
 }
 if(isolated)env.MAOE_TEST_HOME=env.HOME
 if(scoped)Object.assign(env,{MAOE_LAB_ID:lab,MAOE_LAB_PORT:labPort,MAOE_LAB_MODELS:models||'0'})
+if(scoped&&process.env.MAOE_LINKED==='1')env.MAOE_LINKED='1'
 const home=join(env.HOME,'.maoe-independent')
 const entry=join(home,'lab-entry.url')
 let published
@@ -130,10 +133,10 @@ async function verifyHost(address){
   const request=(path,cookie='')=>{
     const headers={'Origin':origin,'Content-Type':'application/json','X-MAOE-Request':path}
     if(cookie)headers.Cookie=cookie
-    const query=path==='intake'?{method:'POST',body:JSON.stringify({action:'catalog'})}:{}
+    const query=path==='status'?{}:{method:'POST',body:JSON.stringify({action:path==='engineer'?'history':'catalog'})}
     return fetch(origin+'/maoe/api/'+path,{...options,...query,headers})
   }
-  for(const path of ['status','intake']){
+  for(const path of ['status','intake',...(checkLinked?['engineer']:[])]){
     const res=await request(path)
     if(![401,403].includes(res.status))throw Error('auth')
     await res.body?.cancel()
@@ -146,6 +149,16 @@ async function verifyHost(address){
   if(!status.ok||!catalog.ok)throw Error('http')
   const info=await status.json()
   const result=await catalog.json()
+  if(checkLinked){
+    if(!info.linked||!info.native||!Array.isArray(result.projects)||result.unavailable)throw Error('host')
+    const page=await fetch(origin+'/maoe/engineer.html',{...options,headers:{Cookie:cookie}})
+    const history=await request('engineer',cookie)
+    if(info.engineering!==true||!page.ok||!(await page.text()).includes('engineer.js')||
+       !history.ok||!Array.isArray((await history.json()).runs))throw Error('engineering')
+    console.log(JSON.stringify({registered:result.projects.length,engineering:true,media:info.media,voice:info.speechConfigured,
+      ready:info.profiles.filter(p=>p.ready).map(p=>p.id)}))
+    return
+  }
   const required=['native','delivery','council','research','speech','projects','intake','cards']
   if(required.some(key=>info[key]!==true)||info.local!==false||info.version!=='0.3.0-rc.4'||
      !Array.isArray(result.projects)||result.projects.length!==0||result.unavailable)throw Error('host')
@@ -172,7 +185,7 @@ async function run(){
   const childEnv={...env,DSH_HOME:join(home,'profile'),MAOE_DSH_BIN:bin,DSH_TELEMETRY_DISABLED:'1',
     MAOE_DELIVERY_DIR:join(home,'records'),MAOE_LOCAL:useLocal?'1':'0',MAOE_ARK_PROFILE:useArk?'1':'0'}
   const args=[bin,'web','--patch',join(root,'discussion.json'),'--patch',patch,'--host',host,'--port',String(port)]
-  if(verify||unattended)args.push('--no-open')
+  if(verify||unattended||checkLinked)args.push('--no-open')
   console.log('正在启动 DeepSeek Harness …','独立协作版，外发模型需另行确认。')
   if(useLocal&&!running(model))throw Error('local')
   model?.once('exit',()=>{
@@ -203,8 +216,9 @@ async function run(){
   })
   const address=await boot
   if(port&&new URL(address).origin!=='http://'+host+':'+port)throw Error('host')
-  if(verify){
+  if(verify||checkLinked){
     await verifyHost(address)
+    if(checkLinked)return
     console.log('DSH 自检通过。匿名访问已拒绝，签名登录、插件状态及临时空项目列表均已核对。')
     return
   }

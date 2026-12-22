@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>工程交付 · MAOE</title>
+  <link rel="stylesheet" href="./engineer.css">
+  <script defer src="./engineer.js"></script>
+</head>
+<body>
+  <header><nav>
+    <a href="/" target="_top">← DeepSeek Harness</a>
+    <a href="./projects.html" target="_top">项目接入</a>
+    <span id="project">核对项目中…</span>
+  </nav></header>
+  <main>
+    <div class="mast">
+      <h1>工程交付</h1>
+      <span id="connection" role="status">正在检查订阅</span>
+    </div>
+    <p id="notice" role="alert" hidden></p>
+    <div class="layout">
+      <section>
+        <form id="draft" autocomplete="off">
+          <fieldset id="editor" disabled>
+            <label for="goal">这次要交付什么？</label>
+            <textarea id="goal" rows="4" required placeholder="写下要解决的问题，以及怎样算做好。请勿填写凭据或私人信息。"></textarea>
+            <fieldset class="modes">
+              <legend>模型可以看到什么</legend>
+              <label><input type="radio" name="source" value="contract" checked>只发任务要求，创建新文件</label>
+              <label><input type="radio" name="source" value="scoped">允许发送所选源码</label>
+            </fieldset>
+            <p id="disclosure">向两家模型发送任务要求、相对路径和本单生成的内容。已有文件不参与。</p>
+            <div class="paths">
+              <div>
+                <label id="filesLabel" for="files">新建文件</label>
+                <textarea id="files" rows="3" required spellcheck="false" placeholder="src/main.mjs"></textarea>
+              </div>
+              <div id="reference" hidden>
+                <label for="context">只读文件与测试</label>
+                <textarea id="context" rows="3" spellcheck="false" placeholder="src/main.test.mjs"></textarea>
+              </div>
+            </div>
+            <p>每行一个相对路径。没有指定只读的 .test.mjs 时，另一家模型会先编写测试。</p>
+            <details id="ui">
+              <summary>页面验收 <small>包含 HTML 时必填</small></summary>
+              <label for="entry">入口文件</label>
+              <input id="entry" placeholder="index.html" spellcheck="false">
+              <p>从上面的路径中选择入口。桌面和窄屏都会按顺序操作，至少检查一次可见性或完整文本。</p>
+              <div id="steps"></div>
+              <button type="button" id="add">＋ 添加步骤</button>
+            </details>
+            <details id="limits">
+              <summary>调用上限与反馈编号</summary>
+              <div class="numbers">
+                <label>Kimi Code 次数<input type="number" id="kimi" min="1" max="6" value="3" required></label>
+                <label>Codex 次数<input type="number" id="codex" min="1" max="6" value="3" required></label>
+                <label>最多返工次数<input type="number" id="repairs" min="0" max="3" value="2" required></label>
+                <label>总时限（分钟）<input type="number" id="minutes" min="0.5" max="60" step="0.5" value="30" required></label>
+              </div>
+              <label for="feedback">关联反馈编号 <small>可选</small></label>
+              <input id="feedback" placeholder="只填编号，无需复制反馈正文" spellcheck="false">
+            </details>
+            <div class="actions">
+              <button class="primary" id="preview" type="submit">预览本单 →</button>
+              <span>预览会核对 GitHub 远端，不调用模型。</span>
+            </div>
+          </fieldset>
+        </form>
+        <article id="receipt" hidden>
+          <div class="heading"><h2 id="status" tabindex="-1"></h2><button id="back">返回草稿</button></div>
+          <p id="hint"></p>
+          <div class="actions" id="actions"></div>
+          <div id="scope"></div>
+          <div id="progress"></div>
+          <div id="delivery"></div>
+        </article>
+      </section>
+      <aside>
+        <section id="ledger" aria-label="本单用量上限">
+          <h2>原订阅额度</h2>
+          <div id="allowance"></div>
+          <p>上限按本单计算，不代表套餐余额。不会改用按量付费接口。</p>
+        </section>
+        <section>
+          <div class="heading"><h2>本项目记录</h2><button id="refresh" disabled>刷新</button></div>
+          <div id="history"><p>等待核对项目。</p></div>
+        </section>
+      </aside>
+    </div>
+    <footer>仅在隔离副本中生成与验收。交付保存在本机，不覆盖原仓，不自动推送 GitHub。</footer>
+  </main>
+</body>
+</html>

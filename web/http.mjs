@@ -6,6 +6,9 @@ import {deliberate,validateInput,maxCalls} from './council.mjs'
 const MAX_BYTES = 64 * 1024
 const chatTasks = new Set(['discuss', 'draft', 'plan', 'edit', 'review'])
 export const assets = new Map([
+  ['/engineer.html','text/html'],
+  ['/engineer.js','text/javascript'],
+  ['/engineer.css','text/css'],
   ['/projects.html', 'text/html'],
   ['/projects.js', 'text/javascript'],
   ['/projects.css', 'text/css'],
@@ -75,6 +78,7 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
   let busy = false
   return async (req, res) => {
     const fail = (code, error) => send(res, code, { error })
+    if(!req.url.split('?')[0].startsWith(prefix+'/'))return fail(404,'不存在')
     const path = req.url.split('?')[0].slice(prefix.length)
     const from = req.headers.origin
     if (req.headers.host !== origin.host || (from !== undefined && from !== origin.origin) ||
@@ -82,7 +86,7 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
       return fail(403, '仅允许本机同源访问')
     }
 
-    if (path === '/api/delivery' || path === '/api/research' || path === '/api/projects' || path === '/api/cards' || path === '/api/intake' || path === '/api/speech' || path === '/api/media') {
+    if (path === '/api/engineer' || path === '/api/delivery' || path === '/api/research' || path === '/api/projects' || path === '/api/cards' || path === '/api/intake' || path === '/api/speech' || path === '/api/media') {
       const service=path.slice(5)
       if(!gate[service])return fail(503,'OFFLINE')
       if(req.method!=='POST'||from!==origin.origin||req.headers['x-maoe-request']!==service)return fail(403,'ORIGIN')
@@ -106,6 +110,10 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
         }
         return send(res,200,await gate[service].request(value))
       }catch(err){
+        if(service==='engineer'){
+          const code=/^[A-Z_]{2,40}$/.test(err?.code)?err.code:'UNAVAILABLE'
+          return fail(['BUSY','STALE','CHANGED'].includes(code)?409:400,code)
+        }
         if(service==='intake'){
           const code=['INPUT','STALE','CHANGED','PARKED','SENSITIVE','BUSY','SCOPE'].includes(err?.code)?err.code:'UNAVAILABLE'
           return fail(['STALE','BUSY'].includes(code)?409:400,code)
@@ -128,7 +136,7 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
       if(req.headers['content-type']!=='application/json') return fail(415,'需要 JSON')
       const id=req.headers['x-maoe-ticket']
       if(!(tickets.get(id)>Date.now())||!tickets.delete(id))return fail(409,'确认已过期，请重新预览')
-      if(active||gate.cards?.writing()||gate.projects?.busy()||gate.delivery?.busy()||gate.research?.busy())return fail(429,'已有会审或交付进行中')
+      if(active||gate.engineer?.busy()||gate.cards?.writing()||gate.projects?.busy()||gate.delivery?.busy()||gate.research?.busy())return fail(429,'已有会审或交付进行中')
       if(!engine.profiles.every(p=>p.ready))return fail(503,'三方入口未就绪，本次未发出')
       let input
       req.setTimeout(10000,()=>req.destroy())
@@ -143,7 +151,7 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
         if(!validateInput(input))throw Error()
       }catch{return fail(400,'请提供原文和审阅要求')}
       finally{req.setTimeout(0)}
-      if(active||gate.cards?.writing()||gate.projects?.busy()||gate.delivery?.busy()||gate.research?.busy())return fail(429,'已有会审或交付进行中')
+      if(active||gate.engineer?.busy()||gate.cards?.writing()||gate.projects?.busy()||gate.delivery?.busy()||gate.research?.busy())return fail(429,'已有会审或交付进行中')
       active=gate.council=true
       const ac=new AbortController()
       res.on('close',()=>ac.abort())
@@ -200,7 +208,7 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
       const handle = await open(new URL(file.slice(1), directory), constants.O_RDONLY | constants.O_NOFOLLOW)
       try {
         const body=await handle.readFile()
-        if(path==='/research.html'||path==='/speech.html'){
+        if(path==='/research.html'||path==='/speech.html'||path==='/engineer.html'){
           // The official owner-only DSH panel is the sole embedding origin.
           res.writeHead(200,{...headers,'Content-Type':'text/html; charset=utf-8',
             'X-Frame-Options':'SAMEORIGIN',

@@ -1,15 +1,16 @@
 // Only the launcher chooses a lab. The client cannot provide roots or logins.
 import {createHash} from 'node:crypto'
-import {lstat,mkdir,readdir} from 'node:fs/promises'
+import {mkdir,readdir} from 'node:fs/promises'
 import {basename,dirname,isAbsolute,join,resolve,sep} from 'node:path'
 import {createIntake} from './intake.mjs'
 import {directory,registration} from './lab-entry.mjs'
+import {accountContext} from './account-link.mjs'
+import {ensureProjectGit} from './git-policy.mjs'
 import {gather} from './research.mjs'
 import {collectLocal} from './research-sources.mjs'
 
 const deny=(code='SCOPE')=>{throw Object.assign(Error(code),{code})}
 const check=ok=>{if(!ok)deny()}
-const identity=stat=>stat.dev+'-'+stat.ino
 const hash=value=>createHash('sha256').update(value).digest('hex')
 const web=async()=>({sources:[],notices:['本次仅核对已绑定项目，未执行联网检索。']})
 
@@ -42,9 +43,8 @@ async function bindLab(env){
     check(p.id===id&&p.parked===false&&typeof root==='string'&&isAbsolute(root)&&resolve(root)===root&&
       root!==sep&&root!==folder&&!root.startsWith(folder+sep)&&!folder.startsWith(root+sep))
     check(p.identity===await directory(root,false))
-    const git=await lstat(join(root,'.git')).catch(e=>{if(e.code!=='ENOENT')throw e})
-    check(!git?.isSymbolicLink())
-    return {root,identity:p.identity,include:p.include,git:git?.isDirectory()?identity(git):null,parents}
+    const git=await ensureProjectGit(root)
+    return {root,identity:p.identity,include:p.include,git:git.identity,parents}
   }
 
   const initial=await binding()
@@ -57,6 +57,7 @@ async function bindLab(env){
   const instance=await directory(dir)
   async function verify(){
     try{
+      if(env.MAOE_LINKED==='1')check((await accountContext()).linked)
       check(JSON.stringify(await binding())===JSON.stringify(initial))
       check(await directory(dir)===instance)
     }catch{deny('CHANGED')}

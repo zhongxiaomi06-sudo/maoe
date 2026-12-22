@@ -25,17 +25,22 @@ export async function registration(file){
 
 export async function labEntry(entry,mode){
   const tool=resolve(fileURLToPath(new URL('..',entry)))
-  const folder=dirname(tool),parent=dirname(folder),file=join(folder,'binding.json')
+  const env=process.env
+  const runtime=dirname(env.HOME||'.')
+  const controlled=basename(dirname(runtime))==='.maoe-labs'&&
+    basename(dirname(dirname(tool)))!=='.maoe-labs'&&['launch','host','order'].includes(mode)
+  const folder=controlled?runtime:dirname(tool),parent=dirname(folder),file=join(folder,'binding.json')
   const marker=await stat(file)
   const staging=basename(dirname(parent))==='.maoe-labs'&&basename(parent).startsWith('.new-')
-  const env=process.env
   if(!marker&&!staging&&basename(parent)!=='.maoe-labs'){
     check(!['MAOE_LAB_ID','MAOE_LAB_PORT','MAOE_LAB_MODELS'].some(key=>Object.hasOwn(env,key)))
     check(basename(dirname(dirname(env.HOME||'.')))!=='.maoe-labs')
     return null
   }
   const id=basename(folder),home=join(folder,'home'),base=join(home,'.maoe-independent')
-  check(mode!=='replay'&&basename(tool)==='tool'&&await realpath(tool)===tool)
+  check(mode!=='replay'&&(controlled||basename(tool)==='tool')&&await realpath(tool)===tool)
+  if(controlled)check(env.MAOE_LAB_MODELS==='0'?!env.MAOE_LINKED:env.MAOE_LINKED==='1')
+  else check(!env.MAOE_LINKED)
   check(/^[a-z][a-z0-9_-]{1,60}$/.test(id)&&id!=='maoe'&&env.MAOE_LAB_ID===id&&env.HOME===home)
   check(/^2\d{4}$/.test(env.MAOE_LAB_PORT)&&[undefined,'0','1'].includes(env.MAOE_LAB_MODELS))
   check(!Object.hasOwn(env,'DSH_HOME')||env.DSH_HOME===join(base,'profile'))
@@ -49,6 +54,10 @@ export async function labEntry(entry,mode){
   }
   check(marker?.isFile()&&mode!=='import')
   const binding=await registration(file)
+  if(controlled){
+    check(binding.controller===tool)
+    if(env.MAOE_LINKED==='1')check((await (await import('./account-link.mjs')).accountContext()).linked)
+  }
   check(binding?.id===id&&binding.port===Number(env.MAOE_LAB_PORT))
   const store=join(base,'intake'),projects=join(store,'projects'),project=join(projects,id)
   await Promise.all([base,store,projects,project].map(path=>directory(path)))

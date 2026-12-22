@@ -9,6 +9,59 @@ const el=(tag,text,cls)=>{
 let projects=[],serial=0
 const selected=()=>location.hash.slice(1)
 const detail=byId('detail')
+const validId=id=>typeof id==='string'&&/^[a-z][a-z0-9_-]{1,60}$/.test(id)
+async function modelBar(){
+  const title=byId('modelTitle'),profiles=byId('profiles'),note=byId('modelNote')
+  try{
+    const response=await fetch('./api/status',{cache:'no-store',redirect:'error',signal:AbortSignal.timeout(6000)})
+    if(!response.ok)throw Error()
+    const info=await response.json()
+    if(!Array.isArray(info.profiles)||(info.lab!==undefined&&!validId(info.lab)))throw Error()
+    const local=!!info.lab,offline=local&&info.models!==true
+    byId('scope').textContent=local?'项目副本':'主控窗口'
+    title.textContent=!local?(info.linked===true?'主控窗口 · 已关联账号':'主控窗口 · 独立配置'):
+      offline?'项目副本 · 离线模式':info.linked===true?'项目副本 · 已关联主控账号':'项目副本 · 独立账号模式'
+    if(offline){
+      note.textContent='此窗口未启用模型和配音。可以查看项目版本、交接说明和反馈。'
+      return info
+    }
+    const providers=['deepseek','kimi','codex'].map(id=>info.profiles.find(p=>p?.id===id))
+    function item(name,state,description,on){
+      const cell=el('div'),label=el('strong',name)
+      label.append(el('span',state,on?'configured':''))
+      cell.append(label,el('small',description))
+      profiles.append(cell)
+    }
+    for(const p of providers){
+      if(!p)continue
+      const ready=p.ready===true
+      item(p.name||p.id,ready?'已配置':'未就绪',[p.model,p.via].filter(Boolean).join(' · '),ready)
+    }
+    const voice=info.speech===true,configured=voice&&info.speechConfigured===true
+    item('配音',!voice?'未启用':configured?'已配置':'待配置',
+      info.media===true?'方舟多媒体审核已启用':'方舟多媒体审核未启用',configured)
+    profiles.hidden=false
+    function link(label,href){
+      const a=el('a',label)
+      a.href=href
+      byId('services').append(a)
+    }
+    if(info.engineering===true&&info.linked===true)link('工程交付','./engineer.html')
+    if(info.research===true)link('研究与讨论','./research.html#new')
+    if(info.council===true&&providers.every(p=>p?.ready===true))link('三方会审','./#council')
+    if(voice)link('配音台','./speech.html')
+    note.textContent='已配置仅表示已登录或已设置凭据。未验证余额、调用结果或推理质量。'+
+      (local?'':'这里的入口在主控窗口打开，项目协作请在对应副本中进行。')
+    return info
+  }catch{
+    title.textContent='无法核对本窗口的模型配置'
+    byId('services').replaceChildren()
+    profiles.hidden=true
+    note.textContent='请检查 Harness 登录状态后刷新。仍可查看已加载的项目资料。'
+    return null
+  }
+}
+const host=modelBar()
 const errors={SENSITIVE:'请移除凭据、路径、外部链接或过长编号。',STALE:'版本已变更，请刷新项目后再记录。',
   BUSY:'这个项目正在保存，请稍后再试。',PARKED:'项目已暂停登记。',INPUT:'请检查输入。'}
 async function request(body){
@@ -81,6 +134,40 @@ function feedback(p,epoch){
   })
   return form
 }
+function copyButton(p,epoch,label,source,success){
+  const button=el('button',label,'primary')
+  button.addEventListener('click',async()=>{
+    if(selected()!==p.id||epoch!==serial)return
+    try{await navigator.clipboard.writeText(source.textContent);button.textContent=success}
+    catch{
+      if(epoch!==serial||selected()!==p.id)return
+      window.getSelection().selectAllChildren(source)
+      button.textContent='已选中，请手动复制'
+    }
+  })
+  return button
+}
+function startup(p,epoch){
+  const box=el('div',undefined,'startup')
+  if(p.id==='maoe')box.append(el('p','这是 MAOE 主控项目，无需另开副本。'))
+  else if(p.tool?.mode==='local')box.append(el('p','你已在此项目的独立窗口中，记录与其他项目分开保存。'))
+  else if(p.tool?.mode==='none')box.append(el('p','尚未创建项目副本。请先在主控关联项目。'))
+  else if(p.tool?.mode!=='bound'||!validId(p.id))box.append(el('p','暂时无法确认副本绑定，请在主控核对项目登记。'))
+  else if(p.tool.linked!==true)box.append(el('p','副本已登记，尚未确认关联主控账号。'))
+  else host.then(info=>{
+    if(epoch!==serial||selected()!==p.id)return
+    if(!info||info.lab){
+      box.append(el('p','请从主控窗口核对项目后启动副本。'))
+      return
+    }
+    const command=el('code','python3 -IB "$HOME/MAOE/tools/lab.py" run '+p.id)
+    const row=el('div',undefined,'row')
+    row.append(command,copyButton(p,epoch,'复制启动命令',command,'已复制，请在终端运行'))
+    box.append(el('strong','已关联主控账号 · 启动项目副本'),row,
+      el('p','在终端运行以上命令，或双击 ~/.maoe-labs/'+p.id+'/启动.command。复制不会启动服务。'))
+  })
+  return box
+}
 function draw(p,epoch,notice){
   const heading=el('div',undefined,'project-heading')
   heading.append(el('h2',p.name),el('span',p.origin,'tag'))
@@ -91,27 +178,16 @@ function draw(p,epoch,notice){
   facts.append(el('b','结构版本 '+p.version.slice(0,12)+'　·　'+p.count+' 份索引文件'),
     el('p','基线登记于 '+new Date(p.checked).toLocaleString('zh-CN')+'。接入时不运行产品测试。'),
     el('p',p.areas.join('　/　')))
-  if(p.tool){
-    const messages={
-      local:'本窗口只绑定这个项目。调试 MAOE 请使用本项目的工具副本。',
-      none:'尚未绑定工具副本。在主仓执行 python3 -B tools/lab.py create '+p.id,
-      unknown:'副本登记需要核对，请先在主仓检查绑定。',
-      bound:'工具基线 '+(p.tool.base||'').slice(0,10)+' · '+(p.tool.aligned?'副本索引已对齐':'请核对副本索引')+
-        '。在主仓启动 python3 -B tools/lab.py run '+p.id
-    }
-    if(messages[p.tool.mode])facts.append(el('p',messages[p.tool.mode]))
-  }
+  detail.append(startup(p,epoch))
+  if(p.tool?.mode==='bound')facts.append(el('p','工具基线 '+(p.tool.base||'').slice(0,10)+' · '+
+    (p.tool.aligned?'副本索引已对齐':'请核对副本索引')))
   if(p.previous)facts.append(el('p','上一版 '+p.previous.slice(0,12)))
   if(p.skipped.large||p.skipped.linked)facts.append(el('p','已略过大文件 '+p.skipped.large+'，链接 '+p.skipped.linked+'。'))
-  detail.append(facts,el('h3','项目边界'),el('p',p.rules))
+  detail.append(facts,el('h3','项目边界'),el('p',p.rules),
+    el('p','项目研究、修改与维护会核对主控登记和 GitHub 写权限。浏览、停止和查看记录无需联网。'))
   if(p.ready){
     const prompt=el('p',p.prompt,'note')
-    const row=el('div',undefined,'row'),copy=el('button','复制交接说明','primary')
-    copy.addEventListener('click',async()=>{
-      if(selected()!==p.id||epoch!==serial)return
-      try{await navigator.clipboard.writeText(p.prompt);copy.textContent='已复制，请自行打开新窗口'}
-      catch{const sel=window.getSelection();sel.selectAllChildren(prompt);copy.textContent='已选中，请手动复制'}
-    })
+    const row=el('div',undefined,'row'),copy=copyButton(p,epoch,'复制交接说明',prompt,'已复制，请自行打开新窗口')
     row.append(copy,el('p','只复制，不开窗。'))
     detail.append(el('h3','接到独立窗口'),prompt,row)
   }

@@ -4,9 +4,14 @@
 <title>MAOE · 项目接入</title>
 <link rel="stylesheet" href="./projects.css"><script src="./projects.js" defer></script>
 </head><body>
-<header><nav><a href="/" class="home">← DeepSeek Harness</a><span>MAOE　/　项目调度</span><b>本机 · 仅接入</b></nav></header>
+<header><nav><a href="/" class="home">← DeepSeek Harness</a><span>MAOE　/　项目调度</span><b id="scope">本机 · 项目接入</b></nav></header>
 <main>
-<section id="intro"><div><h1>项目接入</h1><p>选择一个项目，查看结构版本，复制给独立窗口的交接说明。</p></div><div id="total"></div></section>
+<section id="intro"><div><h1>项目接入</h1><p>选择项目，查看版本、启动方式与交接说明。</p></div><div id="total"></div></section>
+<section id="models" aria-label="当前窗口的模型配置" aria-live="polite">
+<div class="model-top"><strong id="modelTitle">正在读取本窗口配置…</strong><div id="services"></div></div>
+<div id="profiles" hidden></div>
+<p id="modelNote"></p>
+</section>
 <p role="alert" id="error" hidden></p>
 <div id="layout">
 <aside><label for="filter">查找项目</label><input type="search" id="filter" placeholder="搜索名称或项目组" autocomplete="off">

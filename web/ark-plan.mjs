@@ -4,10 +4,9 @@ import {createHash,randomUUID} from 'node:crypto'
 import {constants} from 'node:fs'
 import {lstat,mkdir,open,rename,unlink} from 'node:fs/promises'
 import {join} from 'node:path'
-import {homedir} from 'node:os'
+import {accountLedger} from './account-link.mjs'
 import {chooseFunding,inspectTextAccount,timestamp} from './ark-cost.mjs'
 
-const root=join(homedir(),'.maoe-independent','ark')
 const model='deepseek-v4-1-flash-261214'
 const billingItem='online-inference'
 const sum=v=>createHash('sha256').update(v).digest('hex')
@@ -85,6 +84,7 @@ async function budget(dir,{accountSha256:account,freeTokens}) {
 // request. The runtime independently matches its own DSH identity before use.
 export async function inspectTextFunding() {
   try{
+    const root=accountLedger()
     await privateDirectory(root)
     const {state,plan}=await budget(root,await inspectTextAccount())
     return {model,freeTokens:state.free,planTokens:plan?.remainingTokens??0,
@@ -130,7 +130,7 @@ function measured(usage) {
 // Wrap MAOE's prepared stream, not DSH globally. This preserves the SDK's
 // account and retry choices and checks every tool iteration immediately before
 // inference, with a byte-based upper estimate including message/tool framing.
-export function protectArkRuntime(llm,billingAccount,{dir=root,inspect=inspectTextAccount}={}) {
+export function protectArkRuntime(llm,billingAccount,{dir=accountLedger(),inspect=inspectTextAccount}={}) {
   return {async prepareCall(config,signal){
     check(config.model===model&&config.provider==='maoe-ark'&&positive(config.maxTokens))
     const prepared=await llm.prepareCall(config,signal)

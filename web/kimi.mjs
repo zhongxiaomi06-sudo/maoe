@@ -2,18 +2,20 @@
 // argument, with no shell, goal commands, project context or inherited secrets.
 import childProcess from 'node:child_process'
 import {mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile} from 'node:fs/promises'
-import {homedir, tmpdir} from 'node:os'
+import {tmpdir} from 'node:os'
+import {accountHome} from './account-link.mjs'
 import {join} from 'node:path'
 import {reviewer, reviewImages, verifyVisual, visualInput} from './kimi-acp.mjs'
+import {KIMI_CODE_MS, STUDIO_CODE_ORDER} from './kimi-time.mjs'
 
 const CLI = '/opt/homebrew/bin/kimi'
 const MODEL = 'kimi-code/k3.1-pro'
-const HOME = join(homedir(), '.kimi-code')
+const login = () => join(accountHome(), '.kimi-code')
 const VIA = 'Kimi Code CLI · OAuth'
 // A host-only one-shot grant. JSON requests cannot opt into the larger
 // allowance reserved for authoring the independent Studio acceptance tests.
 export const STUDIO_TEST_ORDER = Symbol('Studio independent Kimi test author')
-export const STUDIO_CODE_ORDER = Symbol('Studio code generation over a private channel')
+export {STUDIO_CODE_ORDER}
 export const STUDIO_TEST_LIMIT = Object.freeze({tokens:6144, chars:10000})
 const AGENT = `---
 name: maoe-reviewer
@@ -92,7 +94,7 @@ export async function probeKimi() {
   // Plain provider list prints provider labels and the default model. The
   // --json form may include credentials and must never be used here.
   const ready = await isolated(async dir => {
-    const info = await run(['provider', 'list'], dir, HOME, 7000)
+    const info = await run(['provider', 'list'], dir, login(), 7000)
     return /^managed:kimi-code +type=kimi +models=[1-9]\d* +source=oauth\r?$/m.test(info) &&
       /^Default model: kimi-code\/k3\.1-pro\r?$/m.test(info)
   }).catch(() => false)
@@ -208,6 +210,7 @@ export async function callKimi({prompt, model, signal, deep = false, images, [ST
   if (Buffer.byteLength(prompt) > (deep ? 48 * 1024 : 48000)) throw fail('LIMIT')
   if (signal?.aborted) throw fail('TIMEOUT')
   const visual = images === undefined ? null : visualInput(prompt, images)
+  const timeout = author ? KIMI_CODE_MS : deep ? 540_000 : testOrder ? 180_000 : 90_000
   return isolated(async dir => {
     const home = join(dir, 'kimi'), work = join(dir, 'work'), skills = join(dir, 'skills')
     const agent = join(dir, 'review.md')
@@ -221,13 +224,13 @@ export async function callKimi({prompt, model, signal, deep = false, images, [ST
     await writeFile(join(home, 'config.toml'), config(deep, visual, testOrder))
     // Only the official CLI opens and refreshes its own login. No credential
     // content is read or copied by MAOE. rm removes this link, not its target.
-    await symlink(join(HOME, 'credentials'), join(home, 'credentials'), 'dir')
+    await symlink(join(login(), 'credentials'), join(home, 'credentials'), 'dir')
     if (visual) {
       const request = {...visual, model, effort:deep ? 'high' : 'low'}
       try {
         const text = await reviewImages(CLI, {...request, cwd:work, env:environment(work, home),
           bind: id => { request.sessionId = id }, signal,
-          timeout:deep ? 540_000 : 90_000, limit:author ? 24_000 : deep ? 20_000 : 4500,author})
+          timeout, limit:author ? 24_000 : deep ? 20_000 : 4500,author})
         return {text, ...await receipt(home, request,false,author)}
       } catch (err) {
         // A failed turn may still cost tokens. Keep only the actual meter,
@@ -239,7 +242,7 @@ export async function callKimi({prompt, model, signal, deep = false, images, [ST
     try {
       const stdout = await run(['--skills-dir', skills, '--agent-file', agent, '--model', MODEL,
         '--output-format', 'stream-json', '--prompt=' + prompt], work, home,
-        deep ? 540_000 : testOrder ? 180_000 : 90_000, signal)
+        timeout, signal)
       const text = textAnswer(stdout, deep ? 20_000 : testOrder ? STUDIO_TEST_LIMIT.chars : 4500, testOrder)
       return {text, ...await receipt(home, null, testOrder, author)}
     } catch (err) {

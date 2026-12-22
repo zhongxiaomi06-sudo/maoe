@@ -5,6 +5,7 @@ import {lstat, mkdir, open, opendir, readdir, realpath, rename, rmdir, unlink, w
 import {basename, dirname, isAbsolute, join, resolve, sep} from 'node:path'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
+import {ensureProjectGit} from './git-policy.mjs'
 
 export const defaultStore=()=>join(homedir(),'.maoe-independent','intake')
 const sha=s=>createHash('sha256').update(s).digest('hex')
@@ -91,7 +92,12 @@ export async function scan(profile){
     }
   }
   for(const name of include)await walk(name,0)
-  check(files.length&&await projectDirectory(root)===identity,'EMPTY')
+  // A genuinely new project may reserve its first source path. A mistyped
+  // include in a populated workspace must not create a cloud repository.
+  if(!files.length){
+    check((await readdir(root)).every(name=>name==='.git'),'EMPTY')
+  }
+  check(await projectDirectory(root)===identity,'CHANGED')
   const version=sha(JSON.stringify({id:profile.id,include,files}))
   return {version,files,skipped}
 }
@@ -170,7 +176,7 @@ async function registeredLab(labs,engineRoot,p){
   if(local.id!==p.id||local.parked!==false||local.root!==p.root||local.identity!==p.identity||
     !hashOK(local.version)||!Array.isArray(local.references)||local.references.length||
     !Array.isArray(p.include)||JSON.stringify(local.include)!==JSON.stringify(p.include))return null
-  return {entry,base:binding.base,version:local.version}
+  return {entry,base:binding.base,version:local.version,port:binding.port}
 }
 
 function brief(p){
@@ -179,7 +185,7 @@ function brief(p){
     '本窗口只处理「'+p.name+'」。先读这份交接，确认项目和当前版本，等我给出本轮具体目标再开发。不要主动执行历史任务、切换其他项目或把资料发到模型和平台。'+
       (p.id==='maoe'?'单独复核去标识的问题类别，从最小样例开始。':'遇到调度问题先独立记录，禁止在业务窗口修改共享引擎。'),
     '', '## 本轮接入','', '- 项目标识 '+p.id, '- 主目录 '+p.root, '- 来源 '+p.origin,
-    '- 登记仅核对结构，不授予写权限。实测情况见本版本关联的功能记录。',
+    '- 登记仅建立独立 Git 和来源索引，不暂存或提交，也不授予业务修改权限。实测情况见本版本关联的功能记录。',
     '- 接入关注点 '+p.focus,'- 适用规则 '+p.rules,
     '- 本次窗口读取同目录 project.json 的 version 和 parked。停用、主目录不符或版本过期时先核对，勿沿用旧授权。',
     '- 只读核对命令（主仓根目录） `'+(process.env.MAOE_LAB_ID===p.id?'python3 -B tools/lab.py check ':'node tools/intake.mjs check ')+p.id+'`。',
@@ -192,7 +198,7 @@ function brief(p){
     '4. 按独立 MAOE 的 docs/项目接入与隔离.md 核对变更和实测证据。此目录中的 versions 保存路径清单，runs 保存版本差异及测试索引，evidence 只放对应版本的实测材料，issues 保留本项目的私有反馈。',''].join('\n')
 }
 
-export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPath(new URL('..',import.meta.url)))){
+export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPath(new URL('..',import.meta.url))),cloud){
   const container=join(base,'projects')
   async function init(){
     await privateDir(base,true)
@@ -219,6 +225,23 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
     }
     return result
   }
+  async function projectGit(p,initialize){
+    check((p.id==='maoe')===(p.root===engineRoot)&&!overlap(p.root,base),'SCOPE')
+    check(await projectDirectory(p.root)===p.identity,'CHANGED')
+    const result=await ensureProjectGit(p.root,{initialize})
+    check(await projectDirectory(p.root)===p.identity,'CHANGED')
+    if(initialize&&cloud)result.cloud=await cloud({...p,parked:false},result)
+    check(await projectDirectory(p.root)===p.identity,'CHANGED')
+    return result
+  }
+  // Single-record migration only. Neither browse nor inspection calls init().
+  async function git(id,{initialize=false}={}){
+    check(idOK(id)&&typeof initialize==='boolean')
+    await privateDir(base)
+    await privateDir(container)
+    const inspect=async()=>projectGit(await profile(id),initialize)
+    return initialize?lock(base,id,inspect):inspect()
+  }
   async function register(input){
     check(input&&idOK(input.id)&&Array.isArray(input.include)&&input.include.length>0&&input.include.length<=48&&
       input.include.every(x=>field(x,100)&&segment(x))&&new Set(input.include).size===input.include.length)
@@ -231,14 +254,21 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
     check(!overlap(root,base),'SCOPE')
     await init()
     return lock(base,'registry',async()=>{
+      let existing
       for(const x of await configs()){
         if(x.id===id){
           check(Object.keys(p).every(k=>JSON.stringify(p[k])===JSON.stringify(x[k])),'CONFLICT')
-          return {id,version:x.version,existing:true,parked:x.parked}
+          existing=x
+          continue
         }
         check(!overlap(x.root,root)&&x.identity!==p.identity,'CONFLICT')
       }
+      if(existing){
+        if(!existing.parked)await projectGit(existing,true)
+        return {id,version:existing.version,existing:true,parked:existing.parked}
+      }
       const v=await scan(p)
+      await projectGit(p,true)
       const tmp=join(container,'.new-'+randomUUID())
       await privateDir(tmp,true)
       for(const name of ['versions','issues','runs','evidence'])await privateDir(join(tmp,name),true)
@@ -269,7 +299,7 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
         return {id}
       }
       if(mode==='park'||mode==='restore'){
-        if(mode==='restore')check(await projectDirectory(p.root)===p.identity,'CHANGED')
+        if(mode==='restore')await projectGit(p,true)
         await replace(join(path,'project.json'),json({...p,parked:mode==='park'}))
         return {id,parked:mode==='park'}
       }
@@ -403,6 +433,18 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
           tool=lab&&/^[0-9a-f]{40}$/.test(lab.base)
             ?{mode:'bound',base:lab.base,aligned:lab.version===current}
             :{mode:'unknown'}
+          if(tool.mode==='bound'){
+            const links=join(host,'.maoe-independent','accounts')
+            if(await exists(links)){
+              await privateDir(links)
+              const file=join(links,id+'.json')
+              if(await exists(file)){
+                const link=await read(file,65536)
+                if(link.id===id&&link.port===lab.port&&link.identity===p.identity&&
+                  link.controller===engineRoot)tool.linked=true
+              }
+            }
+          }
         }
       }catch{tool={mode:'unknown'}}
     }
@@ -412,5 +454,5 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
       areas:[...new Set(v.files.map(f=>f.path.split('/')[0]))],issues,inbox,questions,channel,
       prompt:ready?'请先只读打开 '+join(container,id,'接手.md')+'，核对「'+name+'」当前目录、结构版本 '+version.slice(0,12)+' 和规则。版本变化先说明。本窗口仅限这个项目，不执行旧任务，不外发，不开始开发。等我提出本轮目标。':''}
   }
-  return {register,update,request,record}
+  return {register,update,request,record,git}
 }

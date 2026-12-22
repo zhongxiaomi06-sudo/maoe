@@ -2,7 +2,7 @@
 // the caller. A free balance is a snapshot, never a promise of zero cash cost.
 import childProcess from 'node:child_process'
 import {createHash} from 'node:crypto'
-import {homedir} from 'node:os'
+import {accountHome} from './account-link.mjs'
 
 const name = 'doubao-seed3d-2-0'
 const model = name + '-260328'
@@ -16,7 +16,7 @@ function readCLI(args) {
     childProcess.execFile('/opt/homebrew/bin/arkcli', [...args,'--env','prod','--format','json'], {
       encoding:'utf8', timeout:20_000, killSignal:'SIGKILL', maxBuffer:1024 * 1024,
       // No API keys, profile overrides, custom URLs or debug env inherited.
-      env:{HOME:homedir(), PATH:'/opt/homebrew/bin:/usr/bin:/bin'},
+      env:{HOME:accountHome(), PATH:'/opt/homebrew/bin:/usr/bin:/bin'},
     }, (error, stdout) => {
       if (error) return reject(failure('ARK_CLI'))
       if (keyOnly) {

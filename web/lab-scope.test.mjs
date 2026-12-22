@@ -56,7 +56,7 @@ test('main window keeps ordinary routing, malformed or mismatched lab settings f
 test('one live project per private home, no inherited picker, second registration disables the instance',async t=>{
   const f=await fixture(t)
   const lab=await labScope(f.env)
-  assert.deepEqual(lab.roots,[])
+  assert.deepEqual(lab.roots,[f.root])
   const list=()=>lab.intake.request({action:'catalog'})
   assert.deepEqual((await list()).projects.map(p=>p.id),[f.id])
   assert.equal((await lab.intake.request({action:'open',id:f.id})).ready,true)

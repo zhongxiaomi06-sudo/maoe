@@ -4,9 +4,11 @@
 import childProcess from 'node:child_process'
 import {constants} from 'node:fs'
 import {lstat, mkdir, mkdtemp, open, readdir, realpath, rm, symlink, writeFile} from 'node:fs/promises'
-import {homedir, tmpdir} from 'node:os'
+import {tmpdir} from 'node:os'
+import {accountHome} from './account-link.mjs'
 import {isAbsolute, join} from 'node:path'
 import {openProjectTools} from './kimi-project.mjs'
+import {KIMI_CODE_MS, STUDIO_CODE_ORDER, kimiEdit} from './kimi-time.mjs'
 
 const CLI = '/opt/homebrew/bin/kimi'
 const VERSION = '2.8.1'
@@ -217,9 +219,11 @@ async function runKimi(options, projectMode) {
     if ((await invoke(['-V'], work, home, 7000, signal)).trim() !== VERSION) throw fail('UNAVAILABLE')
     // The CLI itself resolves its OAuth login. No token goes into the prompt,
     // config, tool directory or receipts. Cleanup removes the link only.
-    await symlink(join(homedir(), '.kimi-code', 'credentials'), join(home, 'credentials'), 'dir')
+    await symlink(join(accountHome(), '.kimi-code', 'credentials'), join(home, 'credentials'), 'dir')
+    const author = projectMode ? kimiEdit(options) : options[STUDIO_CODE_ORDER] === true
     const stdout = await invoke(['--skills-dir', skills, '--agent-file', agent, '--model', MODEL,
-      '--output-format', 'stream-json', '--prompt=' + prompt], work, home, 540_000, signal, project?.maxSteps)
+      '--output-format', 'stream-json', '--prompt=' + prompt], work, home,
+      author ? KIMI_CODE_MS : 540_000, signal, project?.maxSteps)
     const messages = jsonLines(stdout)
     if (messages[0]?.version !== VERSION) throw fail('PROTOCOL')
     const last = messages.filter(m => m.role !== 'meta').at(-1)

@@ -1,17 +1,27 @@
-// Local administrator CLI. Only source metadata is read. No engine or platform dispatch.
+// Local administrator CLI. Register, restore and git-init can create an empty Git repo.
 import {createIntake} from '../web/intake.mjs'
 import {labEntry} from '../web/lab-entry.mjs'
 import {resolve} from 'node:path'
+import {userInfo,homedir} from 'node:os'
+import {cloudProject} from '../web/cloud-git.mjs'
 
 process.umask(0o077)
 const [op,id,root,name,...include]=process.argv.slice(2)
 try{
   const lab=await labEntry(import.meta.url,op==='import'?'import':'intake')
-  if(lab&&!lab.staging&&op!=='list'&&(!['show','check','save','handoff','record'].includes(op)||id!==lab.id))
+  if(lab&&!lab.staging&&op!=='list'&&(!['show','check','save','handoff','record','git-status'].includes(op)||id!==lab.id))
     throw Error('SCOPE')
-  const intake=createIntake()
+  // A lab import mirrors an existing registration. Only the owner's controller
+  // provisions a remote. The temporary no-model DSH test host never contacts GitHub.
+  const isolated=process.env.MAOE_TEST_HOME===homedir()&&homedir()!==userInfo().homedir
+  const provision=lab||isolated?undefined:(p,git)=>cloudProject(p,git,{initialize:true,
+    slug:op==='git-init'?root:undefined})
+  const intake=createIntake(undefined,undefined,provision)
   let result
-  if(op==='register'){
+  if(op==='git-status'||op==='git-init'){
+    if(!id||name!==undefined||root!==undefined&&op!=='git-init')throw Error('INPUT')
+    result=await intake.git(id,{initialize:op==='git-init'})
+  }else if(op==='register'){
     if(!root||!name||!include.length)throw Error('INPUT')
     result=await intake.register({id,name,root:resolve(root),include,group:name,
       origin:'本机目录',rules:'先读项目自己的开发与验收约定。其他项目规则不继承。',

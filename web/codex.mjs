@@ -2,7 +2,8 @@
 import childProcess from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
-import { tmpdir, homedir } from 'node:os';
+import { tmpdir } from 'node:os';
+import {accountHome} from './account-link.mjs'
 import { join } from 'node:path';
 
 const MODEL = 'gpt-6.3-astra';
@@ -196,7 +197,7 @@ async function isolated({ prompt, model, signal, deep } = {}) {
     // --ignore-user-config alone still allows the real global AGENTS.md.
     // Give the official CLI only its own login, no instructions or old sessions.
     for(const sub of ['work','home','profile']) await mkdir(join(cwd,sub),{mode:0o700});
-    await symlink(join(homedir(),'.codex','auth.json'),join(cwd,'profile','auth.json'));
+    await symlink(join(accountHome(),'.codex','auth.json'),join(cwd,'profile','auth.json'));
     const deadline = ms => signal
       ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
     await run(cwd, ['login', 'status'], undefined, deadline(5000));

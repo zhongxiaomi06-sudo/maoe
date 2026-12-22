@@ -4,8 +4,10 @@ import {createHash} from 'node:crypto'
 import {callCodex, probeCodex} from './codex.mjs'
 import {codexProject, codexProjectLimit, STUDIO_NATIVE} from './codex-work.mjs'
 import {callKimi, probeKimi, STUDIO_TEST_LIMIT, STUDIO_TEST_ORDER} from './kimi.mjs'
+import {KIMI_HOST_MS, kimiEdit} from './kimi-time.mjs'
 import {independentProfile} from './deepseek.mjs'
 import {protectArkRuntime} from './ark-plan.mjs'
+import {linkedArk} from './linked-models.mjs'
 
 const noRetry = {mode: 'normal', maxRetries: 0}
 // Internal only. A browser-supplied string cannot increase an ordinary request.
@@ -72,14 +74,15 @@ export async function registerArk(ctx) {
     check: () => arkEnabled(ctx)}
 }
 
-async function routes(ctx) {
+async function routes(ctx,load,secret) {
   const off = {ready: false, model: '未配置', via: '未就绪'}
   // The host owns the active credential store. Do not look up a previous
   // DSH home if launched under another profile or in an isolated self-check.
   const selfCheck = Boolean(process.env.MAOE_TEST_HOME)
   const current = !selfCheck && process.env.DSH_HOME === independentProfile()
   const [deepseek, kimi, codex] = await Promise.all([
-    current ? registerArk(ctx).catch(() => ({...ark, ready: false})) : {...ark, ready:false},
+    current ? (secret?linkedArk(ctx,load,secret,registerArk):registerArk(ctx))
+      .catch(() => ({...ark, ready: false})) : {...ark, ready:false},
     selfCheck ? off : probeKimi().catch(() => off),
     selfCheck ? off : probeCodex().catch(() => off),
   ])
@@ -200,9 +203,9 @@ async function collect(sdk, prepared, grant, signal) {
   return text
 }
 
-export async function installNativeModel(ctx, load, fixture) {
+export async function installNativeModel(ctx, load, fixture, secret) {
   const sdk = await load('dsh-llm')
-  const pool = fixture === undefined ? await routes(ctx) : fixture
+  const pool = fixture === undefined ? await routes(ctx,load,secret) : fixture
   // Attach once below the dispatch/work/project split. Multi-step tool turns
   // each reserve independently, including the growing tool transcript.
   if (fixture===undefined) for (const route of pool) {
@@ -295,7 +298,7 @@ export async function installNativeModel(ctx, load, fixture) {
   async function project(id, options) {
     const route=pool.find(p=>p.id===id)
     if(!route?.ready||busy.has(route.provider))throw problem('UNAVAILABLE')
-    const limit=id==='codex'?codexProjectLimit(options):540_000
+    const limit=id==='codex'?codexProjectLimit(options):id==='kimi'&&kimiEdit(options)?KIMI_HOST_MS:540_000
     const signal=AbortSignal.any([options.signal,AbortSignal.timeout(limit)])
     let result
     busy.add(route.provider)
@@ -314,6 +317,7 @@ export async function installNativeModel(ctx, load, fixture) {
         throw Object.assign(problem('ROUTES'),{observed:{partialInput:count(result.input),partialOutput:count(result.output)}})
       return {...result,provider:route.provider}
     }catch(err){
+      if(id==='kimi'&&signal.aborted)throw problem(options.signal.aborted?'CANCELLED':'TIMEOUT')
       if(id!=='codex'||!signal.aborted)throw err
       // The outer time limit includes login and cleanup. If it expires after
       // turn/completed, keep the measured lower bound without returning text.

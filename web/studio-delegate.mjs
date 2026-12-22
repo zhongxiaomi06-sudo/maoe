@@ -7,6 +7,7 @@ import {chooseFunding} from './ark-cost.mjs'
 import {codexProject,STUDIO_NATIVE} from './codex-work.mjs'
 import {callKimi,STUDIO_CODE_ORDER} from './kimi.mjs'
 import {kimiWork} from './kimi-work.mjs'
+import {KIMI_HOST_MS} from './kimi-time.mjs'
 
 export const digest=data=>createHash('sha256').update(data).digest('hex')
 export const save=(path,data)=>writeFile(path,data,{flag:'wx',mode:0o600})
@@ -25,8 +26,10 @@ export function applyLines(snapshot,patch,allowed){
   }
   return source.join('\n')
 }
-export async function delegate({dir,node,role,prompt,images,deep=true,driver,snapshot,allowed}) {
+export async function delegate({dir,node,role,prompt,images,deep=true,driver,snapshot,allowed,signal:abort}) {
   insist(/^[a-z][a-z0-9-]{1,39}$/.test(node)&&Object.hasOwn(routes,role),'INVALID_JOB')
+  insist(abort===undefined||abort instanceof AbortSignal,'INVALID_JOB')
+  insist(!abort?.aborted,'CANCELLED')
   const model=routes[role], head=role==='director',provider=head?'codex-cli':'kimi-code-cli'
   // Native authoring includes system instructions, visual context and reasoning.
   // Reserve separately from planning and critique. Never reset an existing order.
@@ -39,24 +42,31 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
   const key=digest(JSON.stringify({model,prompt,images:images?.map(digest),deep,snapshot,allowed}))
   if(existsSync(record)){
     const receipt=JSON.parse(await readFile(record,'utf8')),text=await readFile(file,'utf8')
+    insist(!abort?.aborted,'CANCELLED')
     insist(receipt.key===key&&receipt.model===model&&receipt.hash===digest(text),'STALE')
     return text
   }
   insist(!existsSync(req),'CHECK_USAGE')
+  insist(!abort?.aborted,'CANCELLED')
   await save(req,JSON.stringify({node,role,model,provider,deep,key,at:new Date(),pictures:images?.map(digest),maxTokens:head?maxTokens:undefined}))
   await save(dest+'.task.md',prompt)
+  const deadline=AbortSignal.timeout(head?540_000:KIMI_HOST_MS)
+  const signal=abort?AbortSignal.any([abort,deadline]):deadline
+  let r
   try{
     const start=Date.now()
-    const args={model,deep,prompt,images,signal:AbortSignal.timeout(540000)}
+    signal.throwIfAborted()
+    const args={model,deep,prompt,images,signal}
     async function revise(){
       const source=dest+'-context'
       await mkdir(source,{mode:0o700})
       await save(join(source,'TASK.md'),prompt)
       await save(join(source,'SOURCES.md'),snapshot)
-      return kimiWork({...args,dir:source,prompt:'请读取两份文件并完成本次修订，只交付完整修订后的代码正文。'})
+      return kimiWork({...args,[STUDIO_CODE_ORDER]:true,dir:source,prompt:'请读取两份文件并完成本次修订，只交付完整修订后的代码正文。'})
     }
-    const r=await (driver?driver(args):snapshot!==undefined?revise():head?codexProject({...args,tools:[],invoke:async()=>insist(false,'TOOL_DENIED'),
+    r=await (driver?driver(args):snapshot!==undefined?revise():head?codexProject({...args,tools:[],invoke:async()=>insist(false,'TOOL_DENIED'),
       [STUDIO_NATIVE]:{draft:true,maxTokens,files:[]}}):callKimi({...args,[STUDIO_CODE_ORDER]:true}))
+    signal.throwIfAborted()
     const content=clean(r.text)
     if(allowed)await save(dest+'.patch',content)
     const text=allowed?applyLines(snapshot,content,allowed):content
@@ -64,12 +74,14 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
       finished:new Date(),harness:r.harness|| (snapshot!==undefined?'kimi-read':'kimi-code'),actions:r.nativeActions||r.tools,pictures:r.imageSha256}
     await save(file,text)
     insist(text&&r.input>0&&r.output>0&&(head?(r.harness==='native-v1'&&r.threadModel===model&&r.rerouted===false):[model,'k3.1-pro'].includes(r.model)),'NO_RECEIPT')
+    signal.throwIfAborted()
     await save(record,JSON.stringify(receipt))
     console.log(JSON.stringify(receipt))
     return text
   }catch(e){
-    const code=/^[A-Z_]{2,40}$/.test(e.code)?e.code:'FAILED'
-    await save(dest+'.failure.json',JSON.stringify({code,at:new Date(),input:e.observed?.partialInput,output:e.observed?.partialOutput}))
+    const code=abort?.aborted?'CANCELLED':deadline.aborted?'TIMEOUT':/^[A-Z_]{2,40}$/.test(e?.code)?e.code:'FAILED'
+    const observed=e===signal.reason?undefined:e?.observed
+    await save(dest+'.failure.json',JSON.stringify({code,at:new Date(),input:observed?.partialInput??r?.input,output:observed?.partialOutput??r?.output}))
     throw Object.assign(new Error(code),{code})
   }
 }

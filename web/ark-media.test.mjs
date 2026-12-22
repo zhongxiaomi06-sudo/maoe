@@ -76,6 +76,22 @@ test('sanitized denials, wrong response model fails closed',async t=>{
   await assert.rejects(x.media.request(arg()),{code:'PROTOCOL'})
   await assert.rejects(x.media.request(arg()),{code:'PENDING'})
 })
+test('two projects share a quota reservation but cannot share the private result cache',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'media-profiles-'))
+  t.after(()=>rm(root,{recursive:true,force:true}))
+  let calls=0
+  const member=id=>createMedia({dir:join(root,id),ledger:join(root,'shared'),resolveKey:async()=>key,
+    inspect:async()=>[16800],fetchImpl:async(_,init)=>{
+      const model=JSON.parse(init.body).model
+      return Response.json({model,usage:{total_tokens:300},choices:[{message:{content:'r'+ ++calls}}]})
+    }})
+  const first=member('a'),second=member('b')
+  assert.equal((await first.request(arg())).text,'r1')
+  assert.equal((await second.request(arg())).text,'r2')
+  assert.equal((await first.request(arg())).text,'r1')
+  await assert.rejects(member('c').request(arg()),{code:'QUOTA'})
+  assert.equal(calls,2)
+})
 test('avoid replenishing a spent balance if metering lags',async t=>{
   const x=await fixture(t)
   x.free=16400

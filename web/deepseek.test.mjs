@@ -34,6 +34,7 @@ async function setup(t, direct = false) {
     else process.env.MAOE_DEEPSEEK_DIRECT = orig
     await root.fiber.dispose()
   })
+  t.mock.method(fs, 'realpath', async path => fixture.alias ? path + '-alias' : path)
   t.mock.method(fs, 'lstat', async path => {
     assert.match(path, /\.maoe-independent(?:\/profile)?$/)
     return { isDirectory: () => !fixture.linked, uid: process.getuid(), mode: 0o700 }
@@ -114,6 +115,9 @@ for (const direct of [false, true]) {
     data.nlink = 2
     assert.equal((await data.install()).ready, false)
     data.nlink = 1
+    data.alias = true
+    assert.equal((await data.install()).ready, false)
+    data.alias = false
     data.linked = true
     assert.equal((await data.install()).ready, false)
     assert.equal(data.requests.length, 0)

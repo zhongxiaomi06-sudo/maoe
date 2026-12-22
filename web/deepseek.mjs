@@ -19,9 +19,14 @@ export const independentProfile = () => join(homedir(), '.maoe-independent', 'pr
 export async function readKey(parse, ref) {
   // Match DSH's owner-only file policy. Do not fall back to shell or project variables.
   if (ref !== ark.key && ref !== official.key) return
-  const profile = independentProfile()
+  return readProfileSecret(parse,ref,independentProfile())
+}
+
+export async function readProfileSecret(parse,ref,profile) {
+  if (![ark.key,official.key,'LIPVOICE_SIGN'].includes(ref)) return
   const path = join(profile, '.credentials.yaml')
   try {
+    if(await fs.realpath(profile)!==profile)return
     for (const parent of [join(profile, '..'), profile]) {
       const st = await fs.lstat(parent)
       if (!st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o022)) return

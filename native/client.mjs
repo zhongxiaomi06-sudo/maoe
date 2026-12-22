@@ -199,6 +199,7 @@ window.__ModuleLoader__.load({
     }
     const projectBusy=run=>['studying','voting','editing'].includes(run?.status)
     const projectErrors={
+      UNBOUND:'请先在 MAOE 主控登记项目，核对 GitHub 绑定和写权限后重试。',
       INPUT:'请检查项目和需求是否有效。',MISSING:'记录或项目暂时不可用。',BUSY:'另有任务在运行，稍后再试。',
       CHANGED:'记录已更新，请刷新并核对最新方案。',STALE:'项目或方案有变化，请刷新后再确认。',
       ROUTES:'三方通道尚未就绪，请先检查登录。',LOGIN:'请从启动器进入已登录的 DeepSeek Harness。',

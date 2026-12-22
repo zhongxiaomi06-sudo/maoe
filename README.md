@@ -8,6 +8,10 @@
 
 完成依赖安装后打开 [启动 MAOE.command](启动%20MAOE.command)，从原生侧栏进入「MAOE · 项目调度」。首次使用需在本机登记项目。仓库不会附带任何业务源、个人登录或历史队列。
 
+已关联的项目可直接双击 [打开项目.command](打开项目.command)，按住 ⌘ 多选。每个窗口独立保存项目记录。参阅[模型关联、撤销和工单](docs/project-models.md)与[本轮验证](specs/020-project-models/validation.md)。
+
+**工程交付**。在项目窗口点「MAOE · 项目调度」→「工程交付」，填写目标和允许处理的文件，核对预览后按单授权。主控强制每个项目关联独立 Git 和 GitHub 远端。缺少远端时创建私有空仓，源码不会自动上传。见[操作示例、回执与限制](docs/engineering-loop.md)和[工程闭环验证](specs/021-engineering-loop/validation.md)。
+
 ## 重新接手这个项目
 
 | 想知道什么 | 直接打开 | 读完能判断什么 |

@@ -7,6 +7,7 @@ import {pathToFileURL} from 'node:url'
 import {installNativeModel, registerArk, STUDIO_COVERAGE_RETRY, STUDIO_EVIDENCE_APPEAL} from './native-model.mjs'
 import {visualInput} from './kimi-acp.mjs'
 import {STUDIO_TEST_ORDER} from './kimi.mjs'
+import {linkedArk} from './linked-models.mjs'
 
 const bin = process.env.DSH_BIN || '/opt/homebrew/bin/dsh'
 let load
@@ -17,6 +18,19 @@ try {
   }
 } catch {}
 const integrated = {skip: !load && '需要 DSH 0.3.0-rc.4', timeout: 12000}
+test('linked Ark credentials never register a billable route in the host DSH chat',integrated,async t=>{
+  const {ctx}=await host(t)
+  const key='synthetic-link-test-only'
+  const route=await linkedArk(ctx,load,async ref=>{
+    assert.equal(ref,'ARK_API_KEY')
+    return key
+  },registerArk)
+  assert.equal(route.ready,true)
+  assert.equal(await route.billingAccount(),createHash('sha256').update(key).digest('hex'))
+  assert.equal(ctx.llm.listProviders().some(p=>p.id===route.provider),false)
+  assert.equal(route.llm.listProviders().some(p=>p.id===route.provider),true)
+  assert.equal(await route.check(),true)
+})
 const profile = (id, call) => ({
   id, name: id, via: 'offline', model: id + '-test', provider: 'mock-' + id, ready: true, call,
 })

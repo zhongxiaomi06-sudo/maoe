@@ -32,8 +32,8 @@
 生成素材由本机监督程序复用官方 `arkcli +gen`。本地输入 JSON，使用 `image`、`sound` 或 `movie`。默认查询余量并以固定占位词执行无生成预检，不把用户提示交给 CLI。以下命令只预检。
 
 ```sh
-printf '%s\n' '{"action":"image","prompt":"单件道具测试"}' | node tools/ark_generate.mjs
+printf '%s\n' '{"action":"image","prompt":"单件道具测试"}' | python3 -IB tools/lab.py media maoe
 node tools/verify_ark_model.mjs run-id/object
 ```
 
-真实派发需用户授权后由本机监督程序把预检 id 作为 approved 和原始输入一同传入。只接受短文本，提示会成为 CLI 的本机进程参数，不得传入隐私。按模型保留一次性占用记录，未核销前不重投。本次仅用真实 CLI 验证三份预检，实际生成分支只通过替身测试。生成预留是保守的本机阈值，平台不保证强制封顶。没有把通用付费或任意命令能力交给对话模型。
+真实派发须另获授权。保持原始输入不变，命令行加 `--approve <预检返回的完整 id>`。JSON 里的 approved 字段会被拒绝。已关联项目还可提交 `object` 任务，media 字段填 PNG 的 Base64，最长 2,800,000 字符。图片、声音和视频提示限短文本，会出现在本机 CLI 参数里，禁止传隐私。按模型保留占用记录，未核销前不重投。预留是本机阈值，平台扣费以实际结算为准。[范围和验证](../specs/020-project-models/validation.md)

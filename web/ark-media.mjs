@@ -86,7 +86,7 @@ async function receive(res,route,key) {
   ensure(typeof text==='string'&&text.trim()&&text.length<=4096&&!text.includes(key),'PROTOCOL')
   return {model:data.model,usage,text}
 }
-export function createMedia({dir,resolveKey,inspect=mediaBalances,fetchImpl=fetch}){
+export function createMedia({dir,ledger=dir,resolveKey,inspect=mediaBalances,fetchImpl=fetch}){
   const controller=new AbortController()
   async function secret(){
     const key=await resolveKey()
@@ -106,11 +106,14 @@ export function createMedia({dir,resolveKey,inspect=mediaBalances,fetchImpl=fetc
   async function request(v){
     const {route,body}=prepare(v)
     const key=await secret(), account=hash(key)
-    await mkdir(dir,{mode:0o700,recursive:true})
-    const s=await lstat(dir)
-    ensure(s.isDirectory()&&!(s.mode&0o077)&&s.uid===process.getuid(),'STORAGE')
-    const prefix=join(dir,hash(account+route.model))
-    const file=prefix+'-'+hash(body)+'.json'
+    for(const path of new Set([dir,ledger])){
+      await mkdir(path,{mode:0o700,recursive:true})
+      const s=await lstat(path)
+      ensure(s.isDirectory()&&!(s.mode&0o077)&&s.uid===process.getuid(),'STORAGE')
+    }
+    const modelKey=hash(account+route.model)
+    const prefix=join(ledger,modelKey)
+    const file=join(dir,modelKey+'-'+hash(body)+'.json')
     const cached=await read(file)
     if(cached)return {...cached,cached:true}
     const lock=prefix+'.lock'

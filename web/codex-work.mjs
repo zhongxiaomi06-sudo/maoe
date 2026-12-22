@@ -3,7 +3,8 @@
 import childProcess from 'node:child_process'
 import {closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, writeFileSync} from 'node:fs'
 import {lstat, mkdir, mkdtemp, open, realpath, rm, symlink} from 'node:fs/promises'
-import {homedir, tmpdir} from 'node:os'
+import {tmpdir} from 'node:os'
+import {accountHome} from './account-link.mjs'
 import {isAbsolute, join} from 'node:path'
 import {isDeepStrictEqual} from 'node:util'
 import {probeCodex} from './codex.mjs'
@@ -486,7 +487,7 @@ async function isolated({dir,prompt,signal,deep=false,model:expectedModel,artifa
     check(expectedModel === undefined || expectedModel === model,'ROUTES')
     root = await mkdtemp(join(tmpdir(),'maoe-codex-work-'))
     for (const name of ['work','home','profile']) await mkdir(join(root,name),{mode:0o700})
-    await symlink(join(homedir(),'.codex','auth.json'),join(root,'profile','auth.json'))
+    await symlink(join(accountHome(),'.codex','auth.json'),join(root,'profile','auth.json'))
     const env = {...proxy(),HOME:join(root,'home'),CODEX_HOME:join(root,'profile'),PATH:'/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'}
     const cwd=await realpath(join(root,'work'))
     if(project?.native)await studioWorkspace(env,cwd,project.native,project.images)

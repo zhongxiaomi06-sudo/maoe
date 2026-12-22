@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,7 @@ REGISTRY = Path.home() / ".maoe-independent/intake/projects"
 NODE = Path("native/runtime/node_modules/node-bin-darwin-arm64/bin/node")
 ID = re.compile(r"[a-z][a-z0-9_-]{1,60}")
 BRANCH = re.compile(r"lab/[0-9a-f]{16}")
+SHA = re.compile(r"[a-f0-9]{64}")
 
 
 def check(ok, error):
@@ -43,14 +45,14 @@ def private(path, create=False):
     return path
 
 
-def read(path):
+def read(path, limit=65536):
     check(path.resolve() == path and path.is_file(), "文件路径异常")
     st = path.stat()
     check(
         st.st_uid == os.getuid()
         and st.st_nlink == 1
         and not st.st_mode & 0o077
-        and st.st_size < 65536,
+        and st.st_size <= limit,
         "文件权限或大小异常",
     )
     return json.loads(path.read_text(encoding="utf-8"))
@@ -87,10 +89,10 @@ def launcher(key):
     )
 
 
-def profile(key):
-    check(bool(ID.fullmatch(key)) and key != "maoe", "请选择登记过的业务项目")
+def profile(key, *, allow_main=False):
+    check(bool(ID.fullmatch(key)) and (allow_main or key != "maoe"), "请选择登记过的业务项目")
     info = read(private(private(REGISTRY) / key) / "project.json")
-    check(info["id"] == key and not info["parked"], "项目已停用")
+    check(info["id"] == key and info["parked"] is False, "项目已停用或标识不符")
     root = Path(info["root"])
     st = root.lstat()
     check(
@@ -100,6 +102,9 @@ def profile(key):
         and info["identity"] == f"{st.st_dev}-{st.st_ino}",
         "项目目录已变更",
     )
+    if key == "maoe":
+        check(root == ROOT, "主仓登记仍指向其他目录，拒绝关联")
+        return info
     for target in (LABS, ROOT):
         check(
             not (root == target or root in target.parents or target in root.parents),
@@ -140,6 +145,58 @@ def node(tool):
     return str(tool / NODE) if (tool / NODE).is_file() else "node"
 
 
+def controller_env():
+    return dict(
+        HOME=str(Path.home()),
+        PATH=os.environ["PATH"],
+        LANG="en_US.UTF-8",
+        DSH_TELEMETRY_DISABLED="1",
+    )
+
+
+def ensure_git(key):
+    """Only the trusted controller may establish the registered project's Git boundary."""
+    profile(key, allow_main=True)
+    result = subprocess.run(
+        [node(ROOT), "tools/intake.mjs", "git-init", key],
+        cwd=ROOT,
+        env=controller_env(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if result.returncode:
+        reasons = {
+            "GIT_NESTED": "项目位于父仓内，不能自动建立嵌套仓库",
+            "GIT_INVALID": "项目 Git 目录异常，请先复核",
+            "GIT_UNAVAILABLE": "未找到本机 Git",
+            "CLOUD_AUTH": "GitHub 账号不可用或与项目绑定不符",
+            "CLOUD_CREATE": "GitHub 私有仓库创建未确认，请复核同名仓库与权限",
+            "CLOUD_BUSY": "GitHub 绑定正在写入，请稍后重试",
+            "CLOUD_DUPLICATE": "该 GitHub 仓库已关联其他项目",
+            "CLOUD_ORIGIN": "Git 远端异常或有其他配置，未覆盖",
+            "CLOUD_MISMATCH": "GitHub 绑定或写权限不符",
+            "CLOUD_UNAVAILABLE": "GitHub 仓库暂时无法验证",
+            "CLOUD_UNREACHABLE": "无法读取 GitHub 仓库的远端引用",
+        }
+        message = next((v for k, v in reasons.items() if k in result.stderr), "项目 Git 检查未通过")
+        raise ValueError(message)
+    info = json.loads(result.stdout)
+    check(
+        isinstance(info, dict)
+        and type(info.get("created")) is bool
+        and re.fullmatch(r"[0-9]+-[0-9]+", info["identity"])
+        and (info["head"] is None or re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", info["head"])),
+        "Git 元数据异常",
+    )
+    check(
+        isinstance(info.get("cloud"), dict) and info["cloud"].get("verified") is True,
+        "GitHub 远端未验证",
+    )
+    return info
+
+
 def clone_dependencies(tool):
     # Copy-on-write on APFS. Never symlink editable dependencies back into main.
     for folder in ["native/runtime", "web", "tools/spatial"]:
@@ -157,7 +214,56 @@ def clone_dependencies(tool):
             shutil.copytree(src, tool / rel, symlinks=True)
 
 
-def create(key):
+def seed_registration(home, master):
+    """Copy only the selected registration and its current path/hash index, never source."""
+    key, version = master["id"], master["version"]
+    check(SHA.fullmatch(version), "登记版本异常")
+    versions = private(REGISTRY / key / "versions")
+    snapshot = read(versions / (version + ".json"), 8 * 1024 * 1024)
+    files = snapshot["files"]
+    index = {"id": key, "include": master["include"], "files": files}
+    canonical = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode()
+    check(
+        snapshot["version"] == version
+        and hashlib.sha256(canonical).hexdigest() == version
+        and isinstance(files, list)
+        and all(set(entry) == {"path", "hash"} for entry in files),
+        "登记清单与版本不符",
+    )
+    entry = home
+    for part in (".maoe-independent", "intake", "projects", key):
+        entry = private(entry / part, True)
+    for part in ("versions", "issues", "runs", "evidence"):
+        private(entry / part, True)
+    fields = (
+        "id",
+        "root",
+        "group",
+        "name",
+        "include",
+        "focus",
+        "rules",
+        "origin",
+        "identity",
+        "version",
+        "parked",
+        "checked",
+    )
+    local = {k: master[k] for k in fields if k in master}
+    local.update(references=[], previous=None)
+    skipped = {k: snapshot.get("skipped", {}).get(k, 0) for k in ("linked", "large")}
+    for path, value in (
+        (entry / "project.json", local),
+        (
+            entry / "versions" / (version + ".json"),
+            dict(version=version, files=files, skipped=skipped),
+        ),
+    ):
+        path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        path.chmod(0o600)
+
+
+def create(key, linked=False):
     master = profile(key)
     with lock(private(LABS, True)):
         dest = LABS / key
@@ -189,24 +295,30 @@ def create(key):
             )
             git(tool, "remote", "set-url", "origin", remote)
             git(tool, "switch", "-qc", branch)
-            clone_dependencies(tool)
             port = port_for_lab()
-            fields = ("id", "root", "group", "name", "include", "focus", "rules", "origin")
-            local = {k: master[k] for k in fields}
-            local["references"] = []
-            result = subprocess.run(
-                [node(tool), "tools/intake.mjs", "import"],
-                cwd=tool,
-                text=True,
-                input=json.dumps([local]),
-                capture_output=True,
-                check=True,
-                env=environment(home, key, port),
-            )
-            check(
-                json.loads(result.stdout)[0]["version"] == master["version"],
-                "主登记版本已变更，先复核",
-            )
+            if linked:
+                seed_registration(home, master)
+                check(profile(key) == master, "主登记已变化，请重新关联")
+                ensure_git(key)
+            else:
+                ensure_git(key)
+                clone_dependencies(tool)
+                fields = ("id", "root", "group", "name", "include", "focus", "rules", "origin")
+                local = {k: master[k] for k in fields}
+                local["references"] = []
+                result = subprocess.run(
+                    [node(tool), "tools/intake.mjs", "import"],
+                    cwd=tool,
+                    text=True,
+                    input=json.dumps([local]),
+                    capture_output=True,
+                    check=True,
+                    env=environment(home, key, port),
+                )
+                check(
+                    json.loads(result.stdout)[0]["version"] == master["version"],
+                    "主登记版本已变更，先复核",
+                )
             record = dict(
                 id=key,
                 port=port,
@@ -217,10 +329,12 @@ def create(key):
                 controller=str(ROOT),
             )
             (folder / "binding.json").write_text(json.dumps(record, indent=2) + "\n")
+            (folder / "binding.json").chmod(0o600)
             (folder / "启动.command").write_text(launcher(key))
             (folder / "启动.command").chmod(0o700)
             folder.rename(dest)
-    print(dest / "启动.command")
+    if not linked:
+        print(dest / "启动.command")
 
 
 def binding(key):
@@ -253,29 +367,179 @@ def binding(key):
     return folder, tool, home, record
 
 
-def run(key, no_open, models):
+def account_path(key, create=False):
+    check(ID.fullmatch(key), "项目标识无效")
+    check(
+        LABS not in ROOT.parents and not (ROOT.parent / "binding.json").exists(), "请使用主仓控制器"
+    )
+    folder = private(REGISTRY.parent.parent) / "accounts"
+    if create or folder.exists() or folder.is_symlink():
+        check(private(folder, create).stat().st_mode & 0o777 == 0o700, "关联目录权限异常")
+    return folder / (key + ".json")
+
+
+def account_record(key, record=None):
+    if key == "maoe":
+        record = profile(key, allow_main=True)
+        port = 0
+    else:
+        record = record or binding(key)[3]
+        port = record["port"]
+        check(type(port) is int, "绑定端口无效")
+    return dict(id=key, controller=str(ROOT), identity=record["identity"], port=port)
+
+
+def linked(key, record=None):
+    path = account_path(key)
+    if not path.exists() and not path.is_symlink():
+        return False
+    marker = read(path)
+    check(
+        path.stat().st_mode & 0o777 == 0o600
+        and marker == account_record(key, record)
+        and type(marker["port"]) is int,
+        "关联与当前绑定不符，请先解除旧关联",
+    )
+    return True
+
+
+def connect(key):
+    path = account_path(key)
+    if key != "maoe" and not (LABS / key).exists():
+        create(key, linked=True)
+    else:
+        account_record(key)
+        linked(key)
+        ensure_git(key)
+    data = account_record(key)
+    if not linked(key):
+        path = account_path(key, create=True)
+        # Exclusive creation prevents replacing another registration or following a link.
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            json.dump(data, stream)
+    check(linked(key), "关联未完成")
+
+
+def disconnect(key):
+    # Revocation must work even if a project has since been parked or moved.
+    path = account_path(key)
+    if path.exists() or path.is_symlink():
+        check(read(path)["id"] == key, "关联标识不符")
+        path.unlink()
+
+
+def connections(key=None, *, enable=False):
+    if key is not None:
+        check(ID.fullmatch(key), "项目标识无效")
+    ids = (
+        [key]
+        if key
+        else sorted(p.name for p in private(REGISTRY).iterdir() if ID.fullmatch(p.name))
+    )
+    results = []
+    for project in ids:
+        try:
+            if enable:
+                connect(project)
+            else:
+                profile(project, allow_main=True)
+            results.append({"id": project, "connected": linked(project)})
+        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+            message = str(exc) if type(exc) is ValueError else "请核对登记、绑定和私有目录"
+            results.append({"id": project, "connected": False, "error": message})
+    print(json.dumps(results, ensure_ascii=False))
+    return int(any("error" in row for row in results))
+
+
+def supervise(args, cwd, env, verify):
+    verify()
+    child = subprocess.Popen(args, cwd=cwd, env=env)
+    previous = {}
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(
+                sig, lambda _sig, _frame: child.terminate() if child.poll() is None else None
+            )
+        while True:
+            try:
+                return child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                verify()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def order(key, action, sha=None, *, media=False, engineer=False):
+    check(not (media and engineer), "订单入口异常")
+    allowed = ("preview", "run") if media else ("preview", "run", "stop", "status")
+    if engineer:
+        allowed += ("resume", "accept", "history")
+    check(action in allowed, "订单操作异常")
+    check(
+        sha is None if action in ("preview", "history") else SHA.fullmatch(sha or ""),
+        "订单摘要无效",
+    )
+    if key == "maoe":
+        record = None
+        env = controller_env()
+    else:
+        _, _, home, record = binding(key)
+        env = environment(home, key, record["port"], True)
+    env["MAOE_LINKED"] = "1"
+
+    def verify():
+        if record is not None:
+            check(binding(key)[3] == record, "项目绑定已改变")
+        check(linked(key, record), "请先关联本项目")
+
+    # Inherit stdin without copying the order or storing the request in argv.
+    if action not in ("status", "stop", "history"):
+        verify()
+        ensure_git(key)
+    if media:
+        args = [node(ROOT), "tools/ark_generate.mjs"] + (["--approve", sha] if sha else [])
+    else:
+        script = "tools/engineer.mjs" if engineer else "tools/order.mjs"
+        args = [node(ROOT), script, action] + ([sha] if sha else [])
+    return supervise(args, ROOT, env, verify)
+
+
+def run(key, no_open, models, offline=False):
+    check(not (models and offline), "离线模式和副本模型模式不可同时选择")
     folder, tool, home, record = binding(key)
     with lock(folder):
+        shared = not offline and not models and linked(key, record)
+        installed = (
+            not shared
+            and (tool / "native/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js").is_file()
+        )
+        check(not models or installed, "轻量副本没有独立依赖，不能使用 --models")
+        ensure_git(key)
+        if shared or not installed:
+            tool = ROOT
+        env = environment(home, key, record["port"], shared or models)
+        if shared:
+            env["MAOE_LINKED"] = "1"
+
+        def verify():
+            check(binding(key)[3] == record, "项目绑定已改变，副本已停止")
+            if shared:
+                check(linked(key, record), "关联已撤销，副本已停止")
+
         args = [node(tool), "native/launch.mjs", "--no-open" if no_open else "--open"]
         entry = home / ".maoe-independent/lab-entry.url"
         if entry.exists():
             check(entry.resolve() == entry and entry.is_file(), "入口文件异常")
             entry.unlink()
-        child = subprocess.Popen(args, cwd=tool, env=environment(home, key, record["port"], models))
-        for sig in [signal.SIGINT, signal.SIGTERM]:
-            signal.signal(
-                sig, lambda _sig, _frame: child.terminate() if child.poll() is None else None
-            )
-        try:
-            while True:
-                try:
-                    return child.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    check(binding(key)[3] == record, "项目绑定已改变，副本已停止")
-        finally:
-            if child.poll() is None:
-                child.terminate()
-                child.wait()
+        return supervise(args, tool, env, verify)
 
 
 def refresh(key):
@@ -435,17 +699,75 @@ def review(key, approved=None):
 
 def main():
     os.umask(0o077)
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "action",
-        choices=("create", "run", "status", "review", "pr", "refresh", "check", "save", "handoff"),
+        choices=(
+            "create",
+            "run",
+            "status",
+            "review",
+            "pr",
+            "refresh",
+            "check",
+            "save",
+            "handoff",
+            "connect",
+            "connect-all",
+            "disconnect",
+            "connections",
+            "order",
+            "media",
+            "engineer",
+        ),
     )
-    parser.add_argument("id")
+    parser.add_argument("id", nargs="?")
     parser.add_argument("--no-open", action="store_true")
-    parser.add_argument("--models", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--models", action="store_true")
+    mode.add_argument("--offline", action="store_true")
+    command = parser.add_mutually_exclusive_group()
+    command.add_argument("--approve", metavar="SHA")
+    command.add_argument("--stop", metavar="SHA")
+    command.add_argument("--status", metavar="SHA")
+    command.add_argument("--resume", metavar="SHA")
+    command.add_argument("--accept", metavar="SHA")
+    command.add_argument("--history", action="store_true")
     parser.add_argument("--approved", help="人工核对过的完整提交 SHA，只有 pr 会发布")
     args = parser.parse_args()
-    check((args.action == "pr") == bool(args.approved), "发布必须给出 --approved 和完整提交")
+    check(args.id or args.action in ("connections", "connect-all"), "需要项目标识")
+    check(
+        (args.action == "pr") == (args.approved is not None), "发布必须给出 --approved 和完整提交"
+    )
+    check(
+        args.action == "run" or not (args.models or args.offline or args.no_open),
+        "启动参数只能用于 run",
+    )
+    action, sha = next(
+        (
+            (cmd, val)
+            for cmd, val in (
+                ("run", args.approve),
+                ("stop", args.stop),
+                ("status", args.status),
+                ("resume", args.resume),
+                ("accept", args.accept),
+            )
+            if val is not None
+        ),
+        ("history" if args.history else "preview", None),
+    )
+    if args.action in ("order", "media", "engineer"):
+        return order(
+            args.id, action, sha, media=args.action == "media", engineer=args.action == "engineer"
+        )
+    check(action == "preview", "订单参数只能用于 order、media 或 engineer")
+    if args.action in ("connect", "connect-all", "connections"):
+        return connections(args.id, enable=args.action != "connections")
+    if args.action == "disconnect":
+        disconnect(args.id)
+        print(json.dumps({"id": args.id, "connected": False}))
+        return 0
     if args.action == "create":
         create(args.id)
     elif args.action in ("check", "save", "handoff"):
@@ -460,7 +782,7 @@ def main():
     elif args.action == "refresh":
         refresh(args.id)
     elif args.action == "run":
-        return run(args.id, args.no_open, args.models)
+        return run(args.id, args.no_open, args.models, args.offline)
     elif args.action in ("review", "pr"):
         review(args.id, args.approved)
     else:
@@ -480,5 +802,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc) if type(exc) is ValueError else "操作未完成，请检查登记、依赖和本机权限")

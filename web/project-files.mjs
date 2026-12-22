@@ -229,6 +229,21 @@ async function read(root,name) {
 export async function readSource(dir,path) {
   return guarded(async()=>read(await workspace(dir),path))
 }
+// The controller supplies the registered root and an explicit contract path.
+export async function selectedSource(root,name,{absentOnly=false}={}){
+  check(allowed(name)&&name.normalize()===name)
+  const {path}=await directory(root)
+  let cursor=path
+  for(const part of name.split('/')){
+    cursor=join(cursor,part)
+    const st=await lookup(cursor)
+    if(!st)return null
+    check(!st.isSymbolicLink()&&st.uid===process.getuid()&&
+      (await realpath(cursor)).normalize()===cursor.normalize())
+  }
+  check(!absentOnly,'SCOPE')
+  return guarded(()=>read(path,name))
+}
 export async function writeSource(dir,path,content,{createOnly=false}={}) {
   return guarded(async()=>{
     check(clean(content))

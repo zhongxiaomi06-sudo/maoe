@@ -17,6 +17,9 @@ import {createMedia} from '../web/ark-media.mjs'
 import {createResearch,approvedRoots} from '../web/research.mjs'
 import {labScope} from '../web/lab-scope.mjs'
 import {labEntry} from '../web/lab-entry.mjs'
+import {accountContext} from '../web/account-link.mjs'
+import {projectCloudGate} from '../web/cloud-gate.mjs'
+import {ownerSecrets} from '../web/linked-models.mjs'
 
 export const name='maoe-dsh'
 export const inject=['webServer','llm','piAiProviders','credentials','jobs','skills','storage','commands','fs']
@@ -48,6 +51,8 @@ export async function apply(ctx) {
   const lab=await labScope()
   if(lab&&origin.port!==process.env.MAOE_LAB_PORT)throw Error('SCOPE')
   const {version,load}=packages(process.env.MAOE_DSH_BIN||process.argv[1])
+  const account=await accountContext()
+  const secret=account.linked?await ownerSecrets(load):undefined
   if(process.env.MAOE_LOCAL==='1'){
     // The official pi-ai client requires an Authorization header even for
     // keyless Ollama. This literal is only sent to the loopback server.
@@ -60,13 +65,14 @@ export async function apply(ctx) {
   }
   async function install(){
     const {installNativeModel}=await import('../web/native-model.mjs')
-    return installNativeModel(ctx,load)
+    return installNativeModel(ctx,load,undefined,secret)
   }
   const engine=lab?await lab.engine(install):await install()
   const dir=lab?.dir||process.env.MAOE_DELIVERY_DIR||join(homedir(),'.maoe-independent','records')
   const gate={council:false,intake:lab?.intake??createIntake()}
   // Preserve the pre-merge queue location. Repository reviews have separate DSH records.
   const occupied=except=>gate.council||
+    (except!=='engineer'&&gate.engineer?.busy())||
     (except!=='cards'&&gate.cards?.writing())||
     (except!=='delivery'&&gate.delivery?.busy())||
     (except!=='research'&&gate.research?.busy())||
@@ -84,27 +90,37 @@ export async function apply(ctx) {
   ctx.effect(()=>()=>gate.research.close())
   const projectStore=await nativeFoundation(ctx,load,{dir:join(dir,'collaboration'),projects:true})
   gate.projects=await createProjects({store:projectStore,engine,roots:lab?.roots??await approvedRoots(),
-    picker:lab?undefined:projectPicker(dir),web:lab?.web,
+    picker:lab?undefined:projectPicker(dir),web:lab?.web,authorize:projectCloudGate(account),
     dir:join(dir,'copies'),occupied:()=>occupied('projects')})
   ctx.effect(()=>()=>gate.projects.close())
+  if(account.linked){
+    const {engineeringService}=await import('../web/engineering-service.mjs')
+    gate.engineer=engineeringService({occupied:()=>occupied('engineer')})
+    if(lab)gate.engineer=lab.service(gate.engineer)
+    ctx.effect(()=>()=>gate.engineer.close())
+  }
   if(lab){
     for(const name of ['delivery','projects','research'])gate[name]=lab.service(gate[name])
-  }else{
+  }
+  if(!lab||secret){
     gate.speech=createSpeech({dir:join(dir,'voice'),
-      isConfigured:async()=>(await ctx.credentials.describe('LIPVOICE_SIGN')).configured,
-      saveSecret:async value=>ctx.credentials.set('LIPVOICE_SIGN',value),
-      resolveSecret:async()=>(await ctx.credentials.resolve('LIPVOICE_SIGN'))?.value})
+      isConfigured:async()=>secret?!!await secret('LIPVOICE_SIGN'):(await ctx.credentials.describe('LIPVOICE_SIGN')).configured,
+      saveSecret:lab?undefined:async value=>ctx.credentials.set('LIPVOICE_SIGN',value),
+      resolveSecret:async()=>secret?secret('LIPVOICE_SIGN'):(await ctx.credentials.resolve('LIPVOICE_SIGN'))?.value})
+    if(lab)gate.speech=lab.service(gate.speech)
     ctx.effect(()=>()=>gate.speech.close())
   }
-  if(!lab&&process.env.MAOE_ARK_PROFILE==='1'){
+  if(secret?!!await secret('ARK_API_KEY'):!lab&&process.env.MAOE_ARK_PROFILE==='1'){
     gate.media=createMedia({dir:join(dir,'ark-media'),
-      resolveKey:async()=>(await ctx.credentials.resolve('ARK_API_KEY'))?.value})
+      ledger:account.mediaLedger,
+      resolveKey:async()=>secret?secret('ARK_API_KEY'):(await ctx.credentials.resolve('ARK_API_KEY'))?.value})
+    if(lab)gate.media=lab.service(gate.media)
     ctx.effect(()=>()=>gate.media.close())
   }
   if(gate.media)gate.billing=async()=>{
     const {inspectTextFunding}=await import('../web/ark-plan.mjs')
     const {quota}=await import('../web/spatial-asset.mjs')
-    const [text,spatial,media]=await Promise.all([inspectTextFunding(),quota().catch(()=>null),gate.media.status().catch(()=>null)])
+    const [text,spatial,media]=await Promise.all([inspectTextFunding(),quota(secret).catch(()=>null),gate.media.status().catch(()=>null)])
     return {text,spatial,media,kimi:'kimi-code-cli',speech:'lipvoice'}
   }
   ctx.commands.register({
@@ -125,6 +141,8 @@ export async function apply(ctx) {
     },
   })
   const status={host:'dsh',native:true,version,council:true,delivery:true,research:true,speech:!!gate.speech,
+    linked:account.linked,profiles:engine.profiles,media:!!gate.media,engineering:!!gate.engineer,
+    speechConfigured:!!gate.speech&&await gate.speech.request({action:'status'}).then(v=>v.configured===true,()=>false),
     projects:true,intake:true,cards:!!gate.cards,local:process.env.MAOE_LOCAL==='1',
     ...(lab?{lab:lab.id,models:lab.models}:{})}
   const serve=createHandler(status,origin,new URL('../web/',import.meta.url),localChat,engine,gate,prefix)

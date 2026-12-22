@@ -19,11 +19,11 @@ const save=async(path,data)=>{
   await writeFile(tmp,JSON.stringify(data)+'\n',{flag:'wx',mode:0o600})
   await rename(tmp,path)
 }
-async function useArk(action){
+export async function useArk(action,secret){
   const resolve=createRequire(new URL('../native/runtime/package.json',import.meta.url))
   const {parseCredentialsDocument,renderFlatLayoutMigration}=await import(pathToFileURL(resolve.resolve('@deepseek-ai/dsh-credentials-local')))
   const parse=(t,p)=>parseCredentialsDocument(renderFlatLayoutMigration(t)??t,p)
-  const key=await readKey(parse,'ARK_API_KEY')
+  const key=secret?await secret('ARK_API_KEY'):await readKey(parse,'ARK_API_KEY')
   check(key&&key.length>12,'ARK_AUTH')
   const inspect=()=>inspectFree3D(hash=>hash===sha(key))
   const request=(url,options)=>{
@@ -33,7 +33,7 @@ async function useArk(action){
   }
   return action({inspect,request})
 }
-export function quota(){return useArk(({inspect})=>inspect())}
+export function quota(secret){return useArk(({inspect})=>inspect(),secret)}
 // A denial is eligible for the subscription-based modeller only after
 // reconciling the provider's empty task list and unchanged quota. Never
 // silently retry a create or substitute on timeout or lost acknowledgement.

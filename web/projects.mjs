@@ -80,7 +80,7 @@ function failureState(run){
   return {...locked,failureRepair:{owners:[...implementers],remaining:maxFailureRepairs-attempt,
     evidence,...(suggestedOwner?{suggestedOwner}:{})}}
 }
-export async function createProjects({store,engine,dir,roots=[],picker,occupied=()=>false,web=searchPublic,checks=defaultChecks}){
+export async function createProjects({store,engine,dir,roots=[],picker,authorize,occupied=()=>false,web=searchPublic,checks=defaultChecks}){
   await mkdir(dir,{mode:0o700,recursive:true})
   const projectRoots=async()=>[...roots,...(picker?await picker.roots():[])]
   const records=new Map()
@@ -110,6 +110,12 @@ export async function createProjects({store,engine,dir,roots=[],picker,occupied=
     }
   }
   const workspace=r=>join(dir,r.id)
+  async function authorizeRun(run){
+    if(!authorize)return
+    const binding=await authorize({project:run.project,head:run.head},await projectRoots())
+    if(!binding||run.binding&&run.binding!==binding)fail('UNBOUND')
+    run.binding=binding
+  }
   async function checkVersion(r){
     const p=(await inventory(await projectRoots())).find(p=>p.id===r.project)
     if(!p||p.head!==r.head)fail('CHANGED')
@@ -252,7 +258,7 @@ export async function createProjects({store,engine,dir,roots=[],picker,occupied=
       if(!records.has(id))fail('MISSING')
     }
     if(action==='get'){
-      const {manifest:_,...view}=records.get(id)
+      const {manifest:_,binding:__,...view}=records.get(id)
       return {...clone(view),canAmend:canAmend(records.get(id)),...failureState(records.get(id)),folder:workspace(view)}
     }
     if(action==='stop'){
@@ -269,18 +275,22 @@ export async function createProjects({store,engine,dir,roots=[],picker,occupied=
         run={...scope,schema:1,id:randomUUID(),project:value.project,head:value.head,
           title:'云端修复 · '+scope.goal.slice(0,54),revision:0,
           rounds:[{goal:scope.goal,rows:[],started:Date.now()}],changes:[],checks:[],test:null}
+        await authorizeRun(run)
         Object.assign(run,await maintenanceSource(await projectRoots(),run,workspace(run)))
       }else if(action==='start'){
         const goal=cleanText(value.text)
+        run={project:value.project,head:value.head}
+        await authorizeRun(run)
         const p=(await inventory(await projectRoots())).find(p=>p.id===value.project)
         if(!p)fail('MISSING')
         if(p.head!==value.head)fail('CHANGED')
-        run={schema:1,id:randomUUID(),project:p.id,name:p.name,head:p.head,title:goal.split('\n')[0].slice(0,64),
+        run={...run,schema:1,id:randomUUID(),project:p.id,name:p.name,head:p.head,title:goal.split('\n')[0].slice(0,64),
           revision:0,rounds:[]}
         run.manifest=await snapshot(p,workspace(run))
       }else{
         run=clone(records.get(id))
         if(value.revision!==run.revision||active(run))fail('STALE')
+        await authorizeRun(run)
         await checkVersion(run)
         await checkCopy(run)
       }
