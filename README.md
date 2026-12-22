@@ -1,20 +1,16 @@
-# MAOE · 多 Agent 任务编排
+# MAOE · 多项目协作与智能编排
 
-**项目目标**　从一个模糊的想法开始，和 AI 一起把需求聊清楚，做出可以查看的成果，再直接从成果上继续修改。人决定方向和取舍，系统负责分工、传递资料和控制成本。
+在 DeepSeek Harness 原生网页内使用项目登记、研究、协作开发、审查和交付。主窗口看项目与版本，独立副本用于并行验证工具改动。
 
-**006 已运行在官方 DeepSeek Harness Web**　双击 [启动 MAOE.command](启动%20MAOE.command)，在自动打开的浏览器中使用。[打开官方首页](http://127.0.0.1:4827/) · [进入 MAOE](http://127.0.0.1:4827/maoe/#delivery) · [登录、安装与实测](docs/native.md) · [离线读书记录工具](docs/evidence/native/157c0ed4-4997-4a1b-9839-98e4f298a59b.html)
+[安装与并行工作流](docs/parallel.md) · [接入项目](docs/项目接入与隔离.md) · [协作与授权](docs/projects.md) · [模型与语音](docs/speech.md) · [验证范围](specs/018-unified-maoe/validation.md)
 
-先在官方对话中打磨想法，点击回复旁的「带入 MAOE 自动交付」，再查看分工、材料和调用上限。已有 ChatGPT 登录的 Codex CLI 可以参与会审和交付。首次启动请使用官方打开的链接完成本机授权。原生聊天选用云端模型时可能计费。
+## 本机启动
 
-**自动交付**　在本机项目里提出目标，点「查看方案」看将发送的内容、模型和调用上限。确认后，DeepSeek Harness 在后台执行。可以带走 Markdown、离线记录小工具或单个 JavaScript 函数和测例。复杂项目可先交付方案。当前不自动改写整个仓库或上线。
+完成依赖安装后打开 [启动 MAOE.command](启动%20MAOE.command)，从原生侧栏进入「MAOE · 项目调度」。首次使用需在本机登记项目。仓库不会附带任何业务源、个人登录或历史队列。
 
-这台 Mac 服务停止时，双击 [启动 MAOE.command](启动%20MAOE.command)。新环境先按[安装说明](docs/native.md#安装数据与回退)准备依赖。MAOE 项目内的普通讨论留在本机。自动交付和三方会审按轮确认，可能收费。
+已关联的项目可直接双击 [打开项目.command](打开项目.command)，按住 ⌘ 多选。每个窗口独立保存项目记录。参阅[模型关联、撤销和工单](docs/project-models.md)与[本轮验证](specs/020-project-models/validation.md)。
 
-**先看三方如何纠错**　Mac 上双击 [启动 MAOE.command](启动%20MAOE.command)。[回看真实调用](http://127.0.0.1:4827/maoe/#sample)不产生新费用。查看第 1、4、5、6 条，核对乙组的 14/20 为什么从 80% 改成 70%。[三方接入、费用与隐私说明](docs/council.md)
-
-**试自己的想法**　[打开三方会审](http://127.0.0.1:4827/maoe/#council) → 新建项目 → 写下一句话 → 选中段落 → 发起会审。检查送审内容后再点「确认发送并开始」。待定稿可对照、修改、采纳或退回。
-
-**三方会审**　004 通过 DeepSeek Harness 插件分别调用 DeepSeek（火山方舟）、Kimi Code 和 Codex。每次确认最多派发 6 次。普通讨论沿用 [003 的本机 Qwen 和规则流程](docs/workspace.md)，负责起草、逐段打磨、交付稿与任务清单。[离线编辑入口](web/index.html)不支持云端会审。Python 0.2 负责任务图和命令行交付，运行记录与网页分开。
+**工程交付**。在项目窗口点「MAOE · 项目调度」→「工程交付」，填写目标和允许处理的文件，核对预览后按单授权。主控强制每个项目关联独立 Git 和 GitHub 远端。缺少远端时创建私有空仓，源码不会自动上传。见[操作示例、回执与限制](docs/engineering-loop.md)和[工程闭环验证](specs/021-engineering-loop/validation.md)。
 
 ## 重新接手这个项目
 

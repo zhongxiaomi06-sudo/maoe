@@ -1,13 +1,13 @@
 import {isAbsolute} from 'node:path'
 import {keyOf, launch, plain} from './foundation.mjs'
 
-const backendName = 'maoe-deliveries'
 const skillName = name => 'maoe-' + name
 
 // The web host already provides jobs, skills and the storage hub. Keep its
 // default JSON backend and all profile-level routes unchanged. A second,
 // named DSH backend retains the existing MAOE directory and v1 file format.
-export async function nativeFoundation(ctx, load, {dir, skills = []}) {
+export async function nativeFoundation(ctx, load, {dir, skills = [], research = false, projects = false}) {
+  const backendName = projects ? 'maoe-projects' : research ? 'maoe-research' : 'maoe-deliveries'
   if (typeof dir !== 'string' || !isAbsolute(dir)) throw new TypeError('需要私有存储目录的绝对路径')
   const [{JsonStorageBackend}, domain, {isSkillName}, {z}] = await Promise.all([
     'dsh-storage-json', 'dsh-storage-domain', 'dsh-skill', 'zod',
@@ -24,7 +24,7 @@ export async function nativeFoundation(ctx, load, {dir, skills = []}) {
 
   const schema = z.preprocess(plain, z.json())
   const spec = domain.defineDomain({
-    name: 'maoe', version: 1, tables: {records: domain.domainTable(schema)},
+    name: projects ? 'maoe_projects' : research ? 'maoe_research' : 'maoe', version: 1, tables: {records: domain.domainTable(schema)},
   })
   const backend = new JsonStorageBackend(dir)
   const facility = new domain.DomainFacility(ctx, {backend: backendName})
@@ -63,7 +63,7 @@ export async function nativeFoundation(ctx, load, {dir, skills = []}) {
         invocation: {modelInvocable: false, userInvocable: false},
       }))
     }
-    unregister.push(ctx.jobs.attachController('maoe'))
+    if (!research && !projects) unregister.push(ctx.jobs.attachController('maoe'))
     ctx.effect(() => dispose)
     return {
       async read(key) { return structuredClone(records.get(keyOf(key)) ?? null) },

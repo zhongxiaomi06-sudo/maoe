@@ -34,11 +34,16 @@ async function setup(t, direct = false) {
     else process.env.MAOE_DEEPSEEK_DIRECT = orig
     await root.fiber.dispose()
   })
+  t.mock.method(fs, 'realpath', async path => fixture.alias ? path + '-alias' : path)
+  t.mock.method(fs, 'lstat', async path => {
+    assert.match(path, /\.maoe-independent(?:\/profile)?$/)
+    return { isDirectory: () => !fixture.linked, uid: process.getuid(), mode: 0o700 }
+  })
   t.mock.method(fs, 'open', async (path, flags) => {
-    assert.match(path, /\.dsh\/\.credentials\.yaml$/)
+    assert.match(path, /\.maoe-independent\/profile\/\.credentials\.yaml$/)
     assert.ok(flags & constants.O_NOFOLLOW)
     return {
-      stat: async () => ({ isFile: () => true, uid: process.getuid(), mode: fixture.mode, size: 100 }),
+      stat: async () => ({ isFile: () => true, uid: process.getuid(), mode: fixture.mode, size: 100, nlink: fixture.nlink ?? 1 }),
       readFile: async () => fixture.yaml, close: async () => {},
     }
   })
@@ -105,6 +110,15 @@ for (const direct of [false, true]) {
     assert.equal((await data.install()).ready, false)
     data.yaml = doc
     data.mode = 0o644
+    assert.equal((await data.install()).ready, false)
+    data.mode = 0o600
+    data.nlink = 2
+    assert.equal((await data.install()).ready, false)
+    data.nlink = 1
+    data.alias = true
+    assert.equal((await data.install()).ready, false)
+    data.alias = false
+    data.linked = true
     assert.equal((await data.install()).ready, false)
     assert.equal(data.requests.length, 0)
   })

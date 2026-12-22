@@ -514,7 +514,7 @@ report.json       # 结束报告
 
 ## 10. Benchmarks
 
-### 10.1 [`benchmarks/metrics.py`](../benchmarks/metrics.py)
+### 10.1 `benchmarks/metrics.py`（历史文件，现见 [suite.py](../benchmarks/suite.py)）
 
 - `TaskCategory` / `ConfigProfile` 枚举。
 - `BenchmarkConfig` dataclass:profile + force_tier + max_attempts + enable_escalation/quality_gate(消融实验用)。
@@ -525,13 +525,13 @@ report.json       # 结束报告
 
 预置基准任务清单 `BENCHMARK_TASKS: list[BenchmarkTask]`。每个 task 有 id / description / category / expected_subtasks / max_seconds / human_baseline_score 等。`get_task_by_id(tid)` 是个查找函数。
 
-### 10.3 [`benchmarks/runner.py`](../benchmarks/runner.py)
+### 10.3 `benchmarks/runner.py`（历史文件，现见 [suite.py](../benchmarks/suite.py)）
 
 - `BenchmarkRunner.run_task(task)`:为每个 task 起一个 `MAOEEngine`,跑完抓 `EngineResult` 转 `BenchmarkRun`。
 - `run_suite(tasks)`:遍历 + 聚合 + 排序。
 - 这是**唯一同时使用 maoe + benchmarks 两个包的胶水层**。
 
-### 10.4 [`benchmarks/report.py`](../benchmarks/report.py)
+### 10.4 `benchmarks/report.py`（历史文件，现见 [suite.py](../benchmarks/suite.py)）
 
 `ReportGenerator(report, output_dir)`:
 - `.save()` → 同时写 JSON + Markdown 两份。
@@ -647,4 +647,4 @@ User       CLI       Engine      Parser    Eval    Router    Econ.    Exec.    Q
 - [registry/skill_registry.py](../src/maoe/registry/skill_registry.py) / [bootstrap/loader.py](../src/maoe/bootstrap/loader.py)
 
 Benchmarks:
-- [benchmarks/metrics.py](../benchmarks/metrics.py) / [benchmarks/suite.py](../benchmarks/suite.py) / [benchmarks/runner.py](../benchmarks/runner.py) / [benchmarks/report.py](../benchmarks/report.py)
+- `benchmarks/metrics.py`（历史文件，现见 [suite.py](../benchmarks/suite.py)） / [benchmarks/suite.py](../benchmarks/suite.py) / `benchmarks/runner.py`（历史文件，现见 [suite.py](../benchmarks/suite.py)） / `benchmarks/report.py`（历史文件，现见 [suite.py](../benchmarks/suite.py)）

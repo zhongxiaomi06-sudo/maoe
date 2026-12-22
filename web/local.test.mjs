@@ -54,7 +54,7 @@ test('only verified loopback, pinned model, plain messages, bounded generation',
   assert.deepEqual(seen.map(r => r.method), ['GET', 'GET', 'POST']);
   for (const request of seen) {
     assert.equal(request.host, '127.0.0.1');
-    assert.equal(request.port, 11984);
+    assert.equal(request.port, 11985);
     assert.equal(request.agent, false);
     assert.equal(request.signal, seen[0].signal);
   }

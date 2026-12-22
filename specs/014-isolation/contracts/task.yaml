@@ -1,0 +1,11 @@
+task_id: M014
+project: maoe-dsh
+objective: 独立运行通用协作与项目调度，按平台项目分派任务
+original_sources: [github.com/zhongxiaomi06-sudo/maoe@8734838, native/index.mjs, web/delivery.mjs]
+allowed_write_paths: [native/, web/, tools/, docs/, tests/, README.md, .gitignore, 启动 MAOE.command, specs/014-isolation/, .specify/feature.json, adapters/douyin/]
+read_only_paths: [旧开发工作区, 现有所有运行记录, 已有兴趣卡]
+forbidden_actions: [改动游戏, 读取凭据, 重启旧服务, 自动外发, 自动送审发布, 未批准计费]
+acceptance_cases: [独立启动, 项目隔离, 受限执行, 失败停止, 多卡分派, 自审和独立复审]
+evidence_root: specs/014-isolation/
+platform_constraints: DSH 0.3.0-rc.4
+true_device_required: false

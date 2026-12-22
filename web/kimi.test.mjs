@@ -3,7 +3,7 @@ import childProcess from 'node:child_process'
 import {mkdir, readdir, readFile, readlink, stat, writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import test from 'node:test'
-import {callKimi, probeKimi} from './kimi.mjs'
+import {callKimi, probeKimi, STUDIO_TEST_ORDER} from './kimi.mjs'
 
 const model = 'kimi-code/k3.1-pro'
 const prompt = '--auto $(id) ; "不许读取文件"'
@@ -55,6 +55,7 @@ test('isolates the CLI and reads only the final text and this invocation’s usa
     assert.equal(env.KIMI_LOOP_MAX_ATTEMPTS_PER_STEP, '1')
     assert.match(await readlink(join(home, 'credentials')), /\/\.kimi-code\/credentials$/)
     assert.match(await readFile(join(home, 'config.toml'), 'utf8'), /https:\/\/api\.kimi\.com\/coding\/v1/)
+    assert.match(await readFile(join(home, 'config.toml'), 'utf8'), /default_effort = "low"\nmax_output_size = 2048/)
     assert.deepEqual(await readdir(cwd), [])
     assert.deepEqual(await readdir(args[1]), [])
     const agent = await readFile(args[3], 'utf8')
@@ -76,11 +77,109 @@ test('isolates the CLI and reads only the final text and this invocation’s usa
   await assert.rejects(stat(home), {code: 'ENOENT'})
 })
 
+test('deep research raises Kimi effort and output budget in the disposable profile only', async t => {
+  const text = '答'.repeat(6000)
+  const spy = stub(t, async (args, {env, timeout}) => {
+    const config = await readFile(join(env.KIMI_CODE_HOME, 'config.toml'), 'utf8')
+    assert.match(config, /max_context_size = 65536/)
+    assert.match(config, /default_effort = "high"\nmax_output_size = 16384/)
+    assert.equal(timeout, 540000)
+    assert.equal(args.at(-1), '--prompt=' + '读'.repeat(16384))
+    return lines({role:'assistant', content:text})
+  })
+  await assert.rejects(callKimi({model, prompt, deep:'high'}), {code:'PROTOCOL'})
+  await assert.rejects(callKimi({model, prompt:'读'.repeat(16385), deep:true}), {code:'LIMIT'})
+  assert.equal(spy.mock.callCount(), 0)
+  const result = await callKimi({model, prompt:'读'.repeat(16384), deep:true})
+  assert.equal(result.text, text)
+})
+
 test('missing provider telemetry stays unknown', async t => {
   stub(t, () => answer)
   assert.deepEqual(await callKimi({prompt, model}), {
     text: '请核对截止时间。', model: null, input: null, output: null,
   })
+})
+
+const testOrder = {model, prompt, deep:false, [STUDIO_TEST_ORDER]:true}
+const metered = {
+  type:'usage.record', agentId:'main', usageScope:'turn', model,
+  usage:{inputOther:9, inputCacheRead:5, inputCacheCreation:1, output:72},
+}
+
+test('Studio test author has one bounded, low-effort, tool-free text response only', async t => {
+  const calls = []
+  stub(t, async (args, {env, timeout}) => {
+    const config = await readFile(join(env.KIMI_CODE_HOME, 'config.toml'), 'utf8')
+    assert.match(config, /default_effort = "low"/)
+    assert.doesNotMatch(config, /image_in/)
+    assert.match(await readFile(args[3], 'utf8'), /tools: \[\]\nsubagents: \[\]/)
+    assert.equal(env.KIMI_LOOP_MAX_ATTEMPTS_PER_STEP, '1')
+    assert.equal(env.KIMI_LOOP_MAX_STEPS_PER_TURN, '1')
+    calls.push([Number(config.match(/max_output_size = (\d+)/)[1]), timeout])
+    await journal(env.KIMI_CODE_HOME, metered)
+    return lines({role:'assistant', content:'a'.repeat(10000)})
+  })
+  for (const bad of [{deep:true}, {images:[]}, {images:null}, {prompt:' /help'},
+    {[STUDIO_TEST_ORDER]:1}, {[STUDIO_TEST_ORDER]:false}]) {
+    await assert.rejects(callKimi({...testOrder, ...bad}), {code:'TOOL_DENIED'})
+  }
+  const reply = await callKimi(testOrder)
+  assert.deepEqual([reply.text.length,reply.input,reply.output],[10000,15,72])
+  await assert.rejects(callKimi({prompt,model,STUDIO_TEST_ORDER:true}), {code:'LIMIT'})
+  assert.deepEqual(calls, [[6144,180000],[2048,90000]])
+})
+
+test('Studio failures retain only the measured counters before cleanup and never retry', async t => {
+  let entry, stdout, home
+  const spy = stub(t, async (_, {env}) => {
+    home = env.KIMI_CODE_HOME
+    await journal(home, metered, entry || {type:'private',text:'private-journal'})
+    if (stdout === null) throw Error('401 credential private-error')
+    return stdout
+  })
+  let calls = 0
+  for (const [raw, event, code] of [
+    [lines({role:'assistant',content:'a'.repeat(10001)}),null,'LIMIT'],
+    [lines({role:'assistant',content:'private-answer',finish_reason:'length'}),null,'LIMIT'],
+    [answer,{type:'context.append_loop_event',event:{type:'step.end',rawFinishReason:'max_tokens'}},'LIMIT'],
+    [answer,{type:'context.append_loop_event',event:{type:'tool.call'}},'TOOL_DENIED'],
+    [answer,{type:'profile.bind',thinkingEffort:'high'},'PROTOCOL'],
+    [answer,{type:'turn.ended',reason:'failed'},'PROTOCOL'],
+    [lines({role:'meta',type:'turn.step.retrying'})+answer,null,'NETWORK'],
+    ['private-invalid',null,'PROTOCOL'], [null,null,'AUTH'],
+  ]) {
+    entry=event
+    stdout=raw
+    await assert.rejects(callKimi(testOrder), err => {
+      assert.equal(err.code,code)
+      assert.deepEqual(err.observed,{partialInput:15,partialOutput:72})
+      assert.doesNotMatch(JSON.stringify(err),/private|session_1|maoe-kimi-/)
+      return true
+    })
+    await assert.rejects(stat(home), {code:'ENOENT'})
+    assert.equal(spy.mock.callCount(), ++calls)
+  }
+})
+
+test('untrusted or missing counters never get estimated from a failed Studio reply', async t => {
+  let rows
+  stub(t, async (_, {env}) => {
+    await journal(env.KIMI_CODE_HOME,...rows)
+    return 'invalid'
+  })
+  for (const [events, expected] of [
+    [[metered,metered],undefined], [[{...metered,model:'other'}],undefined],
+    [[{...metered,usage:{inputOther:0,output:0}}],undefined],
+    [[{...metered,usage:{inputOther:'private',output:2}}],{partialOutput:2}],
+  ]) {
+    rows=events
+    await assert.rejects(callKimi(testOrder), err => {
+      assert.equal(err.code,'PROTOCOL')
+      assert.deepEqual(err.observed,expected)
+      return true
+    })
+  }
 })
 
 test('the CLI zero-fills missing usage even for a non-empty reply', async t => {

@@ -1,0 +1,270 @@
+"""Offline static UI verification. No server, project paths, console output or browser profile."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import signal
+import sys
+from html.parser import HTMLParser
+from urllib.parse import quote
+
+ORIGIN = "https://maoe.invalid/"
+TYPES = {
+    "js": ("text/javascript", {"script"}),
+    "mjs": ("text/javascript", {"script"}),
+    "css": ("text/css", {"stylesheet"}),
+    "json": ("application/json", {"script", "fetch", "xhr"}),
+}
+VIEWPORTS = {"desktop": (1200, 800), "mobile": (390, 844)}
+
+
+class Scripts(HTMLParser):
+    """Authorize inline script bodies by hash, never inline event handlers or eval."""
+
+    def __init__(self):
+        super().__init__()
+        self.inside = False
+        self.hashes = []
+
+    def handle_starttag(self, tag, attrs):
+        self.inside = tag == "script" and "src" not in dict(attrs)
+
+    def handle_endtag(self, tag):
+        self.inside = False
+
+    def handle_data(self, data):
+        if self.inside:
+            digest = hashlib.sha256(data.encode()).digest()
+            self.hashes.append("'sha256-" + base64.b64encode(digest).decode() + "'")
+
+
+def headers(html):
+    scripts = Scripts()
+    scripts.feed(html.replace("\r\n", "\n").replace("\r", "\n"))
+    scripts.close()
+    csp = (
+        "default-src 'none'; sandbox allow-scripts allow-same-origin; "
+        "script-src 'self' " + " ".join(scripts.hashes) + "; script-src-attr 'none'; "
+        "style-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'none'; "
+        "frame-ancestors 'none'; base-uri 'none'; worker-src 'none'; frame-src 'none'"
+    )
+    return {
+        "Content-Security-Policy": csp,
+        "Permissions-Policy": (
+            "geolocation=(), microphone=(), camera=(), payment=(), "
+            "clipboard-read=(), clipboard-write=(), display-capture=(), usb=(), serial=()"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-DNS-Prefetch-Control": "off",
+        "Cache-Control": "no-store",
+    }
+
+
+# No binding to Python or the filesystem. A page may trip this flag, not clear it.
+GUARD = """(() => {
+  let denied = false;
+  function deny(){denied=true; throw new DOMException('Denied', 'SecurityError')}
+  Object.defineProperty(window, '__maoeDenied', {get:()=>denied});
+  addEventListener('securitypolicyviolation', ()=>{denied=true}, true);
+  addEventListener('click', event=>{
+    const link=event.target.closest?.('a,area');
+    if(link && (link.target || link.hasAttribute('download') ||
+       (link.hasAttribute('href') && !link.getAttribute('href').startsWith('#')))){
+      denied=true; event.preventDefault()
+    }
+  },true);
+  if(window.navigation)navigation.addEventListener('navigate',event=>{
+    if(!event.hashChange){denied=true;event.preventDefault()}
+  });
+  for(const key of ['open','WebSocket','WebTransport','RTCPeerConnection',
+    'webkitRTCPeerConnection','Worker','SharedWorker','EventSource','showOpenFilePicker',
+    'showSaveFilePicker','showDirectoryPicker','webkitRequestFileSystem',
+    'webkitResolveLocalFileSystemURL','print','alert','prompt','confirm']){
+    Object.defineProperty(window,key,{value:deny,configurable:false,writable:false})
+  }
+  Object.defineProperty(navigator,'sendBeacon',{value:deny});
+})()"""
+
+
+async def execute(page, step):
+    target = page.locator("css=" + step["selector"])
+    action = step["action"]
+    try:
+        await target.wait_for(state="visible")
+        if not await target.evaluate("el=>el.checkVisibility({opacityProperty:true})"):
+            return "TARGET"
+    except Exception:
+        return "TARGET"
+    if action == "click":
+        await target.click()
+    elif action == "fill":
+        await target.fill(step["value"])
+    elif action == "text":
+        # innerText compares rendered text. No normalization of spaces or substrings.
+        until = asyncio.get_running_loop().time() + 1.0
+        while await target.inner_text() != step["value"]:
+            if asyncio.get_running_loop().time() >= until:
+                return "TEXT"
+            await asyncio.sleep(0.05)
+    elif action != "visible":
+        return "INPUT"
+    return "OK"
+
+
+async def inspect_view(browser, data, view, position):
+    width, height = VIEWPORTS[view]
+    entry = data["ui"]["entry"]
+    resources = {ORIGIN + quote(k): v for k, v in data["files"].items()}
+    start = ORIGIN + quote(entry)
+    response_headers = headers(resources[start])
+    ctx = await browser.new_context(
+        viewport={"width": width, "height": height},
+        locale="zh-CN",
+        timezone_id="UTC",
+        permissions=[],
+        accept_downloads=False,
+        service_workers="block",
+        offline=True,
+        bypass_csp=False,
+        reduced_motion="reduce",
+    )
+    problem = None
+    loaded = False
+    number = 0
+
+    def deny(*_):
+        nonlocal problem
+        problem = "POLICY"
+
+    def error(*_):
+        nonlocal problem
+        problem = problem or "SCRIPT"
+
+    async def route_asset(route):
+        nonlocal loaded
+        req = route.request
+        if req.method == "GET" and req.url in resources:
+            if not loaded and req.url == start and req.resource_type == "document":
+                loaded = True
+                await route.fulfill(
+                    content_type="text/html; charset=utf-8",
+                    headers=response_headers,
+                    body=resources[start],
+                )
+                return
+            kind = TYPES.get(req.url.rsplit(".", 1)[-1])
+            if loaded and kind and req.resource_type in kind[1]:
+                await route.fulfill(
+                    content_type=kind[0] + "; charset=utf-8",
+                    headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+                    body=resources[req.url],
+                )
+                return
+        deny()
+        await route.abort()
+
+    async def no_socket(socket):
+        deny()
+        await socket.close()
+
+    async def violation():
+        if await page.evaluate("window.__maoeDenied !== false"):
+            return "POLICY"
+        return problem
+
+    started = False
+    try:
+        await ctx.route("**/*", route_asset)
+        await ctx.route_web_socket("**/*", no_socket)
+        await ctx.add_init_script(script=GUARD)
+        page = await ctx.new_page()
+        ctx.on("page", deny)
+        for event in ["download", "filechooser", "frameattached", "popup", "dialog"]:
+            page.on(event, deny)
+        page.on("pageerror", error)
+        page.on("console", lambda msg: error() if msg.type == "error" else None)
+        page.set_default_timeout(1400)
+        started = position["started"] = True
+        await page.goto(start, wait_until="load", timeout=4500)
+        if not loaded or page.url.split("#")[0] != start:
+            deny()
+        code = await violation()
+        if not code:
+            for number, step in enumerate(data["ui"]["steps"], 1):
+                position["step"] = number
+                code = await execute(page, step)
+                code = await violation() or code
+                if code != "OK":
+                    break
+        await page.wait_for_timeout(90)
+        code = await violation() or code
+        png = None
+        if code == "TEXT" or (code == "OK" and view == "mobile"):
+            capture = await page.screenshot(type="png", full_page=False, timeout=1800)
+            code = await violation() or code
+            if code in {"OK", "TEXT"} and len(capture) <= 2 * 1024 * 1024:
+                png = base64.b64encode(capture).decode("ascii")
+        return {"code": code, "step": number, "view": view, "png": png}
+    except Exception:
+        if not started:
+            return {"code": "DEPENDENCY"}
+        fallback = "LOAD" if not number else "ACTION"
+        return {"code": problem or fallback, "view": view, "step": number}
+    finally:
+        await asyncio.wait_for(ctx.close(), timeout=2)
+
+
+async def verify(data):
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as api:
+        browser = await api.chromium.launch(
+            channel="chrome",
+            headless=True,
+            chromium_sandbox=True,
+            timeout=15000,
+            args=[
+                "--disable-background-networking",
+                "--no-proxy-server",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-quic",
+                "--host-resolver-rules=MAP * ~NOTFOUND",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--js-flags=--max-old-space-size=128",
+            ],
+        )
+        try:
+            for view in VIEWPORTS:
+                position = {"step": 0, "view": view}
+                try:
+                    result = await asyncio.wait_for(
+                        inspect_view(browser, data, view, position), timeout=8
+                    )
+                except TimeoutError:
+                    if not position.get("started"):
+                        return {"code": "DEPENDENCY"}
+                    return {"code": "TIMEOUT", "view": view, "step": position["step"]}
+                if result["code"] != "OK":
+                    break
+            return result
+        finally:
+            await asyncio.wait_for(browser.close(), timeout=2)
+
+
+async def main():
+    task = asyncio.current_task()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        return await verify(json.loads(sys.stdin.buffer.read(7 * 1024 * 1024)))
+    except asyncio.CancelledError:
+        return {"code": "CANCELLED", "step": 0, "view": "desktop"}
+    except Exception:
+        # Playwright exceptions may contain text, selectors, local paths and URLs.
+        return {"code": "DEPENDENCY"}
+
+
+if __name__ == "__main__":
+    print(json.dumps(asyncio.run(main()), separators=(",", ":")))

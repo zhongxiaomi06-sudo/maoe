@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MAOE · 项目接入</title>
+<link rel="stylesheet" href="./projects.css"><script src="./projects.js" defer></script>
+</head><body>
+<header><nav><a href="/" class="home">← DeepSeek Harness</a><span>MAOE　/　项目调度</span><b id="scope">本机 · 项目接入</b></nav></header>
+<main>
+<section id="intro"><div><h1>项目接入</h1><p>选择项目，查看版本、启动方式与交接说明。</p></div><div id="total"></div></section>
+<section id="models" aria-label="当前窗口的模型配置" aria-live="polite">
+<div class="model-top"><strong id="modelTitle">正在读取本窗口配置…</strong><div id="services"></div></div>
+<div id="profiles" hidden></div>
+<p id="modelNote"></p>
+</section>
+<p role="alert" id="error" hidden></p>
+<div id="layout">
+<aside><label for="filter">查找项目</label><input type="search" id="filter" placeholder="搜索名称或项目组" autocomplete="off">
+<div id="groups" aria-label="项目列表"></div></aside>
+<article id="detail" aria-live="polite">正在读取本机登记…</article>
+</div>
+<footer>只核对选定源码的结构。未运行项目测试，未调用开发模型，未同步平台。</footer>
+</main></body></html>

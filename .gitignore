@@ -31,4 +31,16 @@ build/
 
 # Local redaction list and original personalized capture
 /.maoe/private-names.txt
+/.maoe/research-roots.json
+/.maoe/ark/
+/tools/spatial/node_modules/
 /docs/evidence/workspace/overview.png
+
+# Personal state and local checkouts
+.env.*
+!.env.example
+*.pem
+*.key
+*.db
+/.maoe-independent/
+/.maoe-labs/
