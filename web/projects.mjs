@@ -112,11 +112,12 @@ export async function createProjects({store,engine,dir,roots=[],picker,authorize
   const workspace=r=>join(dir,r.id)
   async function authorizeRun(run){
     if(!authorize)return
-    const binding=await authorize({project:run.project,head:run.head},await projectRoots())
+    const binding=await authorize({project:run.project,head:run.head},await projectRoots(),lease=>{live.lease=lease})
     if(!binding||run.binding&&run.binding!==binding)fail('UNBOUND')
     run.binding=binding
   }
   async function checkVersion(r){
+    await live?.lease?.verify()
     const p=(await inventory(await projectRoots())).find(p=>p.id===r.project)
     if(!p||p.head!==r.head)fail('CHANGED')
   }
@@ -171,6 +172,7 @@ export async function createProjects({store,engine,dir,roots=[],picker,authorize
   async function drive(run,signal){
     let last=latest(run)
     const phase=async(name,ids)=>{
+      await live?.lease?.verify()
       signal.throwIfAborted()
       const fix=run.repair
       const rows=ids.filter(id=>fix?!last.rows.some(x=>x.repairId===fix.id&&x.state==='returned'):
@@ -191,6 +193,7 @@ export async function createProjects({store,engine,dir,roots=[],picker,authorize
       if(run.mode==='maintenance'){
         await maintain(run,{dir:workspace(run),engine,checks,signal,cleanError,save:()=>save(run),
           verify:async()=>{
+            await live?.lease?.verify()
             await maintenanceSource(await projectRoots(),run)
             await checkCopy(run)
           }})
@@ -220,6 +223,7 @@ export async function createProjects({store,engine,dir,roots=[],picker,authorize
         signal.throwIfAborted()
         run.status=unanimous(run)?'ready':'disputed'
       }
+      await live?.lease?.verify()
     }catch(e){
       run.status=signal.aborted?'stopped':run.status==='voting'&&veto(run)&&
         members.every(id=>passed(run,'vote',id)||veto(run,id))?'disputed':'failed'
@@ -354,9 +358,20 @@ export async function createProjects({store,engine,dir,roots=[],picker,authorize
           run.status='interrupted'
           await save(run)
         }
-      }).finally(()=>{if(live?.job===job)live=null}).catch(()=>{})
+      }).finally(async()=>{
+        if(live?.job===job){
+          const lease=live.lease
+          live=null
+          await lease?.release()
+        }
+      }).catch(()=>{})
       return {id:run.id}
-    }catch(e){live=null;throw e}
+    }catch(e){
+      const lease=live?.lease
+      live=null
+      await lease?.release()
+      throw e
+    }
   }
   return {request,busy:()=>Boolean(live),async close(){
     closed=true

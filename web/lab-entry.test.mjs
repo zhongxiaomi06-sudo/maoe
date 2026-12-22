@@ -4,6 +4,7 @@ import {existsSync} from 'node:fs'
 import {copyFile,mkdir,mkdtemp,readdir,realpath,rename,rm,stat,symlink,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
+import {fileURLToPath} from 'node:url'
 import test from 'node:test'
 
 async function fixture(t,staging=false){
@@ -49,12 +50,24 @@ test('only the controller staging directory can import one matching project, the
   assert.equal(f.intake(['import'],f.env,[f.item]).status,0)
   assert.equal(f.intake(['import'],f.env,[f.item]).status,1)
   const binding=join(f.folder,'binding.json')
-  await writeFile(binding,JSON.stringify(f.record),{mode:0o600})
+  const controller=fileURLToPath(new URL('..',import.meta.url)).replace(/\/$/,'')
+  await writeFile(binding,JSON.stringify({...f.record,controller}),{mode:0o600})
   const dest=join(f.base,'.maoe-labs',f.id)
   await rename(f.folder,dest)
   const env={...f.env,HOME:join(dest,'home')}
   const run=(args,vars=env)=>f.run(args,vars,undefined,join(dest,'tool'))
   const cli=(args,vars=env)=>run(['tools/intake.mjs',...args],vars)
+  // A detached clone cannot create or silently fall back from the owner's
+  // shared lock namespace. Model an installed host for the rest of the test.
+  assert.equal(cli(['save',f.id]).status,1)
+  const master=join(f.base,'.maoe-independent')
+  assert.equal(existsSync(master),false)
+  await mkdir(master,{mode:0o700})
+  const trusted=(key,extra={})=>f.run(['tools/intake.mjs','handoff',key],{...env,...extra},undefined,controller)
+  assert.equal(trusted(f.id).status,0)
+  assert.equal(trusted('other').status,1)
+  assert.equal(trusted(f.id,{MAOE_LAB_MODELS:'1'}).status,1)
+  assert.equal(trusted(f.id,{MAOE_LINKED:'1'}).status,1)
   for(const action of ['show','check','save','handoff']){
     const result=cli([action,f.id])
     assert.equal(result.status,0,result.stderr)
@@ -71,7 +84,8 @@ test('only the controller staging directory can import one matching project, the
   assert.equal(run(['web/server.mjs'],{...env,PORT:'0'}).status,1)
   assert.equal(existsSync(join(env.HOME,'.maoe-independent','profile')),false)
   assert.equal(cli(['register',f.id]).status,1)
-  assert.equal(existsSync(join(f.base,'.maoe-independent')),false)
+  assert.deepEqual(await readdir(master),['project-locks'])
+  assert.deepEqual(await readdir(join(master,'project-locks')),[f.record.identity+'.lock'])
   const file=join(dest,'binding.json')
   await rename(file,file+'.bak')
   await symlink(file+'.bak',file)

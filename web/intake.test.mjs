@@ -51,6 +51,36 @@ async function labFixture(t){
   return {...ctx,labs,inbox,a:await bind('aa',20123),b:await bind('bb',20456)}
 }
 
+test('component and referral IDs merge once, only the correct host can resolve tickets',async t=>{
+  const {api,dir,a,b,inbox}=await labFixture(t)
+  const forwarded=await a.report('quality')
+  const local=await b.report('speech','project')
+  const box=join(dir,'.maoe-independent','component-intake'),key=randomUUID()
+  await mkdir(box,{mode:0o700})
+  for(const id of [key,forwarded.key])await writeFile(join(box,id+'.json'),JSON.stringify({
+    id,category:'speech',status:'recorded',note:'NEVER_EXPOSE'}),{mode:0o600})
+  const rows=await inbox()
+  assert.equal(rows.length,2)
+  assert.equal(rows.find(r=>r.key===forwarded.key).topic,'quality')
+  assert.equal((await api.feedback('maoe',key)).topic,'speech')
+  assert.equal((await b.api.feedback('bb',local.key)).to,'project')
+  assert.doesNotMatch(JSON.stringify(rows),/NEVER_EXPOSE|PRIVATE/)
+  await assert.rejects(a.api.feedback('aa',forwarded.key),{code:'FEEDBACK'})
+  await assert.rejects(a.api.feedback('aa',local.key),{code:'FEEDBACK'})
+  await assert.rejects(api.feedback('maoe',local.key),{code:'FEEDBACK'})
+})
+
+test('identical ticket numbers from different registrations are quarantined',async t=>{
+  const {api,a,b,inbox}=await labFixture(t)
+  const issued=await a.report('tool')
+  await b.report('speech')
+  const file=issued.key+'.json'
+  const data=await readFile(a.path('referrals',file))
+  await writeFile(b.path('referrals',file),data,{mode:0o600})
+  assert.equal((await inbox()).some(r=>r.key===issued.key),false)
+  await assert.rejects(api.feedback('maoe',issued.key),{code:'FEEDBACK'})
+})
+
 test('main shows the validated tool baseline and notices project drift without disclosing paths',async t=>{
   const {load,a}=await labFixture(t)
   assert.deepEqual((await load('aa')).tool,{mode:'bound',base:a.pinned.base,aligned:true})
@@ -307,7 +337,7 @@ test('different project locks are independent and identical requests are bounded
   assert.equal((await api.update('bb','check')).changed,false)
 })
 test('only project-owned evidence can be attached to its exact version, later changes invalidate it',async t=>{
-  const {api,cfg,path,load}=await fixture(t)
+  const {api,cfg,path,load,dir}=await fixture(t)
   const a=await api.register(await cfg('aa'))
   const b=await api.register(await cfg('bb'))
   const f=path('aa','evidence','case.md')
@@ -318,6 +348,11 @@ test('only project-owned evidence can be attached to its exact version, later ch
   await assert.rejects(api.record('bb',b.version,'review','passed','case.md'))
   await api.record('aa',a.version,'review','failed','case.md')
   assert.equal((await load('aa')).tests[0].valid,true)
+  assert.equal((await load('aa')).tests[0].git,'current')
+  const refs=join(dir,'aa','.git','refs','remotes','origin')
+  await mkdir(refs,{recursive:true})
+  await writeFile(join(refs,'main'),'2'.repeat(40)+'\n')
+  assert.equal((await load('aa')).tests[0].git,'changed')
   assert.equal((await load('bb')).tests.length,0)
   await writeFile(f,'tampered')
   assert.equal((await load('aa')).tests[0].valid,false)

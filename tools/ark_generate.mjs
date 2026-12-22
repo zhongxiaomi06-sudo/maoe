@@ -27,6 +27,7 @@ async function readJob(linked){
 }
 
 process.umask(0o077)
+let lease
 try{
   const linked=process.env.MAOE_LINKED==='1'
   insist(linked||process.env.MAOE_LINKED===undefined,'SCOPE')
@@ -37,11 +38,13 @@ try{
   const job=await readJob(linked)
   const account=linked?await accountContext():undefined
   insist(!linked||account.linked===true,'SCOPE')
-  if(linked)await (await import('../web/cloud-gate.mjs')).verifyProjectCloud(account)
+  if(linked)await (await import('../web/cloud-gate.mjs')).verifyProjectCloud(account,
+    {hold:approved?lock=>{lease=lock}:undefined})
   const resolve=createRequire(new URL('../native/runtime/package.json',import.meta.url))
   const load=id=>import(pathToFileURL(resolve.resolve('@deepseek-ai/'+id)))
   const verify=async()=>{
     if(!account)return
+    await lease?.verify()
     const now=await accountContext()
     insist(now.linked&&now.id===account.id&&now.home===account.home&&now.ledger===account.ledger,'SCOPE')
   }
@@ -64,6 +67,6 @@ try{
   }
 }catch(e){
   console.error(['PENDING','CHANGED','QUOTA','INPUT','ARK_CLI','ROUTES','UNCERTAIN','STORAGE',
-    'SCOPE','UNBOUND','MISSING_KEY','ARK_AUTH','ARK_IDENTITY'].includes(e?.code)?e.code:'STOP')
+    'SCOPE','UNBOUND','BUSY','LOCK_UNAVAILABLE','MISSING_KEY','ARK_AUTH','ARK_IDENTITY'].includes(e?.code)?e.code:'STOP')
   process.exitCode=1
-}
+}finally{await lease?.release()}

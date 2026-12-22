@@ -5,6 +5,8 @@ import {lstatSync} from 'node:fs'
 import {join} from 'node:path'
 import {lstat,mkdir,mkdtemp,readdir,rename,rm,unlink} from 'node:fs/promises'
 import {accountContext} from './account-link.mjs'
+import {namedLock,projectLock} from './project-lock.mjs'
+import {checkFeedbackOrder,publishFeedback} from './feedback-receipt.mjs'
 import {directory,registration} from './lab-entry.mjs'
 import {contract,mergeFiles} from './engineering-contract.mjs'
 import {delegate,digest,insist,save} from './studio-delegate.mjs'
@@ -37,22 +39,19 @@ function live(pid){
   try{process.kill(pid,0);return true}catch{return false}
 }
 async function claim(root,approval,action){
-  const path=join(root,'active.json'),prior=await optional(path)
-  if(prior){
-    insist(!live(prior.pid),'BUSY')
-    // Serialise stale lock recovery, then re-read under the recovery lock.
-    const lock=path+'.recover'
-    await save(lock,'').catch(()=>insist(false,'BUSY'))
-    try{
-      const now=await optional(path)
-      insist(now?.nonce===prior.nonce&&!live(now.pid),'BUSY')
-      insist(action==='resume'||now.approval!==approval,'INTERRUPTED')
-      await unlink(path)
-    }finally{await unlink(lock)}
-  }
-  const nonce=randomUUID()
-  await save(path,json({approval,action,pid:process.pid,nonce})).catch(()=>insist(false,'BUSY'))
-  return async()=>{if((await optional(path))?.nonce===nonce)await unlink(path)}
+  // active.json lets a second process stop preflight. Only the kernel lock
+  // owns the slot. After a crash the durable state determines re-entry.
+  const release=await namedLock(root,'engineering')
+  const path=join(root,'active.json'),nonce=randomUUID()
+  try{
+    const prior=await optional(path)
+    insist(!prior||!live(prior.pid),'BUSY')
+    await write(path,{approval,action,pid:process.pid,nonce})
+    return async()=>{
+      try{if((await optional(path))?.nonce===nonce)await unlink(path)}
+      finally{await release()}
+    }
+  }catch(error){await release();throw error}
 }
 
 async function localCheck(dir,files,{ui,files:targets},signal){
@@ -64,7 +63,8 @@ async function localCheck(dir,files,{ui,files:targets},signal){
     if(r.classification==='evidence')return {ok:false,code:'TEST_EVIDENCE',
       steps:[{phase:'tests',ok:false,report:r.output}]}
     const unit={phase:'tests',ok:r.ok===true&&r.names?.length>0,
-      report:r.ok?'隔离测试通过 '+r.names.length+' 项':r.classification==='assertion'?'断言未通过':'构建、语法或测试运行失败'}
+      report:r.ok?'隔离测试通过 '+r.names.length+' 项'+(r.staticReport?'。'+r.staticReport:''):
+        r.classification==='assertion'?'断言未通过':'构建、语法或测试运行失败'}
     const steps=[unit]
     if(!unit.ok){
       // Only a bounded, filtered diagnostic from the approved sandbox goes back.
@@ -99,6 +99,7 @@ function answer(text){
 function view(meta,state,dir){
   const {spec,stamp,approval}=meta
   return {...spec,approval,head:stamp.git.head,remote:stamp.remote,
+    repairs:state?.repairs??0,...(stamp.ticket?{feedbackTopic:stamp.ticket.topic}:{}),
     status:state?.status??'preview',steps:state?.steps??[],updated:state?.updated??meta.at,
     ...(state?.code?{code:state.code}:{}),...(state?.bundle?{folder:join(dir,'release'),bundle:state.bundle}:{}),
     ...(state?.screenshot?{screenshot:state.screenshot}:{})}
@@ -330,7 +331,9 @@ export async function engineer(args,fixture){
   }
   if(action==='status'||(action==='run'&&old))return view(meta,old,dir)
   const release=await claim(root,approval,action)
+  let unlock
   try{
+    unlock=await projectLock(join(account.owner,'.maoe-independent'),meta.stamp.root)
     const {state:prior}=await record(dir,id,approval)
     if(action==='run'&&prior)return view(meta,prior,dir)
     if(action==='resume'&&prior?.status==='stopped'&&old?.status==='interrupted')return view(meta,prior,dir)
@@ -338,6 +341,17 @@ export async function engineer(args,fixture){
     const {tests,...input}=meta.spec
     const run=await contract(account,input,fixture?.remote)
     insist(run.approval===approval,'CHANGED')
+    await checkFeedbackOrder(base,meta,action,async function*(){
+      // Only the ticket's own isolated engineering store is consulted.
+      for(const key of await readdir(root)){
+        if(!sha.test(key))continue
+        const folder=join(root,key)
+        await directory(folder)
+        if(!await exists(join(folder,'state.json')))continue
+        const order=await record(folder,id,key)
+        if(order.meta.spec.feedbackId===meta.spec.feedbackId)yield order
+      }
+    })
     if(action!=='accept'&&await exists(join(dir,'stop.json')))
       return view(meta,(await record(dir,id,approval)).state,dir)
     const state=prior??{status:'running',steps:[],phase:tests.some(t=>input.context.includes(t))?'implement':'test',
@@ -345,6 +359,7 @@ export async function engineer(args,fixture){
     const saveState=async()=>{
       state.updated=Date.now()
       await write(statePath,state)
+      await publishFeedback(base,meta,state)
     }
     if(action==='accept'){
       const files=await restore(dir,state.frame)
@@ -354,6 +369,7 @@ export async function engineer(args,fixture){
       await run.verify(await ctx())
       const fresh=await verifyBundle({dir:join(dir,'release'),base:run.base,files,head:meta.stamp.git.head,approval})
       insist(json(fresh)===json(state.bundle),'CHANGED')
+      await run.verify(await ctx())
       insist(!signal?.aborted,'CANCELLED')
       state.status='accepted'
       state.steps.push({phase:'accept',ok:true,report:'产物和验收条件复检通过，原仓未修改'})
@@ -388,5 +404,7 @@ export async function engineer(args,fixture){
       signal?.removeEventListener('abort',abort)
     }
     return view(meta,state,dir)
-  }finally{await release()}
+  }finally{
+    try{await unlock?.()}finally{await release()}
+  }
 }

@@ -1,11 +1,13 @@
 // Local project registry. The browser never supplies a path, shell action or grant.
 import {createHash, randomUUID} from 'node:crypto'
 import {constants as C} from 'node:fs'
-import {lstat, mkdir, open, opendir, readdir, realpath, rename, rmdir, unlink, writeFile} from 'node:fs/promises'
+import {lstat, mkdir, open, opendir, readdir, realpath, rename, unlink, writeFile} from 'node:fs/promises'
 import {basename, dirname, isAbsolute, join, resolve, sep} from 'node:path'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
-import {ensureProjectGit} from './git-policy.mjs'
+import {ensureProjectGit,gitBaseline} from './git-policy.mjs'
+import {feedbackReceipt} from './feedback-receipt.mjs'
+import {lockStore,namedLock,withProjectLock} from './project-lock.mjs'
 
 export const defaultStore=()=>join(homedir(),'.maoe-independent','intake')
 const sha=s=>createHash('sha256').update(s).digest('hex')
@@ -47,9 +49,8 @@ async function replace(path,bytes){
   try{await rename(tmp,path)}finally{await unlink(tmp).catch(()=>{})}
 }
 async function lock(dir,name,fn){
-  const path=join(dir,'.lock-'+name)
-  try{await mkdir(path,{mode:0o700})}catch(e){check(e.code!=='EEXIST','BUSY');throw e}
-  try{return await fn()}finally{await rmdir(path)}
+  const release=await namedLock(dir,name)
+  try{return await fn()}finally{await release()}
 }
 async function projectDirectory(root){
   check(isAbsolute(root)&&resolve(root)===root&&root!==sep&&root!==homedir()&&!homedir().startsWith(root+sep),'SCOPE')
@@ -113,7 +114,7 @@ export function compare(before,after){
 const questions={
   targeting:'分错项目或任务范围',context:'混入其他项目上下文',models:'模型分工不合适',
   quality:'验收漏掉了实际问题',recovery:'中断后恢复不正确',cost:'重复执行或费用异常',
-  tool:'项目工具或构建出错',experience:'产品体验需要调整'
+  tool:'项目工具或构建出错',speech:'语音或任务续取异常',experience:'产品体验需要调整'
 }
 const channel={project:'留在本项目',engine:'提交引擎待复核'}
 const stages={build:'构建',functional:'功能',visual:'视觉',device:'真机',performance:'性能',review:'复核'}
@@ -200,6 +201,7 @@ function brief(p){
 
 export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPath(new URL('..',import.meta.url))),cloud){
   const container=join(base,'projects')
+  const exclusive=(p,work)=>withProjectLock(lockStore(base),p.identity,work)
   async function init(){
     await privateDir(base,true)
     await privateDir(container,true)
@@ -239,7 +241,10 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
     check(idOK(id)&&typeof initialize==='boolean')
     await privateDir(base)
     await privateDir(container)
-    const inspect=async()=>projectGit(await profile(id),initialize)
+    const inspect=async()=>{
+      const p=await profile(id)
+      return initialize?exclusive(p,()=>projectGit(p,true)):projectGit(p,false)
+    }
     return initialize?lock(base,id,inspect):inspect()
   }
   async function register(input){
@@ -264,20 +269,22 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
         check(!overlap(x.root,root)&&x.identity!==p.identity,'CONFLICT')
       }
       if(existing){
-        if(!existing.parked)await projectGit(existing,true)
+        if(!existing.parked)await exclusive(existing,()=>projectGit(existing,true))
         return {id,version:existing.version,existing:true,parked:existing.parked}
       }
-      const v=await scan(p)
-      await projectGit(p,true)
-      const tmp=join(container,'.new-'+randomUUID())
-      await privateDir(tmp,true)
-      for(const name of ['versions','issues','runs','evidence'])await privateDir(join(tmp,name),true)
-      await writeFile(join(tmp,'versions',v.version+'.json'),json(v),opts)
-      const saved={...p,version:v.version,previous:null,parked:false,checked:new Date().toISOString()}
-      await writeFile(join(tmp,'project.json'),json(saved),opts)
-      await writeFile(join(tmp,'接手.md'),brief(saved),opts)
-      await rename(tmp,join(container,id))
-      return {id,version:v.version,count:v.files.length}
+      return exclusive(p,async()=>{
+        const v=await scan(p)
+        await projectGit(p,true)
+        const tmp=join(container,'.new-'+randomUUID())
+        await privateDir(tmp,true)
+        for(const name of ['versions','issues','runs','evidence'])await privateDir(join(tmp,name),true)
+        await writeFile(join(tmp,'versions',v.version+'.json'),json(v),opts)
+        const saved={...p,version:v.version,previous:null,parked:false,checked:new Date().toISOString()}
+        await writeFile(join(tmp,'project.json'),json(saved),opts)
+        await writeFile(join(tmp,'接手.md'),brief(saved),opts)
+        await rename(tmp,join(container,id))
+        return {id,version:v.version,count:v.files.length}
+      })
     })
   }
   async function snapshot(p){
@@ -289,35 +296,48 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
   }
   async function update(id,mode){
     check(idOK(id)&&['check','save','park','restore','handoff'].includes(mode))
+    // A read-only comparison must not leave a file at a legacy mkdir lock
+    // path. Published snapshots are immutable and the profile is replaced
+    // atomically. Discard the comparison if the registration changed.
+    if(mode==='check'){
+      await privateDir(base)
+      await privateDir(container)
+      const p=await profile(id)
+      const old=await snapshot(p),v=await scan(p)
+      check(json(await profile(id))===json(p),'STALE')
+      return {id,changed:v.version!==p.version,count:v.files.length,version:v.version,diff:compare(old.files,v.files)}
+    }
     await init()
     return lock(base,id,async()=>{
       const p=await profile(id,mode==='restore'||mode==='park')
-      const path=join(container,id)
-      if(mode==='handoff'){
-        await privateDir(join(path,'evidence'),true)
-        await replace(join(path,'接手.md'),brief(p))
-        return {id}
-      }
-      if(mode==='park'||mode==='restore'){
-        if(mode==='restore')await projectGit(p,true)
-        await replace(join(path,'project.json'),json({...p,parked:mode==='park'}))
-        return {id,parked:mode==='park'}
-      }
-      const old=await snapshot(p)
-      const v=await scan(p)
-      const diff=compare(old.files,v.files)
-      const changed=v.version!==p.version
-      if(mode==='save'&&changed){
-        const file=join(path,'versions',v.version+'.json')
-        if(await exists(file))await snapshot({...p,version:v.version})
-        else await writeFile(file,json(v),opts)
-        const next={...p,version:v.version,previous:p.version,checked:new Date().toISOString()}
-        const event={from:p.version,to:v.version,checked:next.checked,diff}
-        await privateDir(join(path,'runs'))
-        await writeFile(join(path,'runs',randomUUID()+'.json'),json(event),opts)
-        await replace(join(path,'project.json'),json(next))
-      }
-      return {id,changed,count:v.files.length,version:v.version,diff}
+      return exclusive(p,async()=>{
+        const path=join(container,id)
+        if(mode==='handoff'){
+          await privateDir(join(path,'evidence'),true)
+          await replace(join(path,'接手.md'),brief(p))
+          return {id}
+        }
+        if(mode==='park'||mode==='restore'){
+          if(mode==='restore')await projectGit(p,true)
+          await replace(join(path,'project.json'),json({...p,parked:mode==='park'}))
+          return {id,parked:mode==='park'}
+        }
+        const old=await snapshot(p)
+        const v=await scan(p)
+        const diff=compare(old.files,v.files)
+        const changed=v.version!==p.version
+        if(changed){
+          const file=join(path,'versions',v.version+'.json')
+          if(await exists(file))await snapshot({...p,version:v.version})
+          else await writeFile(file,json(v),opts)
+          const next={...p,version:v.version,previous:p.version,checked:new Date().toISOString()}
+          const event={from:p.version,to:v.version,checked:next.checked,diff}
+          await privateDir(join(path,'runs'))
+          await writeFile(join(path,'runs',randomUUID()+'.json'),json(event),opts)
+          await replace(join(path,'project.json'),json(next))
+        }
+        return {id,changed,count:v.files.length,version:v.version,diff}
+      })
     })
   }
   async function reports(id){
@@ -337,28 +357,102 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
     await init()
     return lock(base,id,async()=>{
       const p=await profile(id)
-      check(p.version===version&&(await scan(p)).version===version,'STALE')
-      const path=join(container,id),key=randomUUID()
-      const digest=await evidenceHash(join(path,'evidence'),file)
-      await privateDir(join(path,'runs'))
-      const row={key,id,version,stage,result,file,digest,at:new Date().toISOString()}
-      await writeFile(join(path,'runs','test-'+key+'.json'),json(row),opts)
-      return {key,id,version,stage,result}
+      return exclusive(p,async()=>{
+        const baseline=sha(json(await gitBaseline(p.root)))
+        check(p.version===version&&(await scan(p)).version===version,'STALE')
+        const path=join(container,id),key=randomUUID()
+        const digest=await evidenceHash(join(path,'evidence'),file)
+        await privateDir(join(path,'runs'))
+        check(sha(json(await gitBaseline(p.root)))===baseline,'STALE')
+        const row={key,id,version,stage,result,file,digest,baseline,at:new Date().toISOString()}
+        await writeFile(join(path,'runs','test-'+key+'.json'),json(row),opts)
+        return {key,id,version,stage,result}
+      })
     })
   }
   async function tests(p){
     const path=join(container,p.id,'runs')
     await privateDir(path)
     const names=(await readdir(path)).filter(s=>/^test-[a-f0-9-]{36}\.json$/.test(s))
+    const baseline=names.length&&await gitBaseline(p.root).then(x=>sha(json(x)),()=>null)
     const results=[]
     for(const name of names){
       const row=await read(join(path,name))
       check(row.id===p.id&&name==='test-'+row.key+'.json'&&hashOK(row.version)&&hashOK(row.digest)&&
         Object.hasOwn(stages,row.stage)&&Object.hasOwn(outcomes,row.result)&&evidenceName(row.file),'STORAGE')
       const valid=await evidenceHash(join(container,p.id,'evidence'),row.file).then(d=>d===row.digest,()=>false)
-      results.push({version:row.version,at:row.at,stage:stages[row.stage],result:outcomes[row.result],valid})
+      const git=!row.baseline?'unknown':baseline===row.baseline?'current':'changed'
+      results.push({version:row.version,at:row.at,stage:stages[row.stage],result:outcomes[row.result],valid,git})
     }
     return results.sort((a,b)=>b.at.localeCompare(a.at))
+  }
+  async function engineInbox(p,privateBinding=false){
+    const inbox=[]
+    if(p.id==='maoe'&&!Object.hasOwn(process.env,'MAOE_LAB_ID')&&
+       await projectDirectory(engineRoot).catch(()=>null)===p.identity){
+      // A nonstandard/test store must never fall back to the user's home.
+      const home=dirname(dirname(base)),labs=join(home,'.maoe-labs')
+      const withLabs=base===join(home,'.maoe-independent','intake')&&
+        await privateDir(labs).then(()=>true,()=>false)
+      const seen=new Map(),conflict=new Set()
+      const append=(rows,source)=>{
+        for(const row of rows){
+          const existing=seen.get(row.key)
+          if(existing){
+            if(source!=='component'&&(source!==existing.source||existing.topic!==row.topic||existing.at!==row.at))
+              conflict.add(row.key)
+          }else seen.set(row.key,{...row,source})
+        }
+      }
+      for(const x of await configs(true)){
+        if(x.parked||x.unavailable)continue
+        if(await projectDirectory(x.root).catch(()=>null)!==x.identity)continue
+        const source=sha(json([x.id,x.identity,x.include]))
+        append(await referrals(join(container,x.id)).catch(()=>[]),source)
+        if(withLabs){
+          const lab=await registeredLab(labs,engineRoot,x).catch(()=>null)
+          if(lab)append(await referrals(lab.entry).catch(()=>[]),source)
+        }
+      }
+      // Older component registrations use a different category field. Only
+      // import their public metadata, and prefer the original referral on ties.
+      if(base===join(home,'.maoe-independent','intake')){
+        const box=join(home,'.maoe-independent','component-intake')
+        if(await privateDir(box).then(()=>true,()=>false)){
+          let n=0
+          for await(const entry of await opendir(box)){
+            if(++n>4096)break
+            if(!entry.isFile()||!referralName.test(entry.name))continue
+            try{
+              const path=join(box,entry.name),r=await read(path,4096)
+              if(r.id!==entry.name.slice(0,-5)||r.status!=='recorded'||typeof r.category!=='string'||
+                !Object.hasOwn(questions,r.category))continue
+              append([{key:r.id,topic:r.category,at:(await lstat(path)).mtime.toISOString()}],'component')
+            }catch{continue}
+          }
+        }
+      }
+      for(const {source,...row} of seen.values())
+        if(!conflict.has(row.key))inbox.push(privateBinding?{...row,source}:row)
+      inbox.sort((a,b)=>b.at.localeCompare(a.at))
+    }
+    return inbox
+  }
+
+  // Resolve only host-created identifiers. A referral cannot authorize the
+  // originating project to issue an engine order or expose its private report.
+  async function feedback(id,key){
+    check(idOK(id)&&typeof key==='string'&&referralName.test(key+'.json'),'FEEDBACK')
+    const p=await profile(id)
+    if(id==='maoe'){
+      const row=(await engineInbox(p,true)).find(r=>r.key===key)
+      if(row)return {...row,to:'engine'}
+    }
+    const dir=join(container,id,'issues')
+    const row=await privateDir(dir).then(()=>read(join(dir,key+'.json'),8192)).catch(()=>null)
+    check(row?.key===key&&row.id===id&&row.to==='project'&&typeof row.topic==='string'&&
+      Object.hasOwn(questions,row.topic)&&row.version===p.version,'FEEDBACK')
+    return {key,topic:row.topic,to:'project',version:row.version}
   }
   async function request(body){
     check(body&&typeof body==='object'&&!Array.isArray(body))
@@ -396,27 +490,23 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
     }
     check(action==='open'&&exact(body,['action','id']))
     const p=await profile(id),v=await snapshot(p)
-    const inbox=[]
-    if(id==='maoe'&&!Object.hasOwn(process.env,'MAOE_LAB_ID')&&
-       await projectDirectory(engineRoot).catch(()=>null)===p.identity){
-      // A nonstandard/test store must never fall back to the user's home.
-      const home=dirname(dirname(base)),labs=join(home,'.maoe-labs')
-      const withLabs=base===join(home,'.maoe-independent','intake')&&
-        await privateDir(labs).then(()=>true,()=>false)
-      const seen=new Set()
-      const append=rows=>{
-        for(const row of rows)if(!seen.has(row.key)){seen.add(row.key);inbox.push(row)}
-      }
-      for(const x of await configs(true)){
-        if(x.parked||x.unavailable)continue
-        append(await referrals(join(container,x.id)).catch(()=>[]))
-        if(withLabs){
-          const lab=await registeredLab(labs,engineRoot,x).catch(()=>null)
-          if(lab)append(await referrals(lab.entry).catch(()=>[]))
+    const privateInbox=await engineInbox(p,true)
+    const inbox=privateInbox.map(({source,...row})=>row)
+    const receipts={}
+    const local=lockStore(base)
+    async function lookup(row,engine){
+      try{
+        const source=engine?(row.source??sha(json([p.id,p.identity,p.include]))):undefined
+        const receipt=await feedbackReceipt(engine?local:dirname(base),row.key,engine?'maoe':id,source)
+        if(receipt){
+          // An originating window receives counts and status only, not the
+          // approval used to execute a controller order.
+          if(engine&&id!=='maoe')delete receipt.approval
+          receipts[row.key]=receipt
         }
-      }
-      inbox.sort((a,b)=>b.at.localeCompare(a.at))
+      }catch{receipts[row.key]={status:'unavailable'}}
     }
+    for(const row of privateInbox)await lookup(row,true)
     const current=await scan(p).then(v=>v.version,()=>null)
     const ready=current===p.version
     let tool
@@ -449,10 +539,13 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
       }catch{tool={mode:'unknown'}}
     }
     const issues=(await reports(id)).map(({key,at,topic,note,to,version})=>({key,at,topic,note,to,version}))
+    for(const row of issues){
+      if(row.to==='engine'||id==='maoe'||process.env.MAOE_LAB_ID===id)await lookup(row,row.to==='engine')
+    }
     const {name,group,origin,rules,focus,version,previous,checked}=p
     return {id,name,group,origin,rules,focus,version,previous,checked,ready,...(tool?{tool}:{}),changed:!!current&&!ready,count:v.files.length,skipped:v.skipped,tests:await tests(p),
-      areas:[...new Set(v.files.map(f=>f.path.split('/')[0]))],issues,inbox,questions,channel,
+      areas:[...new Set(v.files.map(f=>f.path.split('/')[0]))],issues,inbox,receipts,questions,channel,
       prompt:ready?'请先只读打开 '+join(container,id,'接手.md')+'，核对「'+name+'」当前目录、结构版本 '+version.slice(0,12)+' 和规则。版本变化先说明。本窗口仅限这个项目，不执行旧任务，不外发，不开始开发。等我提出本轮目标。':''}
   }
-  return {register,update,request,record,git}
+  return {register,update,request,record,git,feedback}
 }

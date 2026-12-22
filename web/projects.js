@@ -103,6 +103,26 @@ function picker(form,label,id,values){
   form.append(l,s)
   return s
 }
+function followUp(p,row,li,engine){
+  const receipt=p.receipts?.[row.key]
+  const status={running:'已派单',interrupted:'已中断',stopped:'已停止',check_usage:'待核对用量',
+    failed:'执行失败',needs_review:'待终验',accepted:'复检通过 · 已关闭',unavailable:'回执不可用'}
+  if(receipt){
+    const evidence=Number.isInteger(receipt.calls)?
+      ' · 调用 '+receipt.calls+' 次 · 测试 '+receipt.tests+' 轮 · 返工 '+receipt.repairs+' 次 · 复核 '+receipt.reviews+' 轮':''
+    li.append(el('p',(status[receipt.status]||'待核对')+evidence))
+  }
+  if(engine&&p.id!=='maoe')return
+  if(p.id!=='maoe'&&p.tool?.mode!=='local')return
+  const link=(title,key,value)=>{
+    const a=el('a',title)
+    a.href='./engineer.html#'+new URLSearchParams({project:p.id,[key]:value})
+    li.append(a,document.createTextNode('  '))
+  }
+  if(receipt?.approval)link('查看工单与复检记录','order',receipt.approval)
+  if(!receipt||['failed','stopped'].includes(receipt.status))
+    link(receipt?'拟定新工单':'起草工程单','feedback',row.key)
+}
 function feedback(p,epoch){
   const form=el('form'),box=el('details')
   form.append(box)
@@ -193,14 +213,20 @@ function draw(p,epoch,notice){
   }
   if(p.inbox.length){
     const ul=el('ul')
-    for(const r of p.inbox)ul.append(el('li',p.questions[r.topic]+' · '+r.key.slice(0,8)+' · '+r.at.slice(0,10)))
-    detail.append(el('h3','引擎待复核'),el('p','先用隔离样例复现。确认是通用问题后，再单独决定是否修改引擎。'),ul)
+    for(const r of p.inbox){
+      const li=el('li',p.questions[r.topic]+' · '+r.key.slice(0,8)+' · '+r.at.slice(0,10))
+      li.append(el('br'))
+      followUp(p,r,li,true)
+      ul.append(li)
+    }
+    detail.append(el('h3','引擎待复核与回执'),el('p','只带入匿名编号。请先用合成样例确定复现条件，再核准范围和预算。刷新可查看最新回执。'),ul)
   }
   if(p.issues.length){
     const ul=el('ul')
     for(const r of p.issues){
       const li=el('li',r.note)
       li.append(el('p',p.questions[r.topic]+' · '+p.channel[r.to]+' · '+r.key.slice(0,8)+' · 版本 '+r.version.slice(0,8)))
+      if(r.to!=='engine'||p.id!=='maoe')followUp(p,r,li,r.to==='engine')
       ul.append(li)
     }
     detail.append(el('h3','本项目反馈'),ul)
@@ -208,11 +234,12 @@ function draw(p,epoch,notice){
   if(p.tests.length){
     const ul=el('ul')
     for(const t of p.tests){
-      const scope=t.version===p.version&&p.ready?'当前结构':'历史结构'
+      const scope=t.version!==p.version||!p.ready?'历史结构':t.git==='current'?'当前结构':
+        t.git==='changed'?'历史记录 · Git 基线已变化':'历史记录 · Git 基线未核实'
       ul.append(el('li',scope+' · '+t.version.slice(0,10)+' · '+t.stage+' · '+
         (t.valid?t.result:'证据缺失或变动，待核对')+' · '+t.at.slice(0,10)))
     }
-    detail.append(el('h3','独立窗口提交的测试记录'),el('p','仅核对报告文件是否变化，未代替独立验收。'),ul)
+    detail.append(el('h3','独立窗口提交的测试记录'),el('p','核对报告、登记版本和 Git 基线。历史记录不能证明当前版本通过。'),ul)
   }
   if(p.ready)detail.append(feedback(p,epoch))
 }

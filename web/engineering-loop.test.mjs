@@ -114,6 +114,40 @@ test('a change to the bound cloud repository invalidates authorization before an
   await a.unchanged()
 })
 
+test('a staged or tracking-only change invalidates the preview, with HEAD unchanged',requiresSandbox,async()=>{
+  for(const kind of ['index','tracking','head-pointer']){
+    const a=await setup()
+    const {approval}=await a.preview()
+    if(kind==='index'){
+      execFileSync('/usr/bin/git',['-c','core.hooksPath=/dev/null','add','--','src/unrelated.mjs'],
+        {cwd:a.root,env:{HOME:a.home,PATH:'/usr/bin:/bin',GIT_CONFIG_NOSYSTEM:'1'}})
+    }else if(kind==='tracking'){
+      await mkdir(join(a.root,'.git/refs/remotes/origin'),{recursive:true})
+      await writeFile(join(a.root,'.git/refs/remotes/origin/main'),'1'.repeat(40)+'\n')
+    }else await writeFile(join(a.root,'.git/HEAD'),'ref: refs/heads/next\n')
+    await assert.rejects(a.send('run',approval),{code:'CHANGED'})
+    assert.equal(a.calls.length,0)
+    assert.notEqual((await a.preview()).approval,approval)
+  }
+})
+
+test('cross-window lock covers work and an external index change halts the next dispatch without rollback',requiresSandbox,async()=>{
+  const {projectLock}=await import('./project-lock.mjs')
+  const a=await setup(async()=>{
+    const st=await stat(a.root)
+    await assert.rejects(projectLock(join(a.home,'.maoe-independent'),st.dev+'-'+st.ino),{code:'BUSY'})
+    await writeFile(join(a.root,'.git/index'),'EXTERNAL_INDEX')
+    return {content:checks}
+  })
+  const {approval}=await a.preview()
+  const outcome=await a.send('run',approval)
+  assert.equal(outcome.code,'CHANGED')
+  assert.equal(outcome.status,'failed')
+  assert.equal(a.calls.length,1)
+  assert.equal(outcome.steps[0].input,57)
+  assert.equal(await readFile(join(a.root,'.git/index'),'utf8'),'EXTERNAL_INDEX')
+})
+
 test('root-level module gets its own staged test without reading or overwriting a local test',requiresSandbox,async()=>{
   const a=await setup()
   const path=join(a.record,'project.json')
@@ -298,7 +332,11 @@ test('模型不得修改锁定的只读测试或把越界文件塞进实现结�
 test('scoped changes use the working version, a frozen host test and a real Git patch without changing the index',requiresSandbox,async()=>{
   const a=await setup(call=>call.phase==='IMPLEMENT'?{files:{[app]:source}}:
     {approved:true,reason:'负数和零已通过'},{existing:true})
-  const feedbackId='00000000-0000-4000-8000-000000000000'
+  const {randomUUID}=await import('node:crypto')
+  const feedbackId=randomUUID()
+  await mkdir(join(a.record,'issues'),{mode:0o700})
+  await writeFile(join(a.record,'issues',feedbackId+'.json'),JSON.stringify({key:feedbackId,id:'demo',
+    version:'a'.repeat(64),topic:'quality',to:'project',note:'UNRELATED_SOURCE_MARKER'}),{mode:0o600})
   await writeFile(join(a.root,spec),checks)
   const index=await readFile(join(a.root,'.git/index'))
   const {approval}=await a.preview({sourceMode:'scoped',files:[app],context:[spec],ui:undefined,feedbackId})

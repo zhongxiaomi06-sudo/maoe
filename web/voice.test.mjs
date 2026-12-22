@@ -241,6 +241,77 @@ test('Qwen and CosyVoice upgrade only the result object, preserving its query an
   }
 })
 
+function dashPcm(rate, length = streaming.length, fixed = false) {
+  const bytes = Buffer.from(streaming.subarray(0,length))
+  bytes.writeUInt32LE(rate,24)
+  bytes.writeUInt32LE(rate*2,28)
+  if (fixed) {
+    bytes.writeUInt32LE(bytes.length-8,4)
+    bytes.writeUInt32LE(bytes.length-44,40)
+  }
+  return bytes
+}
+
+test('DashScope 24/48 kHz mono PCM16 keeps original samples, including a single sample and split chunks',async () => {
+  for (const rate of [24000,48000]) for (const length of [46,streaming.length]) {
+    const expected = dashPcm(rate,length,true)
+    for (const fixed of [false,true]) {
+      const bytes = dashPcm(rate,length,fixed)
+      const stream = new ReadableStream({start(controller) {
+        for (const part of [bytes.subarray(0,25),bytes.subarray(25,45),bytes.subarray(45)]) controller.enqueue(part)
+        controller.close()
+      }})
+      const h = harness([ready('https://'+bucket+object),new Response(stream,{
+        headers:{'content-type':'audio/x-wav','content-length':String(length)},
+      })])
+      assert.deepEqual(await h.collect('job'),{format:'wav',bytes:expected})
+      assert.deepEqual(h.calls.map(c => c.method),['GET','GET'])
+    }
+  }
+})
+
+test('new 24 kHz takes keep model defaults, and invalid resume styles never resolve the signing secret',async () => {
+  for (const style of ['5','6']) {
+    const h = harness([encoded({taskId:'job'}),ready('https://'+bucket+object),sound(dashPcm(24000),'audio/x-wav')])
+    const take = await h.render({...line,style},undefined,noop)
+    assert.deepEqual(take.bytes,dashPcm(24000,streaming.length,true))
+    assert.deepEqual(JSON.parse(h.calls[0].body),voicePayload({...line,style}))
+    assert.equal(JSON.parse(h.calls[0].body).modelParams,undefined)
+    assert.deepEqual(h.calls.map(c => c.method),['POST','GET','GET'])
+  }
+  let reads = 0
+  const h = harness([],{resolveSecret:() => { reads++ }})
+  await assert.rejects(h.collect('job',undefined,'other'),{code:'INPUT'})
+  assert.equal(reads+h.calls.length,0)
+})
+
+test('DashScope requires a matching PCM byte rate, complete transport and an exact length pair',async () => {
+  for (const rate of [24000,48000]) {
+    const bytes = dashPcm(rate)
+    const invalid = [dashPcm(rate,44),dashPcm(rate,45),dashPcm(rate,49)]
+    for (const offset of [0,4,8,12,16,20,22,24,28,32,34,36,40]) {
+      const damaged = Buffer.from(bytes)
+      damaged[offset] ^= 1
+      invalid.push(damaged)
+    }
+    for (const [offset,value] of [[4,bytes.length-8],[40,bytes.length-44],[4,0xffffffff],[40,0],[28,rate === 24000 ? 96000 : 48000]]) {
+      const damaged = Buffer.from(bytes)
+      damaged.writeUInt32LE(value,offset)
+      invalid.push(damaged)
+    }
+    const wavReply = (headers,status=200) => new Response(bytes,{status,headers:{'content-type':'audio/x-wav',...headers}})
+    for (const reply of [
+      ...invalid.map(data => sound(data,'audio/x-wav')),
+      ...[8000,22050,32000,44100,96000].map(other => sound(dashPcm(other),'audio/x-wav')),
+      wavReply({'content-range':'bytes 0-49/50'}),wavReply({'content-length':'52'}),wavReply({},206),
+    ]) {
+      const h = harness([ready('https://'+bucket+object),reply])
+      await assert.rejects(h.collect('job'),{code:'PROTOCOL',message:'PROTOCOL'})
+      assert.deepEqual(h.calls.map(c => c.method),['GET','GET'])
+    }
+  }
+})
+
 test('DashScope rejects lookalikes, credentials, non-WAV objects and other model submissions before downloading', async () => {
   for (const host of [bucket + '.invalid', 'evil.' + bucket, bucket + ':8080', 'user:pass@' + bucket,
     bucket + '@example.invalid', '127.0.0.1', 'file.lipvoice.cn', 'dashscope-result.oss-cn-beijing.aliyuncs.com']) {

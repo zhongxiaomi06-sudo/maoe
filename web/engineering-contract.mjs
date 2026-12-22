@@ -3,7 +3,8 @@
 import {dirname,join} from 'node:path'
 import {directory,registration} from './lab-entry.mjs'
 import {allowed,clean,selectedSource} from './project-files.mjs'
-import {ensureProjectGit} from './git-policy.mjs'
+import {gitBaseline} from './git-policy.mjs'
+import {createIntake} from './intake.mjs'
 import {cloudProject} from './cloud-git.mjs'
 import {validateUI} from './engineering-ui.mjs'
 import {moduleTarget} from './project-tests.mjs'
@@ -29,7 +30,7 @@ function specOf(input,p){
   check(Number.isInteger(timeoutMs)&&timeoutMs>=30000&&timeoutMs<=3600000&&
     Number.isInteger(maxRepairs)&&maxRepairs>=0&&maxRepairs<=3)
   const paths=[...files,...context]
-  check(paths.every(f=>allowed(f)&&f.normalize()===f&&/\.(?:mjs|js|cjs|ts|mts|html|css|md|json|py)$/.test(f)
+  check(paths.every(f=>allowed(f)&&f.normalize()===f&&/\.(?:mjs|js|cjs|ts|mts|tsx|html|css|md|json|py)$/.test(f)
     &&p.include.includes(f.split('/')[0])&&!/(^|\/)package\.json$/i.test(f)))
   check(files.every(f=>!/(^|[./_-])(?:tests?|specs?|__tests__)(?:[./_-]|$)/i.test(f)))
   const tests=context.filter(testPath)
@@ -47,6 +48,7 @@ function specOf(input,p){
     check(ui&&validateUI(ui,paths)&&field(JSON.stringify(ui),4000))
     check(paths.filter(p=>p.endsWith('.html')).length===1)
   }
+  // TSX and CSS syntax alone cannot satisfy the functional target gate.
   insist(files.some(moduleTarget)||(ui&&files.some(f=>/\.(?:html|css)$/.test(f))),'TEST_TARGET')
   return {project:p.id,sourceMode,goal,files,context,subscriptions:{kimi:subscriptions.kimi,codex:subscriptions.codex},
     timeoutMs,maxRepairs,...(ui?{ui}:{}),...(feedbackId?{feedbackId}:{}),tests}
@@ -61,7 +63,7 @@ async function registered(account){
   return p
 }
 async function capture(p,spec){
-  const git=await ensureProjectGit(p.root)
+  const git=await gitBaseline(p.root)
   const base={}
   for(const path of new Set([...spec.files,...spec.context,...spec.tests])){
     const absentOnly=spec.sourceMode==='contract'||spec.tests.includes(path)&&!spec.context.includes(path)
@@ -73,15 +75,17 @@ async function capture(p,spec){
     base[path]=text
   }
   insist(Buffer.byteLength(JSON.stringify(base))<=31000,'LIMIT')
-  return {base,git:{identity:git.identity,head:git.head},hashes:fingerprint(base)}
+  return {base,git,hashes:fingerprint(base)}
 }
 export async function contract(account,input,remote=cloudProject){
   const p=await registered(account)
   const spec=specOf(input,p)
+  const intake=createIntake(join(account.home,'.maoe-independent','intake'),p.id==='maoe'?p.root:undefined)
+  const ticket=spec.feedbackId?await intake.feedback(p.id,spec.feedbackId):null
   const {base,git,hashes}=await capture(p,spec)
   const cloud=await remote(p,git,{owner:account.owner})
   insist(cloud.verified===true&&Number.isSafeInteger(cloud.repository),'CLOUD_REQUIRED')
-  const stamp={version:1,project:p.id,root:p.identity,include:p.include,git,hashes,
+  const stamp={version:2,project:p.id,root:p.identity,include:p.include,git,hashes,ticket,
     repository:cloud.repository,remote:cloud.full,models:routes}
   const approval=digest(JSON.stringify({stamp,spec}))
   async function verify(current,online=false){
@@ -90,9 +94,11 @@ export async function contract(account,input,remote=cloudProject){
     insist(p.identity===next.identity&&p.root===next.root&&same(p.include,next.include),'CHANGED')
     const now=await capture(next,spec)
     insist(same(now.git,git)&&same(now.hashes,hashes),'CHANGED')
+    if(ticket)insist(same(ticket,await intake.feedback(p.id,spec.feedbackId)),'FEEDBACK')
     if(online){
       const seen=await remote(next,git,{owner:current.owner})
       insist(seen.verified&&seen.repository===stamp.repository&&seen.full===stamp.remote,'CLOUD_MISMATCH')
+      insist(same(await gitBaseline(next.root),git),'CHANGED')
     }
   }
   return {spec,stamp,base,approval,verify}

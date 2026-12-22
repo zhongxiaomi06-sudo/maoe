@@ -1,8 +1,12 @@
 """Local Git-only tests for project labs. Never send changes to GitHub."""
 
+import fcntl
 import importlib.util
+import json
 import os
+import select
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,7 +27,38 @@ def commit(root, path, value):
 
 
 @pytest.fixture
-def checkout(tmp_path, monkeypatch):
+def project(tmp_path, monkeypatch):
+    # Everything the CLI can see, including the controller parent and the
+    # registration, is synthetic. No Git setup or account lookup is needed.
+    tmp_path = tmp_path.resolve()
+    owner = tmp_path / "owner"
+    owner.mkdir(mode=0o700)
+    controller = owner / "controller"
+    (controller / "tools").mkdir(parents=True)
+    (controller / "tools/lab.py").write_bytes(source.read_bytes())
+    monkeypatch.setenv("HOME", str(owner))
+    monkeypatch.setattr(lab, "ROOT", controller)
+    monkeypatch.setattr(lab, "LABS", owner / ".maoe-labs")
+    monkeypatch.setattr(lab, "REGISTRY", owner / ".maoe-independent/intake/projects")
+    business = tmp_path / "business"
+    business.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    for key, root in (("sample", business), ("alias", business), ("other", other)):
+        st = root.stat()
+        item = dict(id=key, root=str(root), parked=False, identity=f"{st.st_dev}-{st.st_ino}")
+        folder = owner
+        for part in (".maoe-independent", "intake", "projects", key):
+            folder /= part
+            folder.mkdir(mode=0o700, exist_ok=True)
+        path = folder / "project.json"
+        path.write_text(json.dumps(item))
+        path.chmod(0o600)
+    return lab.profile("sample")["identity"]
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch, project):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for who in ("AUTHOR", "COMMITTER"):
@@ -34,13 +69,15 @@ def checkout(tmp_path, monkeypatch):
     lab.git(root, "init", "-qb", "main")
     lab.git(root, "remote", "add", "origin", str(tmp_path / "non-github"))
     base = commit(root, "README.md", "Baseline")
-    tool = tmp_path / "tool"
+    folder = tmp_path / "lab"
+    folder.mkdir(mode=0o700)
+    tool = folder / "tool"
     lab.git(root, "clone", "-q", str(root), str(tool))
     branch = "lab/1234567890abcdef"
     lab.git(tool, "switch", "-qc", branch)
-    record = {"base": base, "branch": branch}
+    record = {"base": base, "branch": branch, "identity": project}
     monkeypatch.setattr(lab, "ROOT", root)
-    monkeypatch.setattr(lab, "binding", lambda key: (tmp_path, tool, None, record))
+    monkeypatch.setattr(lab, "binding", lambda key: (folder, tool, None, record))
     return tool, record
 
 
@@ -102,3 +139,208 @@ def test_launcher_calls_controller_and_forwards_flags(checkout):
     assert str(lab.ROOT / "tools/lab.py") in text and str(tool) not in text
     assert 'run sample "$@"' in text
     subprocess.run(["sh", "-n"], input=text, text=True, check=True)
+
+
+def protect_cli(*args):
+    return subprocess.Popen(
+        [sys.executable, "-IB", "tools/lab.py", "protect", *args],
+        cwd=lab.ROOT,
+        env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+@pytest.mark.parametrize("end", ["enter", "eof", "exit"])
+def test_protect_blocks_only_conflicting_writes(project, monkeypatch, end):
+    path = Path.home() / ".maoe-independent/project-locks" / (project + ".lock")
+    record = {"branch": "lab/" + "a" * 16, "identity": project}
+    monkeypatch.setattr(lab, "binding", lambda key: (lab.ROOT, lab.ROOT, None, record))
+    monkeypatch.setattr(lab, "git", lambda *args: pytest.fail("unexpected Git operation"))
+    monkeypatch.setattr(lab, "inspect_changes", lambda *_: ("a" * 40, "synthetic"))
+    with protect_cli("sample") as child:
+        try:
+            assert select.select([child.stdout], [], [], 10)[0]
+            assert "已进入测试保护" in child.stdout.readline()
+            st = path.stat()
+            assert st.st_mode & 0o777 == 0o600
+            assert path.parent.stat().st_mode & 0o777 == 0o700
+            with path.open("rb+") as stream, pytest.raises(BlockingIOError):
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(ValueError, match="正在执行"):
+                lab.refresh("sample")
+            with pytest.raises(ValueError, match="正在执行"):
+                lab.review("sample", "a" * 40)
+            lab.review("sample")  # inspection alone remains available
+            with pytest.raises(ValueError, match="正在执行"):
+                lab.protect("alias")
+            with lab.project_lock(lab.profile("other")["identity"]):
+                assert child.poll() is None
+            if end == "exit":
+                child.kill()
+            elif end == "enter":
+                child.stdin.write("\n")
+                child.stdin.flush()
+            else:
+                child.stdin.close()
+            assert (child.wait(timeout=5) == 0) == (end != "exit")
+        finally:
+            if child.poll() is None:
+                child.kill()
+    with lab.project_lock(project):
+        assert os.path.samestat(st, path.stat())
+
+
+def test_protect_rejects_commands_and_stale_registration(project):
+    with protect_cli("sample", "--", "unexpected-command") as child:
+        child.communicate(timeout=5)
+        assert child.returncode == 2
+    original = Path(lab.profile("sample")["root"])
+    original.rename(original.with_name("old"))
+    original.mkdir()
+    with pytest.raises(ValueError, match="目录已变更"):
+        lab.protect("sample")
+
+
+def test_project_lock_interoperates_with_node(project):
+    node = source.parents[1] / lab.NODE
+    if sys.platform != "darwin" or not node.is_file():
+        pytest.skip("the controlled Node runtime is not installed")
+    module = (source.parents[1] / "web/project-lock.mjs").as_uri()
+    probe = (
+        f"import {{projectLock}} from {json.dumps(module)};"
+        "const release=await projectLock(process.env.HOME+'/.maoe-independent',process.argv[1])"
+        ".catch(e=>process.exit(e.code==='BUSY'?73:70));await release()"
+    )
+
+    def acquire():
+        return subprocess.run(
+            [node, "--input-type=module", "-e", probe, project],
+            env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
+            cwd=lab.ROOT,
+            timeout=10,
+            check=False,
+        ).returncode
+
+    with lab.project_lock(project):
+        assert acquire() == 73
+    assert acquire() == 0
+
+
+def test_legacy_checkout_cannot_bypass_controller_lock(project):
+    node = source.parents[1] / lab.NODE
+    if sys.platform != "darwin" or not node.is_file():
+        pytest.skip("the controlled Node runtime is not installed")
+    # Test the actual controller and labEntry on a disposable HOME. The local
+    # clone contains a stand-in for a pre-lock intake that must never execute.
+    (lab.ROOT / "web").mkdir()
+    for module in (
+        "tools/intake.mjs",
+        "web/intake.mjs",
+        "web/lab-entry.mjs",
+        "web/git-policy.mjs",
+        "web/cloud-git.mjs",
+        "web/project-lock.mjs",
+        "web/feedback-receipt.mjs",
+    ):
+        (lab.ROOT / module).write_bytes((source.parents[1] / module).read_bytes())
+    key = "sample"
+    master = lab.REGISTRY / key / "project.json"
+    original = {**lab.read(master), "include": ["src"]}
+    master.write_text(json.dumps(original))
+    root = Path(original["root"])
+    (root / "src").mkdir()
+    entry = root / "src/example.mjs"
+    entry.write_text("export const n=1")
+    folder = lab.private(lab.private(lab.LABS, True) / key, True)
+    home = lab.private(folder / "home", True)
+    lab.private(home / "tmp", True)
+    lab.private(home / ".maoe-independent", True)
+    tool = folder / "tool"
+    (tool / ".git").mkdir(parents=True)
+    (tool / "tools").mkdir()
+    (tool / "tools/intake.mjs").write_text("throw Error('legacy intake reached')")
+    metadata = dict(
+        id=key, identity=project, controller=str(lab.ROOT), port=27001, branch="lab/" + "a" * 16
+    )
+    (folder / "binding.json").write_text(json.dumps(metadata))
+    (folder / "binding.json").chmod(0o600)
+    # Direct createIntake, without any cloud callback or account lookup.
+    script = (
+        "import {createIntake} from './web/intake.mjs';"
+        "await createIntake().register({id:'sample',root:process.argv[1],name:'fixture',"
+        "group:'test',origin:'offline',focus:'check',rules:'local',references:[],include:['src']})"
+    )
+    subprocess.run(
+        [node, "--input-type=module", "-e", script, root],
+        cwd=lab.ROOT,
+        env={"HOME": str(home), "PATH": "/usr/bin:/bin", "MAOE_LAB_ID": key},
+        check=True,
+        timeout=15,
+    )
+    local = home / ".maoe-independent/intake/projects" / key
+    handoff = local / "接手.md"
+    handoff.write_text("unchanged")
+    before = lab.read(local / "project.json")["version"]
+    entry.write_text("export const n=2")
+
+    def invoke(action):
+        return subprocess.run(
+            [sys.executable, "-IB", "tools/lab.py", action, key],
+            cwd=lab.ROOT,
+            env={
+                "HOME": str(Path.home()),
+                "PATH": f"{node.parent}:/usr/bin:/bin",
+                "MAOE_LINKED": "1",
+                "MAOE_LAB_MODELS": "1",
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    with lab.project_lock(project):
+        assert json.loads(invoke("check").stdout)["changed"]
+        for action in ("save", "handoff"):
+            result = invoke(action)
+            assert result.returncode and "BUSY" in result.stderr
+        assert lab.read(local / "project.json")["version"] == before
+        assert handoff.read_text() == "unchanged"
+    assert json.loads(invoke("save").stdout)["changed"]
+    assert lab.read(local / "project.json")["version"] != before
+    assert invoke("handoff").returncode == 0
+    assert handoff.read_text() != "unchanged"
+    assert lab.read(master) == original
+
+
+@pytest.mark.parametrize("unsafe", ["directory", "link", "hardlink", "mode", "fifo", "parent"])
+def test_project_lock_denies_unsafe_storage(project, unsafe):
+    folder = Path.home() / ".maoe-independent/project-locks"
+    sentinel = Path.home() / "sentinel"
+    sentinel.write_text("untouched")
+    sentinel.chmod(0o600)
+    path = folder / (project + ".lock")
+    if unsafe == "parent":
+        alternate = Path.home() / "alternate"
+        alternate.mkdir(mode=0o700)
+        folder.symlink_to(alternate)
+    else:
+        folder.mkdir(mode=0o700)
+        if unsafe == "directory":
+            folder.chmod(0o755)
+        elif unsafe == "link":
+            path.symlink_to(sentinel)
+        elif unsafe == "hardlink":
+            os.link(sentinel, path)
+        elif unsafe == "mode":
+            path.touch()
+            path.chmod(0o644)
+        elif unsafe == "fifo":
+            os.mkfifo(path, 0o600)
+    with pytest.raises((OSError, ValueError)), lab.project_lock(project):
+        pytest.fail("unsafe lock accepted")
+    if unsafe == "parent":
+        assert not list(alternate.iterdir())
+    assert sentinel.read_text() == "untouched"
