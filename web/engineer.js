@@ -7,7 +7,7 @@ function el(tag,text,cls) {
   return node
 }
 const names = {kimi:'Kimi Code',codex:'Codex'}
-const phases = {test:'编写测试',tests:'功能测试',implement:'实现',review:'独立复核',ui:'页面验收',package:'打包',accept:'验收复检'}
+const phases = {types:'类型检查',test:'编写测试',tests:'功能测试',implement:'实现',review:'独立复核',ui:'页面验收',package:'打包',accept:'验收复检'}
 const states = {
   preview:['待你授权','请核对下方外发范围和调用上限。执行只使用本单列出的原订阅。'],
   running:['执行中','将自动更新进展。停止后，已发出的调用仍可能计入订阅。'],
@@ -19,6 +19,7 @@ const states = {
   accepted:['已验收','已记录本机确认。请从交付目录取用独立版本。'],
 }
 const issues = {
+  WITHDRAWN:'本单已关闭，历史和用量保留。', PROJECT_INCOMPLETE:'缺少工程或平台证据，请核对交付范围。', MISSING:'请确认本机核验路径已经登记且文件存在。',
   FEEDBACK:'未找到本项目有效的反馈。请从项目接入页的原记录创建工单。',
   FEEDBACK_BUSY:'该反馈已有关联工单，请从原回执继续或核对用量，不能重复派发。',
   LOCK_UNAVAILABLE:'项目保护锁不可用。请核对本机权限和系统 Python，未开始派发。',
@@ -84,6 +85,8 @@ function draft() {
   if (!input.goal || !files.length || all.length !== new Set(all.map(s => s.toLowerCase())).size ||
       all.some(s => /(^|\/)\.{0,2}(\/|$)|[\\:]/.test(s))) throw Error('请填写目标和互不重复的项目相对路径。')
   if (files.some(s => s.endsWith('.test.mjs'))) throw Error('测试请放入只读清单，不能授权修改。')
+  if (document.querySelector('[name="acceptance"]:checked')?.value==='project') input.acceptance='project'
+  if ($('local').value.trim()) input.local=paths('local')
   if ($('feedback').value.trim()) input.feedbackId = $('feedback').value.trim()
   if (input.subscriptions.kimi+input.subscriptions.codex < 3 && !context.some(s => s.endsWith('.test.mjs'))) {
     $('limits').open = true
@@ -165,7 +168,17 @@ function render(order) {
   if (status === 'preview' && ready && complete) add('授权本单并执行','run','primary')
   if (status === 'running') add('停止本单','stop','stop')
   if (status === 'interrupted' && ready) add('继续本单','resume','primary')
-  if (status === 'needs_review' && bundle?.commit && folder) add('验收此版本','accept','primary')
+  if (status==='accepted'&&order.acceptance!=='project') $('hint').textContent='仅本单局部交付通过。整项目与平台未验收。'
+  if (status==='needs_review'&&order.evidence?.canAccept===false) {
+    $('status').textContent='工程证据不全'
+    $('hint').textContent='已保留候选。请核对缺失项，不能验收整项目。'
+  }
+  if (status === 'needs_review' && order.evidence?.canAccept!==false && bundle?.commit && folder) add('验收此版本','accept','primary')
+  if (order.withdrawable && ready) {
+    actions.append(button('关闭本单并保留记录',()=>{
+      if(window.confirm('关闭后不能继续这份审批。历史、产物和用量保留。确定关闭吗？'))submit('withdraw',approval)
+    }))
+  }
   add('查询状态','status')
   const mode = order.sourceMode === 'scoped' ? '允许向模型发送以下文件源码和任务要求' :
     order.sourceMode === 'contract' ? '只发任务要求、相对路径和本单生成内容' : '范围未记录'
@@ -173,6 +186,19 @@ function render(order) {
     ['外发范围',mode],['可写',files?.join('\n')],['只读',context?.join('\n') || '无'],
     ['原订阅','Kimi Code '+(order.subscriptions?.kimi ?? '—')+' 次 · Codex '+(order.subscriptions?.codex ?? '—')+' 次'],
     ['本单上限',(order.maxRepairs ?? '—')+' 次返工 · '+(order.timeoutMs/60000 || '—')+' 分钟']]
+  rows.push(['交付范围',order.acceptance==='project'?'登记范围内的工程候选':'仅本单局部补丁'])
+  if (order.binding) rows.push(['版本证明',order.binding.count+' 个文件 · '+order.binding.version],
+    ['适配器',order.binding.adapter||'独立模块与静态网页'])
+  if (order.local?.length) rows.push(['仅本机核对',order.local.join('\n')])
+  if (order.staticOnly?.length) rows.push(['需另验运行效果',order.staticOnly.join('\n')])
+  if (order.localReplay) rows.push(['实际模块复放', (order.localReplay.ok?'通过 · ':'未通过 · ')+order.localReplay.report])
+  if (order.evidence){
+    const result={passed:'通过',not_requested:'未要求',not_applicable:'不适用',unverified:'未验证'}
+    for (const stage of order.evidence.levels) rows.push([stage.id+' '+stage.label,result[stage.status]])
+    if(order.evidence.semantic) rows.push(['类型检查',order.evidence.semantic])
+    if(order.evidence.reasons.length) rows.push(['验收范围与缺口',order.evidence.reasons.join('\n')])
+    if(order.assembled) rows.push(['本机候选目录',order.assembled],['候选摘要',order.evidence.candidate])
+  }
   if (order.ui?.steps) rows.push(['页面验收',[order.ui.entry,...order.ui.steps.map(s =>
     [s.action,s.selector,s.value].filter(v => v !== undefined).join(' '))].join('\n')])
   if (order.tests?.length) rows.push(['冻结测试',order.tests.join('\n')])

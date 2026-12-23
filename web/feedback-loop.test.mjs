@@ -117,6 +117,7 @@ test('an uncertain charge blocks a second approval for the same ticket',options,
   const {approval}=await a.preview()
   const failed=await a.send('run',approval)
   assert.equal(failed.status,'check_usage')
+  await assert.rejects(a.send('withdraw',approval),{code:'STALE'})
   assert.equal(failed.steps[0].input,77)
   assert.equal((await a.receipt('alpha')).status,'check_usage')
   const next=await a.preview({timeoutMs:180000})
@@ -124,4 +125,30 @@ test('an uncertain charge blocks a second approval for the same ticket',options,
   await unlink(join(a.home,'.maoe-independent','feedback-receipts',a.key+'.json'))
   await assert.rejects(a.send('run',next.approval),{code:'FEEDBACK_BUSY'})
   assert.equal(calls,1)
+})
+
+test('023 explicit withdrawal retains the old receipt and permits a separately approved replacement',options,async t=>{
+  let calls=0
+  const a=await setup(t,async({model,prompt})=>{
+    calls++
+    const reply=prompt.startsWith('TEST ')?{content:"import test from 'node:test';import assert from 'node:assert/strict';"+
+      "import {increment} from './counter.mjs';test('one',()=>assert.equal(increment(0),1))"}:
+      prompt.startsWith('IMPLEMENT ')?{files:{[mod]:'export const increment=n=>n+1'}}:{approved:true,reason:'审核通过'}
+    return {model,threadModel:model,rerouted:false,harness:'native-v1',input:33,output:17,text:JSON.stringify(reply)}
+  })
+  const {approval}=await a.preview({acceptance:'project'})
+  assert.equal((await a.send('run',approval)).evidence.canAccept,false)
+  const next=await a.preview({goal:'单独验证函数'})
+  await assert.rejects(a.send('run',next.approval),{code:'FEEDBACK_BUSY'})
+  const stopped=await a.send('withdraw',approval)
+  assert.equal(stopped.status,'stopped')
+  assert.equal(stopped.code,'WITHDRAWN')
+  assert.equal((await a.receipt('alpha')).calls,3)
+  assert.equal((await a.receipt('alpha')).status,'stopped')
+  assert.equal(calls,3)
+  assert.equal((await a.send('run',next.approval)).status,'needs_review')
+  assert.equal((await a.send('accept',next.approval)).status,'accepted')
+  await assert.rejects(a.send('withdraw',next.approval),{code:'STALE'})
+  assert.equal((await a.send('status',approval)).status,'stopped')
+  assert.equal(calls,6)
 })

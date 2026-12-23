@@ -7,6 +7,7 @@ import {lstat,mkdir,open,readdir,realpath,rename,rm,unlink,writeFile} from 'node
 import {homedir} from 'node:os'
 import {basename,dirname,isAbsolute,join,relative,resolve} from 'node:path'
 import {sanitizeText} from './research-sources.mjs'
+import {privateSegment} from './project-proof.mjs'
 
 const maxFile = 160*1024
 const maxBytes = 12*1024*1024
@@ -21,12 +22,11 @@ const child = (dir,path) => {
   return !isAbsolute(suffix) && suffix!=='..' && !suffix.startsWith('../')
 }
 const grants = new Map()
-const privateName = /(?:^|[\/_. -])(?:dist|build|out|target|coverage|vendor|node_modules|snapshots?|fixtures?|generated|min|bundle|lock|config|configuration|settings?|local|accounts?|auth|oauth|secrets?|sessions?|credentials?|tokens?|passwords?|passwd|keys?|private|personal|owner-preferences|memories|backups?|dumps?|logs?|env|id_rsa|id_ed25519|certs?|cookies?|keychain)(?:[\/_. -]|$)|隐私|私密|账号|密码|密钥|凭据|简历|个人信息/i
 const extension = /\.(?:[mc]?[jt]sx?|py|html?|css|scss|sass|less|vue|svelte|mdx?|rst|txt|json|wxml|wxss|ttml|ttss)$/i
 function segment(s) {
   return s && !s.startsWith('.') && !s.endsWith('.') && !s.startsWith('-') && s.trim()===s &&
     Buffer.byteLength(s)<=240 && /^[\p{L}\p{M}\p{N}_. ()[\]-]+$/u.test(s) &&
-    !privateName.test(s.replace(/([a-z])([A-Z])/g,'$1-$2')) && sanitizeText(s)===s
+    !privateSegment(s) && sanitizeText(s)===s
 }
 export function allowed(path) {
   if(typeof path!=='string'||path.length>400||!extension.test(path))return false

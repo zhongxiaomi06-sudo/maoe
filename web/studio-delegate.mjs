@@ -5,7 +5,7 @@ import {join} from 'node:path'
 import {existsSync} from 'node:fs'
 import {chooseFunding} from './ark-cost.mjs'
 import {codexProject,STUDIO_NATIVE} from './codex-work.mjs'
-import {callKimi,STUDIO_CODE_ORDER} from './kimi.mjs'
+import {callKimi,STUDIO_CODE_ORDER,ENGINEERING_INPUT} from './kimi.mjs'
 import {kimiWork} from './kimi-work.mjs'
 import {KIMI_HOST_MS} from './kimi-time.mjs'
 
@@ -68,7 +68,7 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
     // Receipt replays return above and never enter this branch.
     beforeDispatch?.()
     r=await (driver?driver(args):snapshot!==undefined?revise():head?codexProject({...args,tools:[],invoke:async()=>insist(false,'TOOL_DENIED'),
-      [STUDIO_NATIVE]:{draft:true,maxTokens,files:[]}}):callKimi({...args,[STUDIO_CODE_ORDER]:true}))
+      [STUDIO_NATIVE]:{draft:true,maxTokens,files:[]}}):callKimi({...args,[STUDIO_CODE_ORDER]:true,[ENGINEERING_INPUT]:/^(test|implement|review)-\d+$/.test(node)}))
     signal.throwIfAborted()
     const content=clean(r.text)
     if(allowed)await save(dest+'.patch',content)

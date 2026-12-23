@@ -12,6 +12,7 @@ const available=process.platform==='darwin'&&python&&
 const browser={skip:!available&&'requires macOS, Google Chrome and Playwright with WebSocket routing'}
 const entry='index.html'
 const visible={action:'visible',selector:'#counter'}
+const click={action:'click',selector:'#counter'}
 const ui={entry,steps:[visible]}
 const page=js=>({[entry]:'<button id="counter">0</button><script>'+js+'</script>'})
 const graphic=r=>assert.equal(r.screenshot?.subarray(0,8).toString('hex'),'89504e470d0a1a0a')
@@ -71,7 +72,56 @@ test('Chrome loads only submitted modules, styles and JSON and actually clicks a
   ]})
   assert.equal(result.ok,true,result.report)
   assert.match(result.report,/桌面和窄屏各通过 4 步/)
+  assert.equal(result.interactive,true)
   graphic(result)
+})
+
+test('a browser success flag alone cannot upgrade a display check',{skip:!python},async t=>{
+  const spawn=childProcess.spawn
+  const reply=JSON.stringify({code:'OK',step:2,view:'mobile',interactive:true})
+  t.mock.method(childProcess,'spawn',(_exe,_args,opts)=>spawn(process.execPath,
+    ['-e','process.stdin.resume();process.stdout.write(process.argv[1])',reply],opts))
+  const result=await checkUI(page(''),{entry,steps:[click,visible]})
+  assert.equal(result.ok,true)
+  assert.equal(result.interactive,false)
+})
+
+test('display checks, assertions before clicks and ineffective actions stay display-only',browser,async()=>{
+  for(const [script,steps] of [
+    ['', [visible]],
+    ['counter.onclick=()=>counter.innerText="changed"', [visible,click]],
+    ['window.interactive=true;window.changes={desktop:[2],mobile:[2]}',
+      [click,{action:'text',selector:'#counter',value:'0'},visible]],
+    ['if(innerWidth<500)counter.innerText="1";counter.onclick=()=>counter.innerText="1"',
+      [click,{action:'text',selector:'#counter',value:'1'}]],
+    ['counter.onpointerenter=()=>counter.innerText="1"',
+      [click,{action:'text',selector:'#counter',value:'1'}]],
+    ['counter.onclick=()=>counter.innerText="1"',
+      [click,click,{action:'text',selector:'#counter',value:'1'}]],
+  ]){
+    const result=await checkUI(page(script),{entry,steps})
+    assert.equal(result.ok,true,result.report)
+    assert.equal(result.interactive,false)
+    assert.match(result.report,/仅完成显示检查/)
+  }
+})
+
+test('both viewports must observe the same new assertion after the action',browser,async()=>{
+  const files={[entry]:'<button id="counter">+</button><p id="first">A</p><p id="second">B</p>'+
+    '<script>document.querySelector(innerWidth<500?"#first":"#second").hidden=true;'+
+    'counter.onclick=()=>{first.hidden=false;second.hidden=false}</script>'}
+  const result=await checkUI(files,{entry,steps:[click,{action:'visible',selector:'#first'},
+    {action:'visible',selector:'#second'}]})
+  assert.equal(result.ok,true,result.report)
+  assert.equal(result.interactive,false)
+})
+
+test('filling a field can newly reveal the asserted element on both viewports',browser,async()=>{
+  const files={[entry]:'<input id="name"><p id="counter" hidden>ready</p>'+
+    '<script>document.querySelector("input").oninput=()=>counter.hidden=false</script>'}
+  const result=await checkUI(files,{entry,steps:[{action:'fill',selector:'#name',value:'sample'},visible]})
+  assert.equal(result.ok,true,result.report)
+  assert.equal(result.interactive,true)
 })
 
 test('inline scripts run with CSP hashes and narrow viewport mismatch stays redacted',browser,async()=>{

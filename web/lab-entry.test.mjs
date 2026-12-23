@@ -13,10 +13,11 @@ async function fixture(t,staging=false){
   const id='sample',port=27123
   const folder=join(base,'.maoe-labs',staging?'.new-abc':'',id)
   const home=join(folder,'home'),tool=join(folder,'tool'),root=join(base,'project')
-  for(const p of [home,root,...['native','web','tools'].map(dir=>join(tool,dir))])
+  for(const p of [home,root,...['native','web','tools','adapters/douyin'].map(dir=>join(tool,dir))])
     await mkdir(p,{recursive:true,mode:0o700})
   const web=(await readdir(new URL('./',import.meta.url))).filter(p=>p.endsWith('.mjs')&&!p.endsWith('.test.mjs'))
-  for(const file of ['native/launch.mjs','native/index.mjs','tools/intake.mjs',...web.map(p=>'web/'+p)])
+  for(const file of ['native/launch.mjs','native/index.mjs','tools/intake.mjs',
+    'adapters/douyin/acceptance.mjs','adapters/douyin/cli.mjs',...web.map(p=>'web/'+p)])
     await copyFile(new URL('../'+file,import.meta.url),join(tool,file))
   await writeFile(join(root,'source.js'),'export const value=1')
   const s=await stat(root),record={id,port,identity:s.dev+'-'+s.ino}

@@ -12,7 +12,7 @@ try{
     (['preview','history'].includes(action)?approval!==undefined:!approval))throw Error()
   await labEntry(import.meta.url,'order')
   let input
-  if(action==='preview'){
+  if(action==='preview'||action==='replay'){
     let text=''
     for await(const value of process.stdin.setEncoding('utf8')){
       text+=value
@@ -22,6 +22,8 @@ try{
   }
   const result=await engineer({action,input,approval,signal:controller.signal})
   process.stdout.write(JSON.stringify(result)+'\n')
+  if(action==='platform'&&!result.evidence?.canAccept)process.exitCode=2
+  if(action==='replay'&&!result.localReplay?.ok)process.exitCode=2
   if(['run','resume','accept'].includes(action)&&!['accepted','needs_review'].includes(result.status))
     process.exitCode=1
 }catch(e){

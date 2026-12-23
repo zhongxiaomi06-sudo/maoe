@@ -2,7 +2,8 @@
 import {createHash, randomUUID} from 'node:crypto'
 import {constants as C} from 'node:fs'
 import {lstat, mkdir, open, opendir, readdir, realpath, rename, unlink, writeFile} from 'node:fs/promises'
-import {basename, dirname, isAbsolute, join, resolve, sep} from 'node:path'
+import {dirname, join, resolve, sep} from 'node:path'
+import {projectDirectory,projectProof,publicIndex,validInclude} from './project-proof.mjs'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
 import {ensureProjectGit,gitBaseline} from './git-policy.mjs'
@@ -19,11 +20,6 @@ const exists=async p=>lstat(p).catch(e=>{if(e.code!=='ENOENT')throw e})
 const json=x=>JSON.stringify(x,null,2)+'\n'
 const opts={flag:'wx',mode:0o600}
 const hashOK=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s)
-const sensitive=/(?:^|[-_.])(?:auth|passwords?|tokens?|creds?|credentials?|secrets?|private|secrets?key|api[-_]?key|cookies?|certs?|config|[a-z]+lock)(?:[-_.]|$)/i
-const excluded=/^(?:node_modules|vendor|cache|coverage|target|out|output|generated|build|dist|tmp|venv|__pycache__|logs?|evidence|reports?|fixtures|archives?|backups?|data|uploads?|local|cache|runtime|third_party)$/i
-const segment=s=>s!==''&&!s.startsWith('.')&&!/[\\/\x00-\x1f]/.test(s)&&!excluded.test(s)&&!sensitive.test(s)
-const source=s=>/\.(?:[cm]?[jt]sx?|py|rs|sh|css|scss|less|html|vue|svelte|go|swift)$/i.test(s)||
-  /^(?:AGENTS\.md|DESIGN\.md|README\.md|pyproject\.toml|Cargo\.toml|package\.json)$/.test(s)
 async function privateDir(path,create=false) {
   if(create){
     const parent=dirname(path)
@@ -52,56 +48,17 @@ async function lock(dir,name,fn){
   const release=await namedLock(dir,name)
   try{return await fn()}finally{await release()}
 }
-async function projectDirectory(root){
-  check(isAbsolute(root)&&resolve(root)===root&&root!==sep&&root!==homedir()&&!homedir().startsWith(root+sep),'SCOPE')
-  const st=await lstat(root)
-  check(st.isDirectory()&&await realpath(root)===root,'SCOPE')
-  return [st.dev,st.ino].join('-')
-}
-
-// Only explicitly selected source directories are indexed. No dependency installation,
-// file content copies, Git hooks or project-owned scripts run during intake.
+// A new project can reserve future source files. Intake still rejects an empty
+// selection in a populated directory before creating any local or remote Git.
 export async function scan(profile){
-  const {root,include,identity}=profile
-  check(await projectDirectory(root)===identity,'CHANGED')
-  const files=[],skipped={linked:0,large:0}
-  let total=0,visited=0
-  async function walk(rel,depth){
-    check(++visited<=35000&&depth<=20,'LIMIT')
-    const path=join(root,rel)
-    const st=await exists(path)
-    if(!st)return
-    if(st.isSymbolicLink()){skipped.linked++;return}
-    check(await realpath(path)===path,'SCOPE')
-    if(st.isDirectory()){
-      for(const name of (await readdir(path)).sort()){
-        if(segment(name))await walk(join(rel,name),depth+1)
-      }
-    }else if(st.isFile()&&source(basename(rel))){
-      if(st.nlink!==1){skipped.linked++;return}
-      if(st.size>2048*1024){skipped.large++;return}
-      total+=st.size
-      check(files.length<12000&&total<=128*1024*1024,'LIMIT')
-      const f=await open(path,C.O_RDONLY|C.O_NOFOLLOW|C.O_NONBLOCK)
-      try{
-        const same=s=>s.dev===st.dev&&s.ino===st.ino&&s.nlink===1&&s.size===st.size&&s.ctimeMs===st.ctimeMs
-        check(same(await f.stat())&&await realpath(path)===path,'CHANGED')
-        const hash=sha(await f.readFile())
-        check(same(await f.stat()),'CHANGED')
-        files.push({path:rel,hash})
-      }finally{await f.close()}
-    }
+  const proof=await projectProof(profile)
+  if(!proof.files.length){
+    check((await readdir(profile.root)).every(name=>name==='.git'),'EMPTY')
+    check(await projectDirectory(profile.root)===profile.identity,'CHANGED')
   }
-  for(const name of include)await walk(name,0)
-  // A genuinely new project may reserve its first source path. A mistyped
-  // include in a populated workspace must not create a cloud repository.
-  if(!files.length){
-    check((await readdir(root)).every(name=>name==='.git'),'EMPTY')
-  }
-  check(await projectDirectory(root)===identity,'CHANGED')
-  const version=sha(JSON.stringify({id:profile.id,include,files}))
-  return {version,files,skipped}
+  return proof
 }
+const complete=v=>!v.skipped.linked&&!v.skipped.large
 
 export function compare(before,after){
   const a=new Map(before.map(f=>[f.path,f.hash])),b=new Map(after.map(f=>[f.path,f.hash]))
@@ -248,8 +205,7 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
     return initialize?lock(base,id,inspect):inspect()
   }
   async function register(input){
-    check(input&&idOK(input.id)&&Array.isArray(input.include)&&input.include.length>0&&input.include.length<=48&&
-      input.include.every(x=>field(x,100)&&segment(x))&&new Set(input.include).size===input.include.length)
+    check(input&&idOK(input.id)&&validInclude(input.include))
     for(const k of ['name','group','origin','rules','focus'])check(field(input[k],k==='rules'?600:160))
     check(field(input.root,1500)&&Array.isArray(input.references)&&input.references.length<=8&&
       input.references.every(x=>field(x,1500)))
@@ -257,6 +213,7 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
     check((id==='maoe')===(root===engineRoot),'SCOPE')
     const p={id,name,group,origin,rules,focus,root,references,include:[...input.include].sort(),identity:await projectDirectory(root)}
     check(!overlap(root,base),'SCOPE')
+    if(p.include.includes('config'))check(await publicIndex(root))
     await init()
     return lock(base,'registry',async()=>{
       let existing
@@ -305,7 +262,8 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
       const p=await profile(id)
       const old=await snapshot(p),v=await scan(p)
       check(json(await profile(id))===json(p),'STALE')
-      return {id,changed:v.version!==p.version,count:v.files.length,version:v.version,diff:compare(old.files,v.files)}
+      return {id,changed:v.version!==p.version,count:v.files.length,version:v.version,diff:compare(old.files,v.files),
+        ...(!complete(v)?{skipped:v.skipped}:{})}
     }
     await init()
     return lock(base,id,async()=>{
@@ -336,7 +294,7 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
           await writeFile(join(path,'runs',randomUUID()+'.json'),json(event),opts)
           await replace(join(path,'project.json'),json(next))
         }
-        return {id,changed,count:v.files.length,version:v.version,diff}
+        return {id,changed,count:v.files.length,version:v.version,diff,...(!complete(v)?{skipped:v.skipped}:{})}
       })
     })
   }
@@ -359,7 +317,8 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
       const p=await profile(id)
       return exclusive(p,async()=>{
         const baseline=sha(json(await gitBaseline(p.root)))
-        check(p.version===version&&(await scan(p)).version===version,'STALE')
+        const proof=await scan(p)
+        check(p.version===version&&proof.version===version&&complete(proof),'STALE')
         const path=join(container,id),key=randomUUID()
         const digest=await evidenceHash(join(path,'evidence'),file)
         await privateDir(join(path,'runs'))
@@ -507,8 +466,9 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
       }catch{receipts[row.key]={status:'unavailable'}}
     }
     for(const row of privateInbox)await lookup(row,true)
-    const current=await scan(p).then(v=>v.version,()=>null)
-    const ready=current===p.version
+    const proof=await scan(p).catch(()=>null)
+    const current=proof?.version
+    const ready=current===p.version&&complete(proof)
     let tool
     const host=dirname(dirname(base)),labs=join(host,'.maoe-labs')
     if(id!=='maoe'&&process.env.MAOE_LAB_ID===id){
@@ -521,7 +481,7 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
           await privateDir(labs)
           const lab=await registeredLab(labs,engineRoot,p)
           tool=lab&&/^[0-9a-f]{40}$/.test(lab.base)
-            ?{mode:'bound',base:lab.base,aligned:lab.version===current}
+            ?{mode:'bound',base:lab.base,aligned:lab.version===current&&complete(proof)}
             :{mode:'unknown'}
           if(tool.mode==='bound'){
             const links=join(host,'.maoe-independent','accounts')
@@ -543,7 +503,7 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
       if(row.to==='engine'||id==='maoe'||process.env.MAOE_LAB_ID===id)await lookup(row,row.to==='engine')
     }
     const {name,group,origin,rules,focus,version,previous,checked}=p
-    return {id,name,group,origin,rules,focus,version,previous,checked,ready,...(tool?{tool}:{}),changed:!!current&&!ready,count:v.files.length,skipped:v.skipped,tests:await tests(p),
+    return {id,name,group,origin,rules,focus,version,previous,checked,ready,...(tool?{tool}:{}),changed:!!current&&current!==version,count:v.files.length,skipped:proof?.skipped??v.skipped,tests:await tests(p),
       areas:[...new Set(v.files.map(f=>f.path.split('/')[0]))],issues,inbox,receipts,questions,channel,
       prompt:ready?'请先只读打开 '+join(container,id,'接手.md')+'，核对「'+name+'」当前目录、结构版本 '+version.slice(0,12)+' 和规则。版本变化先说明。本窗口仅限这个项目，不执行旧任务，不外发，不开始开发。等我提出本轮目标。':''}
   }
