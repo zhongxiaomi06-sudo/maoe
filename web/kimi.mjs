@@ -16,6 +16,7 @@ const VIA = 'Kimi Code CLI · OAuth'
 // allowance reserved for authoring the independent Studio acceptance tests.
 export const STUDIO_TEST_ORDER = Symbol('Studio independent Kimi test author')
 export {STUDIO_CODE_ORDER}
+export const ENGINEERING_INPUT = Symbol('bounded engineering prompt')
 export const STUDIO_TEST_LIMIT = Object.freeze({tokens:6144, chars:10000})
 const AGENT = `---
 name: maoe-reviewer
@@ -198,7 +199,7 @@ function textAnswer(stdout, limit, testOrder) {
   return text
 }
 
-export async function callKimi({prompt, model, signal, deep = false, images, [STUDIO_TEST_ORDER]:testOrder, [STUDIO_CODE_ORDER]:codeOrder}) {
+export async function callKimi({prompt, model, signal, deep = false, images, [STUDIO_TEST_ORDER]:testOrder, [STUDIO_CODE_ORDER]:codeOrder, [ENGINEERING_INPUT]:engineering}) {
   const author=codeOrder===true
   if(author&&(!deep||testOrder!==undefined))throw fail('TOOL_DENIED')
   if (model !== MODEL) throw fail('UNAVAILABLE')
@@ -207,7 +208,7 @@ export async function callKimi({prompt, model, signal, deep = false, images, [ST
   if (typeof deep !== 'boolean') throw fail('PROTOCOL')
   if (testOrder !== undefined && (testOrder !== true || deep || images !== undefined ||
       /^\s*\//.test(prompt))) throw fail('TOOL_DENIED')
-  if (Buffer.byteLength(prompt) > (deep ? 48 * 1024 : 48000)) throw fail('LIMIT')
+  if (Buffer.byteLength(prompt) > (author && engineering===true && !images ? 96000 : deep ? 48 * 1024 : 48000)) throw fail('LIMIT')
   if (signal?.aborted) throw fail('TIMEOUT')
   const visual = images === undefined ? null : visualInput(prompt, images)
   const timeout = author ? KIMI_CODE_MS : deep ? 540_000 : testOrder ? 180_000 : 90_000

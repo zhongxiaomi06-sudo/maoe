@@ -585,3 +585,118 @@ test('有历史回执的恢复在重新核验时停单，保留原调用而不�
   assert.equal(a.calls.length,0)
   await a.unchanged()
 })
+
+test('023 项目复检重建同一份独立候选，目标文件被替换时拦下',requiresSandbox,async()=>{
+  const a=await setup(({phase})=>phase==='TEST'?{content:checks}:
+    phase==='IMPLEMENT'?{files:{[app]:source}}:{approved:true,reason:'符合合成判据'},{existing:true})
+  const {approval}=await a.preview({acceptance:'project',sourceMode:'scoped',files:[app],ui:undefined})
+  const done=await a.send('run',approval)
+  assert.equal(done.status,'needs_review',JSON.stringify(done))
+  assert.equal(done.evidence.canAccept,true)
+  assert.equal(done.evidence.levels[2].status,'passed')
+  assert.equal(await readFile(join(done.assembled,app),'utf8'),source)
+  assert.deepEqual(await readdir(join(done.assembled,'src')),['app.mjs'])
+  await writeFile(join(done.assembled,app),wrong)
+  await assert.rejects(a.send('accept',approval),{code:'CHANGED'})
+  await writeFile(join(done.assembled,app),source)
+  assert.equal((await a.send('accept',approval)).status,'accepted')
+  assert.equal(a.calls.length,3)
+  await a.unchanged()
+})
+
+test('023 部分功能测试与模型放行均不可替代项目验收，本机证据不送模',requiresSandbox,async()=>{
+  const a=await setup(({phase})=>phase==='TEST'?{content:checks}:
+    phase==='IMPLEMENT'?{files:{[app]:source}}:{approved:true,reason:'行为正确'})
+  const metadata='src/package.json'
+  await writeFile(join(a.root,metadata),JSON.stringify({name:'KEEP_THIS_LOCAL'}))
+  const patch={files:[app],acceptance:'project',ui:undefined,local:[metadata]}
+  await assert.rejects(a.preview({...patch,files:[app,metadata],local:[]}),{code:'INPUT'})
+  await assert.rejects(a.preview({...patch,local:['src/unknown.json']}),{code:'MISSING'})
+  const {approval}=await a.preview(patch)
+  const done=await a.send('run',approval)
+  assert.equal(done.evidence.canAccept,false)
+  assert.equal(done.evidence.levels[1].status,'passed')
+  assert.equal(done.evidence.levels[2].status,'unverified')
+  assert.ok(a.calls.every(call=>!call.prompt.includes('KEEP_THIS_LOCAL')&&!call.prompt.includes(metadata)))
+  await assert.rejects(a.send('accept',approval),{code:'PROJECT_INCOMPLETE'})
+  assert.equal((await a.send('status',approval)).status,'needs_review')
+})
+
+test('023 路由、交接和二进制未暂存变化均使同一工单失效',requiresSandbox,async()=>{
+  const a=await setup()
+  for(const path of ['src/routes.json','src/app.config.ts','src/cover.png','src/pnpm-lock.yaml','src/HANDOFF.md']){
+    await writeFile(join(a.root,path),'v1')
+    const {approval}=await a.preview({local:[path]})
+    await writeFile(join(a.root,path),'v2')
+    await assert.rejects(a.send('run',approval),{code:'CHANGED'})
+  }
+  assert.equal(a.calls.length,0)
+})
+
+test('023 超过16个路径与36KB的受限上下文可恢复，仍有上限',requiresSandbox,async()=>{
+  const a=await setup(({phase})=>phase==='TEST'?{content:checks}:
+    phase==='IMPLEMENT'?{files:{[app]:source}}:{approved:true,reason:'验证完成'})
+  const context=Array.from({length:20},(_,i)=>'src/note-'+i+'.md')
+  for(const path of context)await writeFile(join(a.root,path),'a'.repeat(2000))
+  const patch={sourceMode:'scoped',files:[app],context,ui:undefined}
+  const {approval}=await a.preview(patch)
+  const done=await a.send('run',approval)
+  assert.equal(done.status,'needs_review',JSON.stringify(done))
+  assert.equal((await a.send('accept',approval)).status,'accepted')
+  await assert.rejects(a.preview({...patch,context:Array.from({length:64},(_,i)=>'src/note-'+i+'.md')}),{code:'INPUT'})
+})
+
+test('023 密封复放将同份冻结测试换入登记的 ESM 模块，不向模型发送内容或结果',requiresSandbox,async()=>{
+  const a=await setup(({phase})=>phase==='TEST'?{content:checks}:
+    phase==='IMPLEMENT'?{files:{[app]:source}}:{approved:true,reason:'选定单元测试通过'})
+  const actual='src/existing.js',bad='src/negative.js'
+  await writeFile(join(a.root,actual),source+'// LOCAL_IMPLEMENTATION_SENTINEL')
+  await writeFile(join(a.root,bad),wrong+'// LOCAL_IMPLEMENTATION_SENTINEL')
+  const {approval}=await a.preview({files:[app],ui:undefined})
+  const exercise=path=>engineer({action:'replay',approval,input:{replace:{[app]:path}}},a.fixture)
+  await assert.rejects(exercise(actual),{code:'STALE'})
+  await a.send('run',approval)
+  await a.send('accept',approval)
+  const before=a.calls.length
+  const yes=await exercise(actual)
+  assert.equal(yes.localReplay.ok,true,JSON.stringify(yes.localReplay))
+  assert.equal(yes.localReplay.modules,1)
+  assert.equal(yes.localReplay.tests,1)
+  assert.equal(yes.status,'accepted')
+  const no=await exercise(bad)
+  assert.equal(no.localReplay.ok,false)
+  assert.notEqual(no.localReplay.selectionId,yes.localReplay.selectionId)
+  assert.equal((await a.send('status',approval)).localReplay.ok,false)
+  for(const path of ['src/unlisted.js','../other.js','src/.env','src/negative.js/../existing.js'])
+    await assert.rejects(exercise(path),{code:'SCOPE'})
+  await writeFile(join(a.root,actual),wrong)
+  await assert.rejects(exercise(actual),{code:'CHANGED'})
+  assert.equal(a.calls.length,before)
+  assert.ok(a.calls.every(c=>!c.prompt.includes('LOCAL_IMPLEMENTATION_SENTINEL')))
+  assert.doesNotMatch(JSON.stringify(no),/LOCAL_IMPLEMENTATION_SENTINEL|negative\.js/)
+})
+
+test('023 工程快照必须包含登记过滤器之外的显式只读运行时 JSON',requiresSandbox,async()=>{
+  const implementation="import values from './labels.json' with {type:'json'}\nexport const increment = n => n + values.step\n"
+  const a=await setup(({phase})=>phase==='TEST'?{content:checks}:
+    phase==='IMPLEMENT'?{files:{[app]:implementation}}:{approved:true,reason:'行为正确'},{existing:true})
+  const values='src/labels.json'
+  await writeFile(join(a.root,values),'{"step":1}')
+  const {approval}=await a.preview({acceptance:'project',sourceMode:'scoped',files:[app],context:[values],ui:undefined})
+  const done=await a.send('run',approval)
+  assert.equal(done.status,'needs_review',JSON.stringify(done))
+  assert.equal(await readFile(join(done.assembled,values),'utf8'),'{"step":1}')
+  assert.equal((await a.send('accept',approval)).status,'accepted')
+})
+
+test('023 项目模式的未加载只读运行依赖阻断交付，不消耗复核或返工',requiresSandbox,async()=>{
+  const a=await setup(({phase})=>phase==='TEST'?{content:checks}:
+    phase==='IMPLEMENT'?{files:{[app]:source}}:assert.fail('must not reach review'))
+  const other='src/unrelated.mjs'
+  await writeFile(join(a.root,other),"import './missing.mjs'")
+  const {approval}=await a.preview({acceptance:'project',sourceMode:'scoped',files:[app],context:[other],ui:undefined})
+  const done=await a.send('run',approval)
+  assert.equal(done.code,'TEST_EVIDENCE')
+  assert.equal(done.repairs,0)
+  assert.equal(a.calls.length,2)
+})

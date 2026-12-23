@@ -554,7 +554,7 @@ def order(key, action, sha=None, *, media=False, engineer=False):
     check(not (media and engineer), "订单入口异常")
     allowed = ("preview", "run") if media else ("preview", "run", "stop", "status")
     if engineer:
-        allowed += ("resume", "accept", "history")
+        allowed += ("resume", "accept", "history", "replay", "platform", "withdraw")
     check(action in allowed, "订单操作异常")
     check(
         sha is None if action in ("preview", "history") else SHA.fullmatch(sha or ""),
@@ -574,7 +574,7 @@ def order(key, action, sha=None, *, media=False, engineer=False):
         check(linked(key, record), "请先关联本项目")
 
     # Inherit stdin without copying the order or storing the request in argv.
-    if action not in ("status", "stop", "history"):
+    if action not in ("status", "stop", "history", "withdraw"):
         verify()
         ensure_git(key)
     if media:
@@ -809,6 +809,13 @@ def main():
     command.add_argument("--status", metavar="SHA")
     command.add_argument("--resume", metavar="SHA")
     command.add_argument("--accept", metavar="SHA")
+    command.add_argument(
+        "--replay", metavar="SHA", help="按标准输入映射，在本机复放已交付工单的冻结测试"
+    )
+    command.add_argument(
+        "--platform", metavar="SHA", help="单独授权原生全量校验，可能唤醒远端开发服务"
+    )
+    command.add_argument("--withdraw", metavar="SHA", help="关闭未验收工单并保留历史")
     command.add_argument("--history", action="store_true")
     parser.add_argument("--approved", help="人工核对过的完整提交 SHA，只有 pr 会发布")
     args = parser.parse_args()
@@ -829,6 +836,9 @@ def main():
                 ("status", args.status),
                 ("resume", args.resume),
                 ("accept", args.accept),
+                ("replay", args.replay),
+                ("platform", args.platform),
+                ("withdraw", args.withdraw),
             )
             if val is not None
         ),

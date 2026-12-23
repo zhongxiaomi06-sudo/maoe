@@ -42,6 +42,14 @@
               </div>
             </div>
             <p>每行一个相对路径。没有指定只读的 .test.mjs 时，另一家模型会先编写测试。</p>
+            <fieldset class="modes">
+              <legend>交付范围</legend>
+              <label><input type="radio" name="acceptance" value="patch" checked>局部补丁，仅验收本单</label>
+              <label><input type="radio" name="acceptance" value="project">在本机组装登记范围，要求工程验收</label>
+            </fieldset>
+            <label for="local">本机核验文件（可选，每行一个）</label>
+            <textarea id="local" rows="2" spellcheck="false" placeholder="package.json"></textarea>
+            <p>本机按登记清单核对版本。这里列出的文件必须存在，不向模型发送，也不授权修改。整体验收会在本机另存登记范围内的候选副本。原生平台另行验证。</p>
             <details id="ui">
               <summary>页面验收 <small>包含 HTML 时必填</small></summary>
               <label for="entry">入口文件</label>

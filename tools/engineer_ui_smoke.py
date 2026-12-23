@@ -190,10 +190,31 @@ def smoke(browser):
     page.check('input[value="scoped"]')
     expect(page.locator("#disclosure")).to_contain_text("发送给外部模型")
     page.fill("#context", "src/app.test.mjs")
+    page.check('input[name="acceptance"][value="project"]')
+    page.fill("#local", "package.json")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.click("#preview")
     expect(page.locator("#scope")).to_contain_text("src/app.test.mjs")
     assert record["sourceMode"] == "scoped"
+    assert record["local"] == ["package.json"]
+    assert record["acceptance"] == "project"
+    expect(page.locator("#scope")).to_contain_text("仅本机核对")
+    record.update(
+        status="needs_review",
+        folder="/release",
+        bundle={"commit": "a" * 40},
+        evidence={
+            "canAccept": False,
+            "levels": [{"id": "L5", "label": "原生平台验收", "status": "unverified"}],
+            "reasons": ["未取得同版本证明。"],
+        },
+    )
+    press("查询状态")
+    expect(page.locator("#status")).to_have_text("工程证据不全")
+    expect(page.locator("#scope")).to_contain_text("原生平台验收")
+    expect(page.locator("#scope")).to_contain_text("未验证")
+    expect(page.locator("#actions button")).to_have_count(1)
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     for action in ("run", "resume", "stop", "accept"):
         assert sum(req["action"] == action for req in requests) == 1
     previous = len(requests)

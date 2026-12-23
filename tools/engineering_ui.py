@@ -88,7 +88,61 @@ GUARD = """(() => {
 })()"""
 
 
-async def execute(page, step):
+# Read the browser DOM in a separate world. The candidate cannot replace these
+# methods, declare itself interactive or send any results back to the host.
+OBSERVE = """(()=>{
+ function matches(step){
+  const nodes=document.querySelectorAll(step.selector);
+  if(nodes.length>1)return null;
+  const el=nodes[0];
+  if(!el)return false;
+  const box=el.getBoundingClientRect();
+  if(!box.width||!box.height||
+    !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))return false;
+  return step.action==="visible"||el.innerText===step.value
+ }
+ // Also sample at trusted input. Changes caused by hover or waiting for
+ // a disabled control before the click are not evidence of a click.
+ let pending=[], triggered=new Set(), expected;
+ globalThis.arm=(action,checks)=>{
+   triggered.clear();
+   expected=action==="click"?"pointerdown":"beforeinput";
+   pending=checks.filter(([,step])=>matches(step)===false);
+ };
+ function capture(event){
+   if(!event.isTrusted||event.type!==expected)return;
+   expected=null;
+   for(const [index,step] of pending)if(matches(step)===false)triggered.add(index);
+ }
+ addEventListener("pointerdown",capture,true);
+ addEventListener("beforeinput",capture,true);
+ globalThis.changed=(index,step)=>triggered.has(index)&&matches(step)===true
+})()"""
+
+
+async def observer(page):
+    session = await page.context.new_cdp_session(page)
+    tree = await session.send("Page.getFrameTree")
+    world = await session.send(
+        "Page.createIsolatedWorld", {"frameId": tree["frameTree"]["frame"]["id"]}
+    )
+
+    async def evaluate(expression):
+        reply = await session.send(
+            "Runtime.evaluate",
+            {
+                "contextId": world["executionContextId"],
+                "expression": expression,
+                "returnByValue": True,
+            },
+        )
+        return reply["result"].get("value")
+
+    await evaluate(OBSERVE)
+    return evaluate
+
+
+async def execute(page, step, evaluate, following):
     target = page.locator("css=" + step["selector"])
     action = step["action"]
     try:
@@ -97,6 +151,15 @@ async def execute(page, step):
             return "TARGET"
     except Exception:
         return "TARGET"
+    if action in {"click", "fill"}:
+        # Pair an assertion only with its nearest preceding action. Absent
+        # elements count as unmet, ambiguous or unreadable ones do not.
+        checks = []
+        for number, assertion in following:
+            if assertion["action"] not in {"text", "visible"}:
+                break
+            checks.append((number, assertion))
+        await evaluate(f"arm({json.dumps(action)}, {json.dumps(checks)})")
     if action == "click":
         await target.click()
     elif action == "fill":
@@ -191,13 +254,20 @@ async def inspect_view(browser, data, view, position):
         if not loaded or page.url.split("#")[0] != start:
             deny()
         code = await violation()
+        changed = []
         if not code:
-            for number, step in enumerate(data["ui"]["steps"], 1):
+            steps = data["ui"]["steps"]
+            evaluate = await observer(page)
+            for number, step in enumerate(steps, 1):
                 position["step"] = number
-                code = await execute(page, step)
+                following = enumerate(steps[number:], number + 1)
+                code = await execute(page, step, evaluate, following)
                 code = await violation() or code
                 if code != "OK":
                     break
+                if step["action"] in {"visible", "text"}:
+                    if await evaluate(f"changed({number}, {json.dumps(step)})") is True:
+                        changed.append(number)
         await page.wait_for_timeout(90)
         code = await violation() or code
         png = None
@@ -206,7 +276,7 @@ async def inspect_view(browser, data, view, position):
             code = await violation() or code
             if code in {"OK", "TEXT"} and len(capture) <= 2 * 1024 * 1024:
                 png = base64.b64encode(capture).decode("ascii")
-        return {"code": code, "step": number, "view": view, "png": png}
+        return {"code": code, "step": number, "view": view, "png": png, "changed": changed}
     except Exception:
         if not started:
             return {"code": "DEPENDENCY"}
@@ -237,6 +307,7 @@ async def verify(data):
             ],
         )
         try:
+            changes = {}
             for view in VIEWPORTS:
                 position = {"step": 0, "view": view}
                 try:
@@ -248,8 +319,9 @@ async def verify(data):
                         return {"code": "DEPENDENCY"}
                     return {"code": "TIMEOUT", "view": view, "step": position["step"]}
                 if result["code"] != "OK":
-                    break
-            return result
+                    return result
+                changes[view] = result.pop("changed")
+            return {**result, "changes": changes}
         finally:
             await asyncio.wait_for(browser.close(), timeout=2)
 

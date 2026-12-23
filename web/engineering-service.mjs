@@ -7,18 +7,18 @@ export function engineeringService({occupied=()=>false,execute=engineer}={}){
   let closed=false,live
   async function request(body){
     const {action,approval,input}=body??{}
-    insist(['preview','history','status','stop','run','resume','accept'].includes(action),'INPUT')
+    insist(['preview','history','status','stop','run','resume','accept','withdraw'].includes(action),'INPUT')
     if(!['preview','history'].includes(action))
       insist(typeof approval==='string'&&/^[a-f0-9]{64}$/.test(approval),'INPUT')
     const fields=action==='history'?['action']:action==='preview'?['action','input']:['action','approval']
     insist(body&&Object.keys(body).length===fields.length&&fields.every(k=>Object.hasOwn(body,k)),'INPUT')
     insist(!closed,'CLOSED')
-    if(!['run','resume','accept'].includes(action))return execute({action,approval,input})
+    if(!['run','resume','accept','withdraw'].includes(action))return execute({action,approval,input})
     insist(!live&&!occupied(),'BUSY')
     const controller=new AbortController()
     let announce
     const started=new Promise(resolve=>{announce=resolve})
-    const done=execute({action,approval,signal:controller.signal,onStart:action==='accept'?undefined:announce})
+    const done=execute({action,approval,signal:controller.signal,onStart:['accept','withdraw'].includes(action)?undefined:announce})
       .finally(()=>{live=null})
     live={controller,done}
     return Promise.race([started,done])

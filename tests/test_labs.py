@@ -236,9 +236,14 @@ def test_legacy_checkout_cannot_bypass_controller_lock(project):
     # Test the actual controller and labEntry on a disposable HOME. The local
     # clone contains a stand-in for a pre-lock intake that must never execute.
     (lab.ROOT / "web").mkdir()
+    (lab.ROOT / "adapters/douyin").mkdir(parents=True)
     for module in (
         "tools/intake.mjs",
         "web/intake.mjs",
+        "web/project-proof.mjs",
+        "web/adapter-registry.mjs",
+        "adapters/douyin/acceptance.mjs",
+        "adapters/douyin/cli.mjs",
         "web/lab-entry.mjs",
         "web/git-policy.mjs",
         "web/cloud-git.mjs",

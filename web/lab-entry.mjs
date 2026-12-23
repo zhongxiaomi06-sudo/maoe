@@ -14,11 +14,12 @@ export async function directory(path,privateOnly=true){
   return s.dev+'-'+s.ino
 }
 
-export async function registration(file){
+export async function registration(file,maxBytes=65536){
+  check(Number.isSafeInteger(maxBytes)&&maxBytes>=1&&maxBytes<=98304)
   const f=await open(file,C.O_RDONLY|C.O_NOFOLLOW|C.O_NONBLOCK)
   try{
     const s=await f.stat()
-    check(s.isFile()&&s.nlink===1&&s.uid===process.getuid()&&!(s.mode&0o077)&&s.size<=65536)
+    check(s.isFile()&&s.nlink===1&&s.uid===process.getuid()&&!(s.mode&0o077)&&s.size<=maxBytes)
     return JSON.parse(await f.readFile('utf8'))
   }finally{await f.close()}
 }

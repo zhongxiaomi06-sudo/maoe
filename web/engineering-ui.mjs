@@ -84,14 +84,24 @@ const reasons={
 // must stop instead of using another subscription call to repair the page.
 const failure=code=>({ok:false,report:reasons[code],
   ...(['DEPENDENCY','RUNNER','TIMEOUT'].includes(code)?{code:'UI_ENVIRONMENT'}:{})})
-function decode(bytes,n){
-  const {code,view,step,png}=JSON.parse(bytes)
+function decode(bytes,actions){
+  const n=actions.length
+  const {code,view,step,png,changes}=JSON.parse(bytes)
   if(code==='DEPENDENCY'||code==='RUNNER')return failure(code)
   check(['desktop','mobile'].includes(view)&&Number.isInteger(step)&&step>=0&&step<=n)
   const ok=code==='OK'
   check(ok?view==='mobile'&&step===n:Object.hasOwn(reasons,code))
   const position=(view==='desktop'?'桌面':'窄屏')+' · '+(step?'第 '+step+' 步':'页面加载')
-  const result={ok,report:ok?'桌面和窄屏各通过 '+n+' 步验收。':position+' · '+reasons[code]}
+  const result={ok,report:position+' · '+reasons[code]}
+  if(ok){
+    // Correlate host-observed assertion numbers, never a page's own success flag.
+    const desktop=changes?.desktop,mobile=changes?.mobile
+    result.interactive=Array.isArray(desktop)&&Array.isArray(mobile)&&
+      actions.some((action,i)=>['text','visible'].includes(action)&&
+        desktop.includes(i+1)&&mobile.includes(i+1)&&
+        actions.slice(0,i).some(a=>a==='click'||a==='fill'))
+    result.report='桌面和窄屏各通过 '+n+' 步'+(result.interactive?'，已观察到交互结果。':'，仅完成显示检查。')
+  }
   if(typeof png==='string'&&png){
     const image=Buffer.from(png,'base64')
     check(image.length<=2*1024*1024&&image.subarray(0,8).toString('hex')==='89504e470d0a1a0a')
@@ -107,7 +117,7 @@ async function executable(){
     try{await access(path,constants.X_OK);return path}catch{}
   }
 }
-function run(python,home,input,n,signal){
+function run(python,home,input,actions,signal){
   return new Promise(resolve=>{
     if(signal?.aborted)return resolve(failure('CANCELLED'))
     const child=childProcess.spawn(python,['-IB',runner],{cwd:home,shell:false,detached:true,
@@ -138,7 +148,7 @@ function run(python,home,input,n,signal){
       clearTimeout(kill)
       signal?.removeEventListener('abort',abort)
       if(reason||code!==0)return resolve(failure(reason||'RUNNER'))
-      try{resolve(decode(Buffer.concat(output).toString('utf8'),n))}
+      try{resolve(decode(Buffer.concat(output).toString('utf8'),actions))}
       catch{resolve(failure('RUNNER'))}
     })
     child.stdin.end(input)
@@ -151,11 +161,11 @@ export async function checkUI(files,ui,signal){
     check(signal==null||signal instanceof AbortSignal)
     if(signal?.aborted)return failure('CANCELLED')
     const input=payload(files,ui)
-    const n=ui.steps.length
+    const actions=ui.steps.map(step=>step.action)
     const python=await executable()
     if(!python)return failure('DEPENDENCY')
     home=await mkdtemp(join(await realpath(tmpdir()),'maoe-offline-ui-'))
-    return await run(python,home,input,n,signal)
+    return await run(python,home,input,actions,signal)
   }catch(e){
     return failure(e?.code==='INPUT'?'INPUT':'RUNNER')
   }finally{
