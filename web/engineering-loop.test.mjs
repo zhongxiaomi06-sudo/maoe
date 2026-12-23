@@ -105,6 +105,64 @@ async function setup(respond=response,{existing=false}={}){
   return {preview,send,calls,binding,root,home,fixture,record,unchanged:async()=>assert.deepEqual(await snapshot(),beforeRun)}
 }
 
+function stalledValidation({phase}){
+  if(phase==='TEST')return {content:checks+"\nawait new Promise(r=>setTimeout(r,7000))\n"}
+  if(phase==='IMPLEMENT')return {files:{[app]:source}}
+  assert.fail('Validation has not completed')
+}
+
+test('sandbox timeout preserves the candidate without sending a repair or blaming the author',requiresSandbox,async()=>{
+  const a=await setup(stalledValidation)
+  const {approval}=await a.preview({files:[app],ui:undefined})
+  for(const action of ['run','resume']){
+    const result=await a.send(action,approval)
+    assert.equal(result.status,'interrupted')
+    assert.equal(result.code,'TEST_ENVIRONMENT')
+    assert.equal(result.repairs,0)
+    assert.deepEqual(a.calls.map(c=>c.phase),['TEST','IMPLEMENT'])
+    assert.equal(result.steps.find(s=>s.phase==='implement').ok,true)
+  }
+  await a.unchanged()
+})
+
+test('stop before the next poll wins over a sandbox timeout on disk and in feedback',requiresSandbox,async t=>{
+  const a=await setup(stalledValidation)
+  const {randomUUID}=await import('node:crypto')
+  const feedbackId=randomUUID()
+  await mkdir(join(a.record,'issues'),{mode:0o700})
+  await writeFile(join(a.record,'issues',feedbackId+'.json'),JSON.stringify({key:feedbackId,id:'demo',
+    version:'a'.repeat(64),topic:'quality',to:'project',note:'Synthetic feedback'}),{mode:0o600})
+  const {approval}=await a.preview({files:[app],ui:undefined,feedbackId})
+  const base=join(a.home,'.maoe-independent'),dir=join(base,'engineering',approval)
+  // Let the real sandbox timer expire. Stop as validation unwinds, keeping
+  // only the worker's polling timer from noticing the marker first.
+  const {default:fs}=await import('node:fs/promises')
+  const {syncBuiltinESMExports}=await import('node:module')
+  const remove=fs.rm,interval=globalThis.setInterval
+  const poll=t.mock.method(globalThis,'setInterval',(fn,ms,...args)=>interval(fn,ms===160?60000:ms,...args))
+  const cleanup=t.mock.method(fs,'rm',async(path,...args)=>{
+    await remove(path,...args)
+    if(path.startsWith(join(dir,'check-')))await a.send('stop',approval)
+  })
+  syncBuiltinESMExports()
+  let result
+  try{result=await a.send('run',approval)}
+  finally{cleanup.mock.restore();poll.mock.restore();syncBuiltinESMExports()}
+  assert.equal(existsSync(join(dir,'stop.json')),true)
+  const saved=JSON.parse(await readFile(join(dir,'state.json'),'utf8'))
+  const receipt=JSON.parse(await readFile(join(base,'feedback-receipts',feedbackId+'.json'),'utf8'))
+  for(const row of [result,saved,await a.send('status',approval)]){
+    assert.equal(row.status,'stopped')
+    assert.equal(row.code,'CANCELLED')
+    assert.equal(row.repairs,0)
+  }
+  assert.equal(receipt.status,'stopped')
+  assert.equal(receipt.phase,'validate')
+  await assert.rejects(a.send('resume',approval),{code:'STALE'})
+  assert.deepEqual(a.calls.map(c=>c.phase),['TEST','IMPLEMENT'])
+  await a.unchanged()
+})
+
 test('a change to the bound cloud repository invalidates authorization before any model call',requiresSandbox,async()=>{
   const a=await setup()
   const {approval}=await a.preview()

@@ -158,11 +158,13 @@ if (!available) {
     const cancelled=await run([file],AbortSignal.timeout(300),{classify:true})
     assert.equal(cancelled.ok,false)
     assert.equal(cancelled.classification,undefined)
+    assert.equal(cancelled.hostInterrupted,true)
     assert.match(cancelled.output,/取消/)
     await put(file,imports+"test('large',()=>{console.log('x'.repeat(60000));assert.fail('ignored')})")
     const huge=await run([file],undefined,{classify:true})
     assert.equal(huge.ok,false)
     assert.equal(huge.classification,undefined)
+    assert.equal(huge.hostInterrupted,undefined)
     assert.match(huge.output,/48 KiB/)
   })
 

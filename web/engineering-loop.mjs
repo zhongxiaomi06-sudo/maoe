@@ -59,7 +59,9 @@ async function localCheck(dir,files,{ui,files:targets},signal){
   try{
     for(const [name,text] of Object.entries(files))await writeSource(work,name,text,{createOnly:true})
     const r=await runChecks(work,Object.keys(files),signal,{classify:true,collectNames:true,targets})
-    insist(!/^(?:当前平台无法提供受限检查|缺少受限运行环境)/.test(r.output),'TEST_ENVIRONMENT')
+    insist(!signal?.aborted,'CANCELLED')
+    insist(!r.hostInterrupted&&
+      !/^(?:当前平台无法提供受限检查|缺少受限运行环境)/.test(r.output),'TEST_ENVIRONMENT')
     if(r.classification==='evidence')return {ok:false,code:'TEST_EVIDENCE',
       steps:[{phase:'tests',ok:false,report:r.output}]}
     const unit={phase:'tests',ok:r.ok===true&&r.names?.length>0,
@@ -390,7 +392,10 @@ export async function engineer(args,fixture){
     try{
       await execute({ctx,run,dir,root,state,controller,fixture,saveState})
     }catch(e){
-      state.code=codeOf(e)
+      // A sandbox timeout can beat the next stop poll. Persist the same
+      // decision that record() will show, without masking unresolved usage.
+      const stop=join(dir,'stop.json')
+      state.code=!state.pending&&lstatSync(stop,{throwIfNoEntry:false})?'CANCELLED':codeOf(e)
       // Cancelling a receipt replay cannot create a new unknown charge.
       // Retain the original step and never refund it or hide a missing receipt.
       if(state.code==='CANCELLED'&&replay&&state.pending===replay&&await exists(join(dir,replay.node+'.receipt.json')))
@@ -399,6 +404,12 @@ export async function engineer(args,fixture){
         ['TEST_ENVIRONMENT','UI_ENVIRONMENT','CLOUD_UNREACHABLE','CLOUD_UNAVAILABLE','CLOUD_AUTH'].includes(state.code)?'interrupted':'failed'
       if(Date.now()>=state.deadline)state.code='TIMEOUT'
       await saveState()
+      // A concurrent stop may also arrive during the checkpoint writes.
+      if(state.status==='interrupted'&&await exists(stop)){
+        state.status='stopped'
+        state.code='CANCELLED'
+        await saveState()
+      }
     }finally{
       clearInterval(poll);clearTimeout(timer)
       signal?.removeEventListener('abort',abort)
