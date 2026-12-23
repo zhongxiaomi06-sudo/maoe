@@ -24,7 +24,7 @@ const issues = {
   LOCK_UNAVAILABLE:'项目保护锁不可用。请核对本机权限和系统 Python，未开始派发。',
   TEST_TARGET:'需要可导入的实现模块，或带交互验收的 HTML、CSS。仅材料和语法检查无法验收功能。',
   TEST_EVIDENCE:'冻结测试缺少断言或实现加载证据。请核对每个用例内直接使用的 node:assert 断言和本单模块，重新预览。',
-  TEST_ENVIRONMENT:'本机缺少受限测试环境，未派发返工。请核对 Mac 平台与依赖。',
+  TEST_ENVIRONMENT:'隔离检查超时或测试环境不可用，未派发返工。请检查测试是否卡住以及本机依赖是否齐全。',
   UI_ENVIRONMENT:'浏览器环境或验收进程不可用。已暂停自动返工，请先检查本机 Chrome 和 Playwright。',
   CLOUD_AUTH:'GitHub 账号与登记不符或需要重新登录。', CLOUD_UNREACHABLE:'GitHub 远端暂不可达，请重新核验。',
   CLOUD_UNAVAILABLE:'GitHub 仓库暂时无法检查。', CLOUD_ORIGIN:'请核对项目的 origin 配置。',

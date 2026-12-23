@@ -56,6 +56,9 @@ const types = new Map([
 ])
 const MAX_OUTPUT = 48 * 1024
 const problem = output => ({ok: false, output})
+// Only a host-side abort, timer or failed process launch can set this marker.
+// Test diagnostics are untrusted and must not impersonate a host failure.
+const unavailable = (output='检查已取消或超时') => ({ok:false, hostInterrupted:true, output})
 export const moduleTarget = path => /\.(?:[mc]?js|m?ts|json)$/.test(path)
 
 function diagnostic(text, work) {
@@ -213,7 +216,7 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
           test ? '--test-reporter='+(prefix ? reporter(prefix,collectNames,probe?.control && probe.token) : 'tap') : '--check'],
     '--', file,
   ]
-  if (signal.aborted) return Promise.resolve(problem('检查已取消或超时'))
+  if (signal.aborted) return Promise.resolve(unavailable())
   return new Promise(resolve => {
     const child = spawn(SANDBOX, [
       '-D', 'PROGRAM=' + program, '-D', 'WORK=' + work, '-p', py ? PYTHON_PROFILE : PROFILE,
@@ -240,7 +243,8 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
     child.once('close', (code, endedBy) => {
       clearTimeout(timer)
       signal.removeEventListener('abort', cancel)
-      if (reason) return resolve(problem(reason))
+      if (reason) return resolve(reason==='检查已取消或超时'||reason==='无法启动受限检查'
+        ? unavailable(reason) : problem(reason))
       const out = Buffer.concat(stdout).toString('utf8')
       const err = Buffer.concat(stderr).toString('utf8')
       if (kind === 'TSX' && code === 2) return resolve(problem('缺少受限运行环境 TypeScript 5.9.3'))
@@ -299,7 +303,7 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
     work = await realpath(await mkdtemp(join(tmpdir(), 'maoe-check-')))
     const assets = [], syntax = [], tests = []
     for (const path of paths) {
-      if (stop.aborted) return problem('检查已取消或超时')
+      if (stop.aborted) return unavailable()
       const text = await readSource(dir, path)
       const kind = types.get(extname(path))
       if (kind === 'JSON') {
@@ -323,7 +327,7 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
         const file = 'input-' + syntax.length + '.txt'
         await writeFile(join(parser,file),text,{flag:'wx',mode:0o400})
         const result = await isolated(parser,kind,file,stop)
-        if (!result.ok && result.output.startsWith('缺少受限运行环境')) return result
+        if (result.hostInterrupted || (!result.ok && result.output.startsWith('缺少受限运行环境'))) return result
         if (!result.ok) return problem(path + ' TSX 语法检查未通过。' + result.output)
         continue
       }
@@ -340,6 +344,7 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
       const kind = types.get(extname(path))
       if (['JSON','CSS','TSX'].includes(kind)) continue
       const result = await isolated(work, kind, path, stop)
+      if (result.hostInterrupted) return result
       if (!result.ok) return problem(path + ' ' + kind + ' 语法检查未通过。' + result.output)
     }
     let total = 0
@@ -352,7 +357,7 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
     for (const path of tests) {
       const observe = modules?.length ? {targets:modules, token:randomUUID()} : undefined
       const result = await isolated(work, 'test', path, stop, classify, collectNames, observe)
-      if (result.classification === 'evidence') return result
+      if (result.hostInterrupted || result.classification === 'evidence') return result
       if (result.classification === 'assertion') {
         failures.push(path+' '+result.output)
         continue
@@ -362,12 +367,12 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
       if (collectNames) names.push(...result.names)
       total += result.count
     }
-    if (stop.aborted) return problem('检查已取消或超时')
+    if (stop.aborted) return unavailable()
     if (failures.length) return {ok:false, classification:'assertion', output:failures.join('\n').slice(0, 2000)}
     for (const {path,names} of controls) {
       const probe = {names,token:randomUUID(),control:true}
       const check = await isolated(work,'test',path,stop,true,true,probe)
-      if (stop.aborted) return problem('检查已取消或超时')
+      if (stop.aborted || check.hostInterrupted) return unavailable()
       if (!check.ok) return {ok:false,classification:'evidence',output:'未验证每项测试的断言'}
     }
     const staticReport = [
