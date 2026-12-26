@@ -13,13 +13,14 @@ for(const name of ['SIGINT','SIGTERM'])process.on(name,()=>abort.abort())
 try{
   const owner=userInfo().homedir
   if(homedir()!==owner||process.env.MAOE_LAB_ID||other.length||
-    ![undefined,'--platform','--preview','--sandbox-preview','--local-test','--plan','--evidence'].includes(mode)||
+    ![undefined,'--platform','--preview','--sandbox-preview','--local-test','--plan','--evidence','--preflight'].includes(mode)||
     (mode?!/^[a-f0-9]{64}$/.test(expected):expected!==undefined))throw Error()
   const host=await registration(join(owner,'.maoe-independent','intake','projects','maoe','project.json'))
   if(host.id!=='maoe'||host.parked!==false||host.identity!==await directory(host.root,false)||
     join(host.root,'tools','project-audit.mjs')!==fileURLToPath(import.meta.url))throw Error()
   const local=['--local-test','--plan','--evidence'].includes(mode)
-  const request={owner,id,platform:!!mode&&!local,expected,preview:['--preview','--sandbox-preview'].includes(mode),
+  const request={owner,id,platform:!!mode&&!local&&mode!=='--preflight',preflight:mode==='--preflight',
+    expected,preview:['--preview','--sandbox-preview'].includes(mode),
     sandboxOnly:mode==='--sandbox-preview',signal:abort.signal}
   if(local){
     let data=''

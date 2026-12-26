@@ -23,10 +23,10 @@ async function fixture(t) {
   return dir
 }
 
-function stub(t, handle) {
+function stub(t, handle, version = '2.8.1') {
   return t.mock.method(childProcess, 'execFile', (path, args, opts, done) => {
     assert.equal(path, cli)
-    if (args[0] === '-V') done(null, '2.8.1\n', '')
+    if (args[0] === '-V') done(null, version+'\n', '')
     else handle(args, opts).then(value => done(null, value, ''), err => done(err, '', err.message))
     return {stdin: {end() {}}}
   })
@@ -37,6 +37,10 @@ function stub(t, handle) {
 if (existsSync(cli)) test('Kimi CLI confines native Read to the two snapshots, denying a third file and an external file', async t => {
   const run = promisify(childProcess.execFile)
   const dir = await fixture(t)
+  const {stdout:version} = await run(cli, ['-V'], {cwd:dir,timeout:7000,
+    env:{HOME:dir,KIMI_CODE_HOME:dir,PATH:'/opt/homebrew/bin:/usr/bin:/bin',
+      KIMI_DISABLE_TELEMETRY:'1', KIMI_DISABLE_CRON:'1', KIMI_CODE_NO_AUTO_UPDATE:'1',
+      KIMI_CODE_MODEL_CATALOG_REFRESH_ON_START:'0'}})
   let extra = false, project = false, reply, exposed
   const api = createServer(async (req, res) => {
     let body = ''
@@ -84,7 +88,7 @@ if (existsSync(cli)) test('Kimi CLI confines native Read to the two snapshots, d
     const {stdout} = await run(cli, args, {...opts, timeout: 15000})
     await rename(join(test, 'sessions'), join(home, 'sessions'))
     return stdout
-  })
+  }, version.trim())
   const result = await kimiWork({dir, prompt, deep: true})
   assert.deepEqual(exposed, ['Read'])
   assert.equal(reply[1].split('\n').map(line => line.replace(/^\d+\t/, '')).join('\n') + '\n', large)
@@ -115,6 +119,17 @@ if (existsSync(cli)) test('Kimi CLI confines native Read to the two snapshots, d
 
 const encode = rows => rows.map(row => JSON.stringify(row)).join('\n') + '\n'
 const answer = encode([{role: 'meta', type: 'system.version', version: '2.8.1'}, {role: 'assistant', content: '已查证'}])
+test('unverified CLI never starts a turn, known but changed runtime never supplies a receipt',async t=>{
+  const dir=await fixture(t)
+  let attempts=0
+  const first=stub(t,async()=>{attempts++;return answer},'2.11.1')
+  await assert.rejects(kimiWork({dir,prompt}),{code:'UNAVAILABLE'})
+  assert.equal(attempts,0)
+  first.mock.restore()
+  stub(t,async()=>{attempts++;return answer},'2.11.0')
+  await assert.rejects(kimiWork({dir,prompt}),{code:'PROTOCOL'})
+  assert.equal(attempts,1)
+})
 const event = data => ({type: 'context.append_loop_event', agentId: 'main', event: data})
 const usage = {type: 'usage.record', usageScope: 'turn', agentId: 'main', model,
   usage: {inputOther: 8, inputCacheRead: 4, inputCacheCreation: 1, output: 6}}

@@ -58,6 +58,12 @@
               <div id="steps"></div>
               <button type="button" id="add">＋ 添加步骤</button>
             </details>
+            <fieldset class="modes">
+              <legend>代码实现方式</legend>
+              <label><input type="radio" name="implementation" value="auto" checked>自动调度</label>
+              <label><input type="radio" name="implementation" value="low">Kimi 短实现</label>
+            </fieldset>
+            <p>短实现适合边界明确的小任务。Kimi 以低推理完成编码和返工，Codex 保持原强度出题和复核。调用上限不变。</p>
             <details id="limits">
               <summary>调用上限与反馈编号</summary>
               <div class="numbers">

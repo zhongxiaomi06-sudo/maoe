@@ -42,8 +42,10 @@ printf '%s' '{"replace":{"src/example.mjs":"src/actual.js"}}' | python3 -IB tool
 
 ## 适配器操作
 
+多个工程单需要一起验收时，按[独立组装与受限恢复](../specs/024-isolated-composition/quickstart.md)操作。只有审核过的最终产物能进入组装。宿主不会向模型发送原件、构建配置或复放结果。
+
 [兴趣卡适配器](../adapters/douyin/acceptance.md)只在匹配项目中生效。主控的 `--plan "$BASE"` 接受标准输入的适配器参数，生成待核准的依赖或素材操作，不执行写入。`--platform "$BASE"`、`--preview "$BASE"` 为独立授权的原生命令。仅观察现有沙箱时使用 `--sandbox-preview "$BASE"`，即使拿到截图也不能将其记为本机候选验收。对已组装的工程单使用 `python3 -IB tools/lab.py engineer "$PROJECT" --platform "$APPROVAL"`。这些命令可能唤醒远端服务，预览在技能过期时还可能向平台 Agent 发同步消息。要求平台零操作时不要调用。没有自动上传、依赖安装、发布和真机代签。
 
-历史平台回执仅用于排查，人工更改回执布尔值不会改变终验资格。当前原生适配器尚不能证明实际交互和真机。即使平台命令成功，缺少可比较的文件清单、同版依据或实际交互时仍无法将工程标成完整交付。当前实现也不提供任意项目的构建脚本执行能力。
+历史平台回执仅用于排查，人工更改回执布尔值不会改变终验资格。026 新增所有者专用的 `--accept-native` 和 `--compose-native`，将同版官方命令和独立真机验收器的证据绑定。详见[受信设备接入及证据格式](../adapters/douyin/acceptance.md#026-整项目同版终验)。缺失受信验收器、可比较的文件清单、同版依据或实际交互时，工程保持未通过。当前实现也不提供任意项目的构建脚本执行能力。
 
 [验证记录与复现方式](../specs/023-project-acceptance/validation.md)

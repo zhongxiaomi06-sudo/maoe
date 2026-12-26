@@ -5,9 +5,10 @@ import {join} from 'node:path'
 import {existsSync} from 'node:fs'
 import {chooseFunding} from './ark-cost.mjs'
 import {codexProject,STUDIO_NATIVE} from './codex-work.mjs'
-import {callKimi,STUDIO_CODE_ORDER,ENGINEERING_INPUT} from './kimi.mjs'
+import {callKimi,STUDIO_CODE_ORDER,ENGINEERING_INPUT,SHORT_IMPLEMENTATION,kimiFailureLabel,kimiJournalLabel} from './kimi.mjs'
 import {kimiWork} from './kimi-work.mjs'
 import {KIMI_HOST_MS} from './kimi-time.mjs'
+import {kimiTurnLabel} from './kimi-terminal.mjs'
 
 export const digest=data=>createHash('sha256').update(data).digest('hex')
 export const save=(path,data)=>writeFile(path,data,{flag:'wx',mode:0o600})
@@ -26,11 +27,14 @@ export function applyLines(snapshot,patch,allowed){
   }
   return source.join('\n')
 }
-export async function delegate({dir,node,role,prompt,images,deep=true,driver,snapshot,allowed,signal:abort,beforeDispatch}) {
+export async function delegate({dir,node,role,prompt,images,deep=true,driver,snapshot,allowed,signal:abort,beforeDispatch,[SHORT_IMPLEMENTATION]:short=false}) {
   insist(/^[a-z][a-z0-9-]{1,39}$/.test(node)&&Object.hasOwn(routes,role),'INVALID_JOB')
   insist(abort===undefined||abort instanceof AbortSignal,'INVALID_JOB')
   insist(!abort?.aborted,'CANCELLED')
   const model=routes[role], head=role==='director',provider=head?'codex-cli':'kimi-code-cli'
+  insist(short===false||short===true&&!head&&/^implement-[1-9]\d?$/.test(node)&&deep===true&&
+    !images&&!snapshot&&!allowed&&prompt.startsWith('IMPLEMENT '),'INVALID_JOB')
+  const effort=short?'low':undefined
   // Native authoring includes system instructions, visual context and reasoning.
   // Reserve separately from planning and critique. Never reset an existing order.
   const maxTokens=head&&/^(?:space|ui|story)-r[1-6]$/.test(node)?40000:24000
@@ -39,7 +43,7 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
   insist(await realpath(dir)===dir&&(await lstat(dir)).uid===process.getuid(),'RUN_PATH')
   const dest=join(dir,node), req=dest+'.request.json', file=dest+'.txt', record=dest+'.receipt.json'
   if(snapshot!==undefined)insist(role==='builder'&&!images&&typeof snapshot==='string'&&Buffer.byteLength(snapshot)<=48*1024,'SOURCE')
-  const key=digest(JSON.stringify({model,prompt,images:images?.map(digest),deep,snapshot,allowed}))
+  const key=digest(JSON.stringify({model,prompt,images:images?.map(digest),deep,snapshot,allowed,effort}))
   if(existsSync(record)){
     const receipt=JSON.parse(await readFile(record,'utf8')),text=await readFile(file,'utf8')
     insist(!abort?.aborted,'CANCELLED')
@@ -48,15 +52,15 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
   }
   insist(!existsSync(req),'CHECK_USAGE')
   insist(!abort?.aborted,'CANCELLED')
-  await save(req,JSON.stringify({node,role,model,provider,deep,key,at:new Date(),pictures:images?.map(digest),maxTokens:head?maxTokens:undefined}))
+  await save(req,JSON.stringify({node,role,model,provider,deep,effort,key,at:new Date(),pictures:images?.map(digest),maxTokens:head?maxTokens:undefined}))
   await save(dest+'.task.md',prompt)
   const deadline=AbortSignal.timeout(head?540_000:KIMI_HOST_MS)
   const signal=abort?AbortSignal.any([abort,deadline]):deadline
   let r
+  const start=Date.now()
   try{
-    const start=Date.now()
     signal.throwIfAborted()
-    const args={model,deep,prompt,images,signal}
+    const args={model,deep,prompt,images,signal,...(short?{[SHORT_IMPLEMENTATION]:true}:{})}
     async function revise(){
       const source=dest+'-context'
       await mkdir(source,{mode:0o700})
@@ -73,7 +77,7 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
     const content=clean(r.text)
     if(allowed)await save(dest+'.patch',content)
     const text=allowed?applyLines(snapshot,content,allowed):content
-    const receipt={node,key,model,actual:r.threadModel||r.responseModel||r.model,hash:digest(text),ms:r.ms??Date.now()-start,input:r.input,output:r.output,
+    const receipt={node,key,model,effort,actual:r.threadModel||r.responseModel||r.model,hash:digest(text),ms:r.ms??Date.now()-start,input:r.input,output:r.output,
       finished:new Date(),harness:r.harness|| (snapshot!==undefined?'kimi-read':'kimi-code'),actions:r.nativeActions||r.tools,pictures:r.imageSha256}
     await save(file,text)
     insist(text&&r.input>0&&r.output>0&&(head?(r.harness==='native-v1'&&r.threadModel===model&&r.rerouted===false):[model,'k3.1-pro'].includes(r.model)),'NO_RECEIPT')
@@ -84,7 +88,11 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
   }catch(e){
     const code=abort?.aborted?'CANCELLED':deadline.aborted?'TIMEOUT':/^[A-Z_]{2,40}$/.test(e?.code)?e.code:'FAILED'
     const observed=e===signal.reason?undefined:e?.observed
-    await save(dest+'.failure.json',JSON.stringify({code,at:new Date(),input:observed?.partialInput??r?.input,output:observed?.partialOutput??r?.output}))
+    const diagnosis=!head&&kimiFailureLabel(e?.stage)?{stage:e.stage,elapsedMs:Math.max(0,Date.now()-start),
+      ...(['PRESENT','ABSENT'].includes(e.journal)?{journal:e.journal}:{}),
+      ...(e.journal==='PRESENT'&&kimiTurnLabel(e.turnFailure)?{turnFailure:e.turnFailure}:{}),
+      ...(e.journal==='PRESENT'&&kimiJournalLabel(e.journalHint)?{journalHint:e.journalHint}:{})}:{}
+    await save(dest+'.failure.json',JSON.stringify({code,at:new Date(),...diagnosis,input:observed?.partialInput??r?.input,output:observed?.partialOutput??r?.output}))
     throw Object.assign(new Error(code),{code})
   }
 }

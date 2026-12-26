@@ -62,6 +62,60 @@ test('registered audit assembles the real bound bytes, never calls native by def
   assert.equal((await inspectRegistered({owner,id},cloud)).status,'blocked')
 })
 
+test('whole-candidate preflight binds version and never runs scripts or grants acceptance',async t=>{
+  const {owner,proof,put}=await fixture(t)
+  const request={owner,id,preflight:true,expected:proof.version}
+  const r=await inspectRegistered(request,cloud)
+  assert.equal(r.status,'inspected')
+  assert.equal(r.code,'OK')
+  assert.deepEqual(r.syntax.counts,{script:3,css:0,other:3})
+  assert.equal(r.canAccept||r.platform||r.build||r.interaction||r.device,false)
+  await assert.rejects(inspectRegistered({...request,platform:true},cloud),{code:'INPUT'})
+  await put('src/main.css','x { color:blue }}')
+  await assert.rejects(inspectRegistered(request,cloud),{code:'STALE'})
+})
+
+test('an unresolved asset blocks the project even with valid syntax and a same-name file',async t=>{
+  const {owner,proof,p,put}=await fixture(t)
+  await put('src/pages/sample/index.tsx','export const src="./not-here/x.png"')
+  const current=await projectProof(p)
+  assert.notEqual(current.version,proof.version)
+  await writeFile(join(owner,'.maoe-independent','intake','projects',id,'project.json'),
+    JSON.stringify({...p,version:current.version}))
+  const result=await inspectRegistered({owner,id,preflight:true,expected:current.version},cloud)
+  assert.equal(result.syntax.code,'OK')
+  assert.equal(result.code,'STRUCTURE')
+  assert.equal(result.status,'blocked')
+  assert.equal(result.canAccept,false)
+  assert.equal(result.structure.code,'ASSET_UNRESOLVED')
+  assert.doesNotMatch(JSON.stringify(result),/not-here|x\.png/)
+})
+
+test('large inert script batches keep adjacent syntax diagnostics and do not execute',async()=>{
+  const {scanSyntax}=await import('./project-tests.mjs')
+  const files=new Map([['library.js',Buffer.from('throw Error("SYNTHETIC");'+'void 0;'.repeat(115000))],
+    ['after.ts',Buffer.from('export const broken = ;')]])
+  const r=await scanSyntax(files)
+  assert.equal(r.code,'SCRIPT_SYNTAX')
+  assert.equal(r.item,2)
+  assert.doesNotMatch(JSON.stringify(r),/SYNTHETIC|library|after/)
+})
+
+test('batch syntax parses inert tests, catches TSX and CSS, refuses empty claims',async()=>{
+  const {scanSyntax}=await import('./project-tests.mjs')
+  const files=new Map([['x.test.mjs',Buffer.from('throw Error("secret")')]])
+  for(let i=0;i<48;i++)files.set(i+'.ts',Buffer.from('export const n:number=0'))
+  assert.equal((await scanSyntax(files)).ok,true)
+  files.set('private/view.tsx',Buffer.from('export default <X>'))
+  const r=await scanSyntax(files)
+  assert.equal(r.code,'SCRIPT_SYNTAX')
+  assert.equal(r.item,50)
+  assert.doesNotMatch(JSON.stringify(r),/private|secret|view/)
+  files.set('main.css',Buffer.from('a { color:red }}'))
+  assert.equal((await scanSyntax(files)).code,'CSS_STRUCTURE')
+  assert.equal((await scanSyntax(new Map([['x.md',Buffer.from('')]]))).ok,false)
+})
+
 test('candidate rejects unexpected additions, altered assets and unregistered overlays',async t=>{
   const {owner,p,proof}=await fixture(t)
   const c=await assemble(p,proof,{'src/extra.js':'export default 1'})

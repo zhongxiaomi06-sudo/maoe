@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto'
 import {mkdir,readdir} from 'node:fs/promises'
 import {basename,dirname,isAbsolute,join,resolve,sep} from 'node:path'
 import {createIntake} from './intake.mjs'
+import {validInclude} from './project-proof.mjs'
 import {directory,registration} from './lab-entry.mjs'
 import {accountContext} from './account-link.mjs'
 import {ensureProjectGit} from './git-policy.mjs'
@@ -36,15 +37,15 @@ async function bindLab(env){
     check(pinned.id===id&&pinned.port===Number(env.MAOE_LAB_PORT)&&pinned.identity===p.identity&&
       Array.isArray(p.references)&&p.references.length===0)
     // Recheck the original intake boundary on disk, before scan() sees a path.
-    check(Array.isArray(p.include)&&p.include.length>0&&p.include.length<=48&&
-      p.include.every(s=>typeof s==='string'&&s.trim()&&s.length<=100&&!s.startsWith('.')&&!/[\\/\x00-\x1f]/.test(s)))
+    check(validInclude(p.include,p))
     check(typeof p.version==='string'&&/^[a-f0-9]{64}$/.test(p.version))
     const {root}=p
-    check(p.id===id&&p.parked===false&&typeof root==='string'&&isAbsolute(root)&&resolve(root)===root&&
+    check(p.id===id&&p.parked===false&&!Object.hasOwn(p,'activationRequired')&&
+      typeof root==='string'&&isAbsolute(root)&&resolve(root)===root&&
       root!==sep&&root!==folder&&!root.startsWith(folder+sep)&&!folder.startsWith(root+sep))
     check(p.identity===await directory(root,false))
     const git=await ensureProjectGit(root)
-    return {root,identity:p.identity,include:p.include,git:git.identity,parents}
+    return {root,identity:p.identity,include:p.include,documentIndex:p.documentIndex,git:git.identity,parents}
   }
 
   const initial=await binding()

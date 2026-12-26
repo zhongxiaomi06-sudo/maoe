@@ -24,23 +24,41 @@ export function lockStore(base){
   return store
 }
 
-async function fileLock(dir,file){
+async function fileLock(dir,file,observe=false){
   await directory(dir)
   const path=join(dir,file)
-  const handle=await open(path,C.O_RDWR|C.O_CREAT|C.O_NOFOLLOW|C.O_NONBLOCK,0o600)
+  const handle=await open(path,(observe?C.O_RDONLY:C.O_RDWR|C.O_CREAT)|C.O_NOFOLLOW|C.O_NONBLOCK,0o600)
   try{
     const s=await handle.stat()
     ensure(s.isFile()&&s.nlink===1&&s.uid===process.getuid()&&(s.mode&0o7777)===0o600&&await realpath(path)===path)
     // flock attaches to the shared open file description. Node retains the
     // same description after the fixed helper exits. No PID or expiry races.
-    const r=spawnSync('/usr/bin/python3',['-IB','-c',take],{
+    const r=spawnSync('/usr/bin/python3',['-IB','-c',observe?take.replace('LOCK_EX','LOCK_SH'):take],{
       cwd:'/',stdio:['ignore','ignore','ignore',handle.fd],timeout:5000,
       env:{PATH:'/usr/bin:/bin',HOME:'/dev/null'}})
     ensure(r.status===0,r.status===73?'BUSY':'LOCK_UNAVAILABLE')
     const current=await lstat(path)
     ensure(current.ino===s.ino&&current.dev===s.dev&&current.nlink===1)
+    if(observe){await handle.close();return 'FREE'}
     return ()=>handle.close()
   }catch(error){await handle.close();throw error}
+}
+
+// A momentary shared probe on existing files only. Never reserves the slot,
+// deletes a legacy directory, or certifies the absence of external writers.
+export async function inspectLocks(root,store,identity){
+  ensure(typeof identity==='string'&&/^\d+-\d+$/.test(identity),'SCOPE')
+  await directory(store)
+  const probe=async(dir,file)=>{
+    try{return await fileLock(dir,file,true)}
+    catch(error){
+      if(error.code==='ENOENT')return 'ABSENT'
+      if(error.code==='BUSY')return 'BUSY'
+      throw error
+    }
+  }
+  return {slot:await probe(root,'.lock-engineering'),
+    project:await probe(join(store,'project-locks'),identity+'.lock')}
 }
 
 export async function projectLock(store,identity){

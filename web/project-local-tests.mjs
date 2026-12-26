@@ -57,7 +57,10 @@ function snapshot(id,files,selection) {
   return {entries,modules:[...modules]}
 }
 
-export async function verifyLocal(input) {
+// Only an in-process host callback may collect anonymous failure positions.
+// Neither input JSON nor the public result gains an evidence/diagnostic field.
+export async function verifyLocal(input,onFailure,bodyLine) {
+  const collect=typeof onFailure==='function'?onFailure:null
   try{
     const {id,files,selection,signal}=input
     signal?.throwIfAborted()
@@ -69,7 +72,10 @@ export async function verifyLocal(input) {
     if(typed){
       const result=await checkTypes(entries,signal)
       signal?.throwIfAborted()
-      if(!result.ok||!result.emitted)return rejected('本机类型检查或编译未通过，请核对获准依赖和类型。')
+      if(!result.ok||!result.emitted){
+        collect?.({kind:'types'})
+        return rejected('本机类型检查或编译未通过，请核对获准依赖和类型。')
+      }
     }
     const dir=await mkdtemp(join(await realpath(tmpdir()),'maoe-module-check-'))
     try{
@@ -77,9 +83,17 @@ export async function verifyLocal(input) {
         signal?.throwIfAborted()
         await writeSource(dir,path,entries[path],{createOnly:true})
       }
-      const result=await runChecks(dir,paths,signal,{classify:true,collectNames:true,targets:modules})
-      if(signal?.aborted||result.hostInterrupted)return interrupted()
+      const result=await runChecks(dir,paths,signal,{classify:true,collectNames:true,targets:modules,anonymous:!!collect,bodyLine})
+      if(signal?.aborted||result.hostInterrupted){
+        collect?.({kind:'environment'})
+        return interrupted()
+      }
       if(!result.ok){
+        if(collect){
+          if(result.classification==='assertion'&&result.failures?.length)
+            collect({kind:'assertion',tests:result.count,failures:result.failures})
+          else collect({kind:result.classification==='evidence'?'evidence':'runtime'})
+        }
         if(result.classification==='evidence')return rejected('未能验证全部目标模块的加载或每项测试的断言。')
         return rejected('本机受限功能测试未通过。')
       }

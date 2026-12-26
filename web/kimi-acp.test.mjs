@@ -9,7 +9,7 @@ import {createServer} from 'node:http'
 import {join} from 'node:path'
 import {PassThrough} from 'node:stream'
 import test from 'node:test'
-import {callKimi} from './kimi.mjs'
+import {callKimi, ENGINEERING_INPUT, SHORT_IMPLEMENTATION, STUDIO_CODE_ORDER} from './kimi.mjs'
 
 const model = 'kimi-code/k3.1-pro', prompt = '只看截图与分镜。'
 const jpeg = Buffer.from('ffd8ffdb004300'+'01'.repeat(64)+'ffc0000b080001000101011100'+
@@ -56,7 +56,7 @@ function stub(t) {
       const attack = state.attack
       if (method === 'initialize') {
         assert.deepEqual(params.clientCapabilities, {})
-        return send({protocolVersion:1,agentInfo:{name:'Kimi Code CLI',version:attack==='cli'?'9':'2.8.1'},
+        return send({protocolVersion:1,agentInfo:{name:'Kimi Code CLI',version:attack==='cli'?'9':attack==='upload'?'2.11.0':'2.8.1'},
           agentCapabilities:{promptCapabilities:{image:attack!=='unsupported'}}})
       }
       if (method === 'session/new') {
@@ -136,6 +136,8 @@ test('never sends image bytes after an unproven version, route or capability', a
     await assert.rejects(callKimi({model,prompt,images:[jpeg]}))
   }
   assert.equal(state.calls,3)
+  state.attack='upload'
+  await assert.rejects(callKimi({model,prompt,images:[jpeg]}),{code:'INLINE_REQUIRED'})
   assert.deepEqual(state.sent,[])
 })
 
@@ -158,11 +160,16 @@ test('rejects omitted, swapped or unverifiable turns without repurchasing or cla
 // Real CLI, synthetic loopback endpoint. Strip the temporary login link and
 // replace the generated profile before the executable can access either one.
 const cli = '/opt/homebrew/bin/kimi'
-if (existsSync(cli)) test('native ACP sends exactly two in-memory stills and no tools to a loopback fixture', async t => {
+async function localEndpoint(t) {
   const calls = []
   const api = createServer(async (req, res) => {
     let body = ''
     for await (const chunk of req) body += chunk
+    if (req.url !== '/v1/chat/completions' || !req.headers['content-type']?.startsWith('application/json')) {
+      calls.push({unexpected:true})
+      res.writeHead(400).end()
+      return
+    }
     calls.push(JSON.parse(body))
     res.writeHead(200, {'Content-Type':'text/event-stream'})
     function send(delta, finish_reason, usage) {
@@ -177,11 +184,7 @@ if (existsSync(cli)) test('native ACP sends exactly two in-memory stills and no 
   })
   await new Promise(resolve => api.listen(0,'127.0.0.1',resolve))
   t.after(() => api.close())
-  const spawn = childProcess.spawn
-  t.mock.method(childProcess, 'execFile', () => { throw Error('no text route') })
-  t.mock.method(childProcess, 'spawn', (file,args,opts) => {
-    assert.equal(file,cli)
-    assert.deepEqual(args,['acp'])
+  function isolate(opts){
     const home = opts.env.KIMI_CODE_HOME
     assert.equal(home,join(opts.cwd,'..','kimi'))
     assert.match(home,/\/maoe-kimi-[a-zA-Z0-9]+\/kimi$/)
@@ -197,13 +200,64 @@ if (existsSync(cli)) test('native ACP sends exactly two in-memory stills and no 
     assert.doesNotMatch(config,/oauth|https:|managed:/)
     assert.match(config,/http:\/\/127\.0\.0\.1:/)
     writeFileSync(path,config)
-    return spawn(file,args,{...opts,timeout:15000,killSignal:'SIGKILL'})
+  }
+  return {calls,isolate}
+}
+
+if (existsSync(cli)) test('native ACP requires inline-only transport, denies upload-capable 2.11 before session creation', async t => {
+  const {calls,isolate}=await localEndpoint(t)
+  const spawn = childProcess.spawn
+  const methods=[]
+  let version
+  t.mock.method(childProcess, 'execFile', () => { throw Error('no text route') })
+  t.mock.method(childProcess, 'spawn', (file,args,opts) => {
+    assert.equal(file,cli)
+    assert.deepEqual(args,['acp'])
+    isolate(opts)
+    const child=spawn(file,args,{...opts,timeout:15000,killSignal:'SIGKILL'})
+    let first=''
+    child.stdout.on('data',chunk=>{
+      if(version!==undefined)return
+      first+=chunk
+      if(first.includes('\n'))version=JSON.parse(first.split('\n')[0]).result?.agentInfo?.version
+    })
+    const write=child.stdin.write.bind(child.stdin)
+    child.stdin.write=(line,...rest)=>{
+      methods.push(JSON.parse(line).method)
+      return write(line,...rest)
+    }
+    return child
   })
   const images = [jpeg,image()]
-  const reply = await callKimi({model,prompt,images})
+  let reply
+  try {reply = await callKimi({model,prompt,images})}
+  catch(e) {
+    assert.equal(version,'2.11.0')
+    assert.equal(e.code,'INLINE_REQUIRED')
+    assert.deepEqual(methods,['initialize'])
+    assert.equal(calls.length,0)
+    return
+  }
+  assert.equal(version,'2.8.1')
   assert.equal(calls.length,1)
   assert.equal(calls[0].tools?.length || 0,0)
   const observed = calls[0].messages.flatMap(m=>m.content).filter(p=>p.type==='image_url')
   assert.deepEqual(observed.map(p=>p.image_url.url),images.map(b=>'data:image/jpeg;base64,'+b.toString('base64')))
   assert.deepEqual(reply,{text:'本地模拟',model:'k3.1-pro',input:10,output:4,imageSha256:images.map(hash)})
+})
+
+if (existsSync(cli)) test('native engineering turn sends one text-only request and records a complete usage receipt',async t=>{
+  const {calls,isolate}=await localEndpoint(t)
+  const exec=childProcess.execFile
+  t.mock.method(childProcess,'execFile',(file,args,opts,cb)=>{
+    assert.equal(file,cli)
+    isolate(opts)
+    return exec(file,args,{...opts,timeout:15000,killSignal:'SIGKILL'},cb)
+  })
+  const result=await callKimi({model,prompt:'IMPLEMENT Synthetic',deep:true,
+    [ENGINEERING_INPUT]:true,[STUDIO_CODE_ORDER]:true,[SHORT_IMPLEMENTATION]:true})
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].unexpected,undefined)
+  assert.equal(calls[0].tools?.length||0,0)
+  assert.deepEqual(result,{text:'本地模拟',model:'k3.1-pro',input:10,output:4})
 })

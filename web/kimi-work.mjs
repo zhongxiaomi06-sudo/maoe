@@ -1,4 +1,4 @@
-// Kimi Code 2.8.1 resolves Read permissions against canonical absolute paths.
+// Audited Kimi Code versions resolve Read permissions against canonical absolute paths.
 // Pin the audited CLI. Snapshot runs expose only Read, project runs expose
 // only their MCP capabilities. Never use an existing project as the CLI cwd.
 import childProcess from 'node:child_process'
@@ -8,10 +8,10 @@ import {tmpdir} from 'node:os'
 import {accountHome} from './account-link.mjs'
 import {isAbsolute, join} from 'node:path'
 import {openProjectTools} from './kimi-project.mjs'
+import {supportedKimiCli} from './kimi-version.mjs'
 import {KIMI_CODE_MS, STUDIO_CODE_ORDER, kimiEdit} from './kimi-time.mjs'
 
 const CLI = '/opt/homebrew/bin/kimi'
-const VERSION = '2.8.1'
 const MODEL = 'kimi-code/k3.1-pro'
 const FILES = ['TASK.md', 'SOURCES.md']
 const AGENT = `---
@@ -216,7 +216,8 @@ async function runKimi(options, projectMode) {
     }
     await writeFile(agent, project?.profile ?? AGENT, {flag: 'wx', mode: 0o600})
     await writeFile(join(home, 'config.toml'), config(work, deep, project), {flag: 'wx', mode: 0o600})
-    if ((await invoke(['-V'], work, home, 7000, signal)).trim() !== VERSION) throw fail('UNAVAILABLE')
+    const version = (await invoke(['-V'], work, home, 7000, signal)).trim()
+    if (!supportedKimiCli(version)) throw fail('UNAVAILABLE')
     // The CLI itself resolves its OAuth login. No token goes into the prompt,
     // config, tool directory or receipts. Cleanup removes the link only.
     await symlink(join(accountHome(), '.kimi-code', 'credentials'), join(home, 'credentials'), 'dir')
@@ -225,7 +226,9 @@ async function runKimi(options, projectMode) {
       '--output-format', 'stream-json', '--prompt=' + prompt], work, home,
       author ? KIMI_CODE_MS : 540_000, signal, project?.maxSteps)
     const messages = jsonLines(stdout)
-    if (messages[0]?.version !== VERSION) throw fail('PROTOCOL')
+    if (messages[0]?.role !== 'meta' || messages[0]?.type !== 'system.version' ||
+        messages[0].version !== version || messages.slice(1).some(m => m?.type === 'system.version'))
+      throw fail('PROTOCOL')
     const last = messages.filter(m => m.role !== 'meta').at(-1)
     if (last?.role !== 'assistant' || last.tool_calls?.length || typeof last.content !== 'string' ||
         !last.content.trim()) throw fail('PROTOCOL')

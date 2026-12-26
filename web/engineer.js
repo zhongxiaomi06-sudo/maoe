@@ -7,7 +7,7 @@ function el(tag,text,cls) {
   return node
 }
 const names = {kimi:'Kimi Code',codex:'Codex'}
-const phases = {types:'类型检查',test:'编写测试',tests:'功能测试',implement:'实现',review:'独立复核',ui:'页面验收',package:'打包',accept:'验收复检'}
+const phases = {types:'类型检查',structure:'工程结构',test:'编写测试',tests:'功能测试',implement:'实现',review:'独立复核',ui:'页面验收',package:'打包',accept:'验收复检'}
 const states = {
   preview:['待你授权','请核对下方外发范围和调用上限。执行只使用本单列出的原订阅。'],
   running:['执行中','将自动更新进展。停止后，已发出的调用仍可能计入订阅。'],
@@ -33,6 +33,7 @@ const issues = {
   NO_CHANGE:'没有产生可交付的改动。', CHANGED:'版本或授权范围已变动，请重新核对并预览。',
   SCOPE:'请核对项目与文件范围。涉及已有文件时，需明确允许发送所选源码。', NOT_LINKED:'请先关联本项目的主控账号。',
   NO_ROUTE:'当前订阅、用量或剩余时间无法满足任务要求。', BUSY:'该项目正在其他窗口运行或受测试保护。请核对记录后再试。',
+  BUDGET:'本单剩余时间或调用次数不足，请核对独立出题与复核额度。',
   REMOTE:'请核对已登记项目的 GitHub 远端。', APPROVAL:'授权摘要已失效，请重新预览。',
   CLOUD_REQUIRED:'请先为本项目关联可验证的 GitHub 仓库。', CLOUD_MISMATCH:'GitHub 仓库已变更，请重新核对。',
   MISSING:'请检查只读文件是否存在。', LIMIT:'本单超出可发送的文件大小或调用上限。',
@@ -86,6 +87,10 @@ function draft() {
       all.some(s => /(^|\/)\.{0,2}(\/|$)|[\\:]/.test(s))) throw Error('请填写目标和互不重复的项目相对路径。')
   if (files.some(s => s.endsWith('.test.mjs'))) throw Error('测试请放入只读清单，不能授权修改。')
   if (document.querySelector('[name="acceptance"]:checked')?.value==='project') input.acceptance='project'
+  if (document.querySelector('[name="implementation"]:checked')?.value==='low') {
+    if (input.subscriptions.codex<2&&!context.some(s=>s.endsWith('.test.mjs'))) throw Error('短实现需要给 Codex 各留一次出题和复核。')
+    input.implementationEffort='low'
+  }
   if ($('local').value.trim()) input.local=paths('local')
   if ($('feedback').value.trim()) input.feedbackId = $('feedback').value.trim()
   if (input.subscriptions.kimi+input.subscriptions.codex < 3 && !context.some(s => s.endsWith('.test.mjs'))) {
@@ -124,6 +129,24 @@ function allowance(order) {
   const repairs = order ? order.maxRepairs : count('repairs')
   const minutes = order ? order.timeoutMs/60000 : count('minutes')
   block.append(el('small','最多返工 '+(repairs ?? '—')+' 次　·　时限 '+(minutes || '—')+' 分钟'))
+  if (order ? order.implementationEffort==='low' : document.querySelector('[name="implementation"]:checked')?.value==='low')
+    block.append(el('small','Kimi 低推理实现 · Codex 独立复核'))
+  if (order?.continuation) block.append(el('small','说明文档已重新核验，沿用原测试与全部计量。续作凭据 '+order.continuation.seal.slice(0,12)))
+  if (order?.reservedRetry?.shortRepair) block.append(el('small','首次实现截断，仅本次恢复使用低推理。'))
+  if (order?.usageIncomplete || order?.status==='check_usage') {
+    const countText = Number.isSafeInteger(order.incompleteCalls) ? order.incompleteCalls+' 次' : '部分'
+    block.append(el('small',countText+'调用的用量待核对。已保留占用，统计只含已知用量。'))
+  }
+  if (order?.reservedRetry?.extraRepair) {
+    const {extraMs,deadline}=order.reservedRetry
+    block.append(el('small','单独授权补 1 次返工 · 限 '+Math.floor(extraMs/1000)+' 秒 · 截止 '+
+      new Date(deadline).toLocaleString('zh-CN',{hour12:false})))
+  }
+  if (order?.reservedRetry?.creditMs) {
+    const {creditMs,originalDeadline,deadline}=order.reservedRetry
+    const time=value=>new Date(value).toLocaleString('zh-CN',{hour12:false})
+    block.append(el('small','等待补时 '+Math.floor(creditMs/1000)+' 秒 · 原截止 '+time(originalDeadline)+' · 本次截止 '+time(deadline)))
+  }
 }
 
 function updateDraft() {
@@ -194,26 +217,36 @@ function render(order) {
   if (order.localReplay) rows.push(['实际模块复放', (order.localReplay.ok?'通过 · ':'未通过 · ')+order.localReplay.report])
   if (order.evidence){
     const result={passed:'通过',not_requested:'未要求',not_applicable:'不适用',unverified:'未验证'}
-    for (const stage of order.evidence.levels) rows.push([stage.id+' '+stage.label,result[stage.status]])
+    const proof=order.nativeAcceptance
+    const native=order.status==='accepted'&&proof?.ok&&proof.candidate===order.evidence.candidate&&
+      proof.build&&proof.interaction&&proof.platform&&proof.device
+    for (const stage of order.evidence.levels) rows.push([stage.id+' '+stage.label,
+      native&&['L3','L4','L5'].includes(stage.id)?'同版原生复检通过（历史）':result[stage.status]])
+    if(native) rows.push(['真机回执',proof.receipt],['已验证动作',String(proof.actions)])
     if(order.evidence.semantic) rows.push(['类型检查',order.evidence.semantic])
-    if(order.evidence.reasons.length) rows.push(['验收范围与缺口',order.evidence.reasons.join('\n')])
+    if(order.evidence.reasons.length) rows.push([native?'原生复检前记录':'验收范围与缺口',order.evidence.reasons.join('\n')])
     if(order.assembled) rows.push(['本机候选目录',order.assembled],['候选摘要',order.evidence.candidate])
   }
   if (order.ui?.steps) rows.push(['页面验收',[order.ui.entry,...order.ui.steps.map(s =>
     [s.action,s.selector,s.value].filter(v => v !== undefined).join(' '))].join('\n')])
   if (order.tests?.length) rows.push(['冻结测试',order.tests.join('\n')])
+  if (order.implementationEffort==='low') rows.push(['实现方式','Kimi 低推理实现与返工，Codex 原强度出题和复核'])
   if (order.feedbackId) rows.push(['反馈编号',order.feedbackId],['已返工',(order.repairs||0)+' 次'])
+  if (order.continuation) rows.push(['原版本证明',order.continuation.previousVersion],
+    ['单次续作凭据',el('code',order.continuation.seal)])
   rows.push(['审批摘要',el('code',approval)])
   $('scope').replaceChildren(el('h3','本单范围'),facts(rows))
   $('progress').replaceChildren()
   if (order.steps?.length) {
     const log = el('ol')
     for (const step of order.steps) {
-      const label = step.id && step.ms === undefined ? status==='check_usage'?'用量待核对':'等待回执' :
+      const label = step.unconfirmed ? '保留占用，用量未知' :
+        step.id && step.ms === undefined ? status==='check_usage'?'用量待核对':'等待回执' :
         step.ok === true ? '通过' : step.ok === false ? '未通过' : '等待结果'
       const item = el('li',(phases[String(step.phase).toLowerCase()] || step.phase)+' · '+(names[step.id] || step.id || '本机')+' · '+label)
       const values = []
       if (step.model) values.push(step.model)
+      if (step.effort==='low') values.push('低推理短实现')
       if (Number.isFinite(step.ms)) values.push((step.ms/1000).toFixed(1)+' 秒')
       if (Number.isFinite(step.input)) values.push('输入 '+step.input+' Token')
       if (Number.isFinite(step.output)) values.push('输出 '+step.output+' Token')

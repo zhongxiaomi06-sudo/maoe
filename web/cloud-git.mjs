@@ -76,6 +76,57 @@ async function remote(root,add){
   check(fetch===canonical(await git('remote','get-url','--push','--all','origin')),'CLOUD_ORIGIN')
   return fetch
 }
+// Controller migrations can compare an already-present origin with a previous
+// binding. No code on this path can initialize Git, attach an origin or claim a pin.
+export async function remoteOrigin(root){
+  await ensureProjectGit(root)
+  return remote(root)
+}
+function checkRepository(repo,user,full){
+  check(repo?.full_name===full&&repo.owner?.id===user.id&&Number.isSafeInteger(repo.id)&&repo.id>0&&
+    repo.archived===false&&!repo.disabled&&repo.permissions?.push===true&&typeof repo.private==='boolean'&&
+    (repo.visibility===undefined||repo.visibility===(repo.private?'private':'public')))
+}
+async function inspectRecorded(p,local,pin,{owner=homedir(),transport}){
+  const {full}=pin
+  check(/^[a-z][a-z0-9_-]{1,60}$/.test(p.id)&&p.id===pin.id&&
+    await directory(p.root,false)===p.identity&&(await ensureProjectGit(p.root)).identity===local.identity&&
+    full===await remote(p.root)&&typeof full==='string'&&typeof pin.private==='boolean')
+  const api=transport??github(owner)
+  const user=await api.who()
+  check(typeof user?.login==='string'&&/^[a-zA-Z0-9-]+$/.test(user.login)&&
+    Number.isSafeInteger(user.id)&&user.id>0&&pin.owner===user.id,'CLOUD_AUTH')
+  check(full.startsWith(user.login+'/'))
+  const repo=await readRemote(()=>api.read(full))
+  checkRepository(repo,user,full)
+  check(repo.id===pin.repository)
+  return {api,repo,full}
+}
+async function probeRecorded(p,local,{api,repo,full}){
+  await readRemote(()=>api.probe(full))
+  check(await directory(p.root,false)===p.identity&&(await ensureProjectGit(p.root)).identity===local.identity&&
+    await remote(p.root)===full)
+  return {full,repository:repo.id,private:repo.private,created:false,verified:true}
+}
+// Read-only verification for a root migration. The caller binds the previous
+// pin to its original root and independently verifies the candidate root.
+export async function verifyRecordedGit(p,local,pin,options={}){
+  const state=await inspectRecorded(p,local,pin,options)
+  check(pin.private===state.repo.private)
+  return probeRecorded(p,local,state)
+}
+// This is an observation, never a grant for admission, execution, or relocation.
+export async function observeVisibility(p,local,pin,options={}){
+  check(p.parked===false&&pin.identity===p.identity&&pin.git===local.identity)
+  const state=await inspectRecorded(p,local,pin,options)
+  check(state.repo.visibility===(state.repo.private?'private':'public'))
+  await probeRecorded(p,local,state)
+  // A change during the reference probe must not authorize the transition.
+  const after=await inspectRecorded(p,local,pin,options)
+  check(after.repo.visibility===state.repo.visibility&&after.repo.private===state.repo.private&&
+    await directory(p.root,false)===p.identity&&await remoteOrigin(p.root)===pin.full)
+  return state.repo.visibility
+}
 function defaultSlug(id){
   const suffix=/\d{6}/.test(id)?createHash('sha256').update(id).digest('hex').slice(0,12):id
   return 'maoe-'+suffix
@@ -129,9 +180,8 @@ export async function cloudProject(p,local,{owner=homedir(),initialize=false,slu
   check(canonical('https://github.com/'+full)===full&&full.startsWith(user.login+'/')&&
     (!slug||full===user.login+'/'+slug))
   const repo=await readRemote(()=>api.read(full))
-  check(repo?.full_name===full&&repo.owner?.id===user.id&&Number.isSafeInteger(repo.id)&&
-    repo.archived===false&&!repo.disabled&&repo.permissions?.push===true&&
-    (!created||repo.private===true&&repo.id===createdId)&&
+  checkRepository(repo,user,full)
+  check((!created||repo.private===true&&repo.id===createdId)&&
     (!pin||pin.repository===repo.id&&pin.private===repo.private))
   const data={id:p.id,identity:p.identity,git:local.identity,owner:user.id,repository:repo.id,full,private:repo.private}
   if(!pin)await claim(dir,path,data)

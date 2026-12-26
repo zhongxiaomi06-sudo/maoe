@@ -109,8 +109,11 @@ def version(p):
     return node(
         """
         import {scan} from './web/intake.mjs'
+        import {validInclude} from './web/project-proof.mjs'
         import {readFileSync} from 'node:fs'
-        const v=await scan(JSON.parse(readFileSync(0)))
+        const profile=JSON.parse(readFileSync(0))
+        if(!validInclude(profile.include,profile)){console.error('SCOPE');process.exit(1)}
+        const v=await scan(profile)
         if(v.skipped.linked || v.skipped.large)process.exit(1)
         console.log(JSON.stringify(v.version))
     """,
@@ -373,13 +376,8 @@ def inspect(key, target):
     check(
         not any(Path(r) == old or old in Path(r).parents for r in master["references"]), "REFERENCE"
     )
-    check(
-        all(
-            isinstance(s, str) and s not in {"", ".", ".."} and "/" not in s
-            for s in master["include"]
-        ),
-        "SCOPE",
-    )
+    # Both roots must pass the host's registration policy before comparing
+    # their proofs, including any already approved, exact adapter image paths.
     new = dict(master, root=str(target), identity=uid)
     check(
         version(master) == master["version"] == local["version"] == version(new),

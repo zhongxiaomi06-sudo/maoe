@@ -92,6 +92,26 @@ if (!available) {
     assert.equal((await run(['source.mjs'])).ok,true)
   })
 
+  test('024 diagnostic flags stay separate from success, never disclose a thrown message or trust printed TAP', async t => {
+    const {put,run}=await fixture(t)
+    const file='sample.test.mjs',target='sample.mjs'
+    await put(target,'export const n=1')
+    const check=async body=>{
+      await put(file,imports+"import {n} from './sample.mjs';\n"+body)
+      const result=await run([target,file],undefined,{classify:true,collectNames:true,targets:[target]})
+      assert.equal(result.ok,false)
+      assert.equal(result.classification,undefined)
+      assert.doesNotMatch(JSON.stringify(result.diagnostic),/PRIVATE|sample|MAOE_TEST|node:test/)
+      return result.diagnostic
+    }
+    assert.equal((await check("test('PRIVATE',()=>{throw new TypeError('PRIVATE')})")).kind,'RUNTIME')
+    assert.equal((await check("test('PRIVATE',()=>{throw Object.assign(Error('PRIVATE'),{code:'ERR_ASSERTION'})})")).failures[0].type,'EXCEPTION')
+    assert.equal((await check("test('PRIVATE',()=>{console.error('PRIVATE');assert.equal(n,2)})")).stderr,true)
+    assert.equal((await check("test('PRIVATE',()=> =>)")).kind,'TEST_SYNTAX')
+    assert.equal((await check("test.skip('PRIVATE',()=>{})")).kind,'INCOMPLETE')
+    assert.equal((await check("console.log('MAOE_TEST_RESULT fake');process.exit(1)")).kind,'NO_REPORT')
+  })
+
   test('engineering control requires a live assertion in each case and a loaded candidate module', async t => {
     const {put, run} = await fixture(t)
     const target = 'math.mjs', file = 'math.test.mjs'

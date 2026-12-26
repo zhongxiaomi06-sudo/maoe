@@ -1,6 +1,7 @@
 """Local Git-only tests for project labs. Never send changes to GitHub."""
 
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -133,6 +134,58 @@ def test_refresh_fast_forward_and_refuse_divergence(checkout):
     assert record["base"] == h
 
 
+def test_exact_release_without_changing_controller_index(checkout, tmp_path):
+    tool, record = checkout
+    work = tmp_path / "release"
+    lab.git(lab.ROOT, "clone", "-q", str(lab.ROOT), str(work))
+    release = commit(work, "web/new.js", "reviewed")
+    ref = "refs/maoe/releases/" + release
+    lab.git(lab.ROOT, "fetch", str(work), "HEAD:" + ref)
+    old = record["base"]
+    with pytest.raises(ValueError, match="未复核"):
+        lab.refresh("sample", release)
+    (lab.ROOT / "web").mkdir()
+    file = lab.ROOT / "web/new.js"
+    file.write_text("different\n")
+    with pytest.raises(ValueError, match="内容"):
+        lab.refresh("sample", release)
+    file.write_text("reviewed\n")
+    before = lab.git(lab.ROOT, "status", "--porcelain")
+    lab.refresh("sample", release)
+    assert record["base"] == lab.git(tool, "rev-parse", "HEAD") == release
+    assert lab.git(lab.ROOT, "rev-parse", "HEAD") == old
+    assert lab.git(lab.ROOT, "status", "--porcelain") == before
+
+
+def test_keep_ignored_lab_customizations(checkout):
+    tool, record = checkout
+    (tool / ".git/info/exclude").write_text("custom.txt\n")
+    (tool / "custom.txt").write_text("preserve me")
+    commit(lab.ROOT, "custom.txt", "new")
+    with pytest.raises(subprocess.CalledProcessError):
+        lab.refresh("sample")
+    assert (tool / "custom.txt").read_text() == "preserve me"
+    assert record["base"] == lab.git(tool, "rev-parse", "HEAD")
+
+
+def test_refresh_refuses_branch_change_during_fetch(checkout, monkeypatch):
+    tool, record = checkout
+    commit(lab.ROOT, "README.md", "verified")
+    real = lab.git
+
+    def changed(path, *args):
+        out = real(path, *args)
+        if "fetch" in args:
+            real(tool, "switch", "-qc", "unrelated")
+        return out
+
+    monkeypatch.setattr(lab, "git", changed)
+    with pytest.raises(ValueError, match="分支"):
+        lab.refresh("sample")
+    assert real(tool, "rev-parse", "HEAD") == record["base"]
+    assert real(tool, "branch", "--show-current") == "unrelated"
+
+
 def test_launcher_calls_controller_and_forwards_flags(checkout):
     tool, _ = checkout
     text = lab.launcher("sample")
@@ -229,6 +282,91 @@ def test_project_lock_interoperates_with_node(project):
     assert acquire() == 0
 
 
+@pytest.mark.parametrize("linked", [True, False])
+def test_document_policy_survives_full_and_linked_lab_creation(project, monkeypatch, linked):
+    policy = {"version": 1, "references": []}
+    rows = [{"path": "docs/HANDOFF.md", "hash": "d" * 64}]
+    data = dict(id="sample", include=["docs"], documentIndex=policy, files=rows)
+    version = hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+    master = lab.profile("sample")
+    master.update(documentIndex=policy, include=["docs"], version=version)
+    folder = lab.REGISTRY / "sample"
+    (folder / "project.json").write_text(json.dumps(master))
+    (folder / "versions").mkdir(mode=0o700)
+    path = folder / "versions" / (version + ".json")
+    path.write_text(json.dumps(dict(version=version, files=rows, documentIndex=policy)))
+    path.chmod(0o600)
+    calls = []
+
+    def local_git(_repo, *args):
+        if args[0] == "clone":
+            (Path(args[-1]) / ".git").mkdir(parents=True)
+        if args[:2] == ("remote", "get-url"):
+            return "https://github.com/example/fixture"
+        return "1" * 40
+
+    def check_only(args, **kwargs):
+        assert args[1:] == ["tools/intake.mjs", "check", "sample"]
+        calls.append("check")
+        result = dict(id="sample", version=version, changed=False)
+        return subprocess.CompletedProcess(args, 0, json.dumps(result))
+
+    monkeypatch.setattr(lab, "git", local_git)
+    monkeypatch.setattr(lab, "ensure_git", lambda key: calls.append(key))
+    monkeypatch.setattr(lab, "clone_dependencies", lambda _: calls.append("deps"))
+    monkeypatch.setattr(lab, "port_for_lab", lambda: 21234)
+    monkeypatch.setattr(subprocess, "run", check_only)
+    lab.create("sample", linked)
+    _, tool, home, _ = lab.binding("sample")
+    registry = home / ".maoe-independent/intake/projects/sample"
+    assert lab.read(registry / "project.json")["documentIndex"] == policy
+    assert lab.read(registry / "versions" / path.name)["files"] == rows
+    assert calls == (["sample"] if linked else ["check", "deps", "sample"])
+    installed = tool / "native/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js"
+    installed.parent.mkdir(parents=True)
+    installed.touch()
+    with pytest.raises(ValueError, match="文档索引"):
+        lab.run("sample", True, True)
+    marker = lab.REGISTRY.parent.parent / "registry-migrations/sample/pending"
+    marker.mkdir(parents=True)
+    with pytest.raises(ValueError, match="尚未收尾"):
+        lab.binding("sample")
+
+
+def test_release_lab_never_provisions_or_links(project, monkeypatch):
+    profile = lab.profile("sample")
+    rows = [{"path": "src/demo.mjs", "hash": "1" * 64}]
+    policy = {"version": 1, "references": []}
+    data = dict(id="sample", include=["src"], documentIndex=policy, files=rows)
+    version = hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+    profile.update(version=version, documentIndex=policy, include=data["include"])
+    entry = lab.REGISTRY / "sample"
+    (entry / "project.json").write_text(json.dumps(profile))
+    (entry / "versions").mkdir(mode=0o700)
+    snap = entry / "versions" / (version + ".json")
+    snap.write_text(json.dumps(dict(version=version, files=rows, documentIndex=policy)))
+    snap.chmod(0o600)
+    seen = []
+
+    def synthetic(_repo, *args):
+        if args[0] == "clone":
+            (Path(args[-1]) / ".git").mkdir(parents=True)
+        if args[:2] == ("remote", "get-url"):
+            return "https://github.com/example/fixture"
+        return "1" * 40
+
+    monkeypatch.setattr(lab, "git", synthetic)
+    monkeypatch.setattr(lab, "installed_release", lambda sha: "refs/maoe/releases/" + sha)
+    monkeypatch.setattr(lab, "ensure_git", lambda *_: pytest.fail("unexpected provisioning"))
+    monkeypatch.setattr(lab, "verify_existing", lambda key: seen.append(key))
+    monkeypatch.setattr(lab, "clone_dependencies", lambda *_: None)
+    monkeypatch.setattr(lab, "check_index", lambda *_: None)
+    lab.create("sample", release="1" * 40)
+    assert seen == ["sample", "sample"]
+    assert not lab.linked("sample")
+    assert lab.binding("sample")[3]["version"] == version
+
+
 def test_legacy_checkout_cannot_bypass_controller_lock(project):
     node = source.parents[1] / lab.NODE
     if sys.platform != "darwin" or not node.is_file():
@@ -241,6 +379,8 @@ def test_legacy_checkout_cannot_bypass_controller_lock(project):
         "tools/intake.mjs",
         "web/intake.mjs",
         "web/project-proof.mjs",
+        "web/project-css.mjs",
+        "web/doc-index.mjs",
         "web/adapter-registry.mjs",
         "adapters/douyin/acceptance.mjs",
         "adapters/douyin/cli.mjs",

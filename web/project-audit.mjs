@@ -42,11 +42,11 @@ export async function inspectDelivery({owner,profile,candidate,signal}){
   }finally{await rm(stage,{recursive:true,force:true})}
 }
 
-export async function inspectRegistered({owner,id,platform=false,preview=false,sandboxOnly=false,expected,signal,selection,proposal,evidence},remote=cloudProject){
+export async function inspectRegistered({owner,id,platform=false,preview=false,sandboxOnly=false,preflight=false,expected,signal,selection,proposal,evidence},remote=cloudProject){
   check(typeof id==='string'&&/^[a-z][a-z0-9_-]{1,60}$/.test(id)&&id!=='maoe'&&
     typeof platform==='boolean'&&typeof preview==='boolean'&&(!preview||platform)&&
     typeof sandboxOnly==='boolean'&&(!sandboxOnly||preview),'INPUT')
-  check(Number(platform)+Number(selection!==undefined)+Number(proposal!==undefined)+Number(evidence!==undefined)<=1,'INPUT')
+  check(typeof preflight==='boolean'&&Number(preflight)+Number(platform)+Number(selection!==undefined)+Number(proposal!==undefined)+Number(evidence!==undefined)<=1,'INPUT')
   const base=join(owner,'.maoe-independent'),store=join(base,'intake')
   const projects=join(store,'projects'),entry=join(projects,id)
   const profile=async()=>{
@@ -89,8 +89,20 @@ export async function inspectRegistered({owner,id,platform=false,preview=false,s
     const root=join(stage,'project')
     await materialize(root,candidate)
     const result=await inspectCandidate(p,proof,candidate)
-    const local=proof.files.filter(f=>!policy(id,f.path).external).length
+    const local=proof.files.filter(f=>!policy(id,f.path,p).external).length
     const aligned=p.version===proof.version
+    if(preflight){
+      check(expected===proof.version&&aligned,'STALE')
+      const {scanSyntax}=await import('./project-tests.mjs')
+      const syntax=await scanSyntax(candidate.files,signal)
+      await verifyTree(root,candidate)
+      await guard()
+      const ready=syntax.ok&&!result.partial&&result.structure?.ok!==false
+      const code=result.partial?'INCOMPLETE':!syntax.ok?syntax.code:
+        result.structure?.ok===false?'STRUCTURE':'OK'
+      return {...result,status:ready?'inspected':'blocked',code,syntax,registeredVersionMatches:aligned,
+        canAccept:false,build:false,interaction:false,platform:false,device:false}
+    }
     let native=null,localTests=null
     if(selection!==undefined){
       const {verifyLocal}=await import('./project-local-tests.mjs')

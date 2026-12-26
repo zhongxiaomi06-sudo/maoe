@@ -4,18 +4,19 @@ import {createHash} from 'node:crypto'
 import {mkdir,writeFile,lstat,readdir,realpath,open} from 'node:fs/promises'
 import {constants as C} from 'node:fs'
 import {dirname,join} from 'node:path'
-import {readBound} from './project-proof.mjs'
+import {inProofScope,readBound} from './project-proof.mjs'
 import {directory} from './lab-entry.mjs'
 import {clean,allowed} from './project-files.mjs'
 import {adapterFor} from './adapter-registry.mjs'
 import {policy} from './engineering-policy.mjs'
+import {documentRoot,indexedDocument} from './doc-index.mjs'
 
 const hash=data=>createHash('sha256').update(data).digest('hex')
 const requireOk=(ok,code='CHANGED')=>{if(!ok)throw Object.assign(Error(code),{code})}
 export const incomplete=proof=>Object.values(proof.skipped).some(n=>n!==0)
 
 export async function assemble(profile,proof,overlay={},signal,references={}){
-  const files=new Map(),names=new Map()
+  const files=new Map(),names=new Map(),documents=new Map()
   const add=(path,data)=>{
     requireOk(path.split('/').every(part=>part&&!part.startsWith('.')&&!/[\\\0]/.test(part)),'SCOPE')
     // Prevent case and Unicode aliases even when testing on a case-sensitive host.
@@ -31,17 +32,46 @@ export async function assemble(profile,proof,overlay={},signal,references={}){
   }
   for(const {path,hash} of proof.files){
     signal?.throwIfAborted()
-    requireOk(profile.include.includes(path.split('/')[0]),'SCOPE')
-    add(path,await readBound(profile.root,path,hash,profile.identity,profile.id))
+    requireOk(inProofScope(profile,path),'SCOPE')
+    if(indexedDocument(profile,path)){
+      requireOk(!documents.has(path),'SCOPE')
+      documents.set(path,hash)
+      continue
+    }
+    requireOk(!documentRoot(profile,path),'SCOPE')
+    add(path,await readBound(profile.root,path,hash,profile.identity,profile.id,profile))
   }
   for(const [path,text] of Object.entries(references)){
-    requireOk(profile.include.includes(path.split('/')[0])&&policy(profile.id,path).external&&clean(text),'SCOPE')
+    requireOk(profile.include.includes(path.split('/')[0])&&policy(profile.id,path,profile).external&&clean(text),'SCOPE')
+    // Omitting a read-only input from the delivery must not hide a changed
+    // checkpoint or let an absent file masquerade as approved context.
+    if(indexedDocument(profile,path)){
+      requireOk(documents.has(path),'SCOPE')
+      requireOk(documents.get(path)===hash(text))
+      continue
+    }
     if(files.has(path))requireOk(files.get(path).equals(Buffer.from(text)))
     else add(path,Buffer.from(text))
   }
   for(const [path,text] of Object.entries(overlay)){
-    requireOk(profile.include.includes(path.split('/')[0])&&policy(profile.id,path).writable&&clean(text),'SCOPE')
+    requireOk(profile.include.includes(path.split('/')[0])&&policy(profile.id,path,profile).writable&&clean(text),'SCOPE')
     add(path,Buffer.from(text))
+  }
+  return finalizeCandidate(profile,proof,files,signal)
+}
+
+// A bound image may have lost its last importer after an overlay or a block
+// replacement. Narrow the existing map only, never resolve additional paths.
+export async function finalizeCandidate(profile,proof,files,signal){
+  const selector=adapterFor(profile.id)?.importedImages
+  if(selector){
+    const stale=new Set(profile.include.filter(path=>files.has(path)&&selector.target(path)))
+    for(const [path,bytes] of files){
+      if(!stale.size)break
+      signal?.throwIfAborted()
+      if(selector.source(path))for(const ref of await selector.select(path,bytes))stale.delete(ref)
+    }
+    for(const path of stale)files.delete(path)
   }
   const manifest=[...files.keys()].sort().map(path=>({path,hash:hash(files.get(path))}))
   const version=hash(JSON.stringify({base:proof.version,manifest}))
@@ -101,7 +131,11 @@ export async function inspectCandidate(profile,proof,candidate){
   const partial=incomplete(proof)
   const platform=service?await service.inspect({files:candidate.files}):null
   return {base:proof.version,candidate:candidate.version,count:total,partial,
-    adapter:service?.id??null,structure:platform?{ok:platform.ok===true,report:platform.report}:null}
+    adapter:service?.id??null,structure:platform?{ok:platform.ok===true,report:platform.report,
+      ...(platform.ok===true&&[platform.assets,platform.external,platform.mapped].every(Number.isSafeInteger)
+        ?{assets:{local:platform.assets,external:platform.external,mapped:platform.mapped}}:{}),
+      ...(platform.ok!==true&&typeof platform.code==='string'&&/^[A-Z_]{2,42}$/.test(platform.code)
+        ?{code:platform.code}:{})}:null}
 }
 
 // Recognize only self-contained, explicitly tested modules and single-page

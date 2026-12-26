@@ -7,6 +7,8 @@ import {accountHome} from './account-link.mjs'
 import {join} from 'node:path'
 import {reviewer, reviewImages, verifyVisual, visualInput} from './kimi-acp.mjs'
 import {KIMI_CODE_MS, STUDIO_CODE_ORDER} from './kimi-time.mjs'
+import {failedTurn,isTruncated} from './kimi-terminal.mjs'
+import {supportedKimiCli} from './kimi-version.mjs'
 
 const CLI = '/opt/homebrew/bin/kimi'
 const MODEL = 'kimi-code/k3.1-pro'
@@ -17,6 +19,7 @@ const VIA = 'Kimi Code CLI · OAuth'
 export const STUDIO_TEST_ORDER = Symbol('Studio independent Kimi test author')
 export {STUDIO_CODE_ORDER}
 export const ENGINEERING_INPUT = Symbol('bounded engineering prompt')
+export const SHORT_IMPLEMENTATION = Symbol('single truncated engineering repair')
 export const STUDIO_TEST_LIMIT = Object.freeze({tokens:6144, chars:10000})
 const AGENT = `---
 name: maoe-reviewer
@@ -27,7 +30,7 @@ subagents: []
 你是独立审阅人。只处理本次提供的文本，返回最终答复。禁止工具调用、执行命令和访问外部资料。
 `
 // No global config, MCP servers, hooks, extra agents, custom endpoints or keys.
-const config = (deep, visual, testOrder) => `default_model = "kimi-code/k3.1-pro"
+const config = (deep, visual, testOrder, short) => `default_model = "kimi-code/k3.1-pro"
 [providers."managed:kimi-code"]
 type = "kimi"
 base_url = "https://api.kimi.com/coding/v1"
@@ -39,12 +42,60 @@ model = "k3.1-pro"
 max_context_size = ${deep ? 65536 : 32768}
 capabilities = [${visual ? '"image_in", ' : ''}"thinking", "always_thinking", "tool_use"]
 support_efforts = ["low", "high", "max"]
-default_effort = "${deep ? 'high' : 'low'}"
+default_effort = "${deep && !short ? 'high' : 'low'}"
 max_output_size = ${deep ? 16384 : testOrder ? STUDIO_TEST_LIMIT.tokens : 2048}
 `
 
-function fail(code) {
-  return Object.assign(new Error('Kimi Code 调用未完成'), {code})
+// Only closed categories cross the disposable process boundary. In particular
+// an exit without an observed meter is not evidence of a free invocation.
+const reasons=Object.freeze({
+  START:'本机 CLI 未能启动',EXIT:'CLI 非正常退出',SIGNAL:'CLI 被信号终止',
+  REMOTE:'CLI 报告上游服务异常',PROFILE:'临时工作目录或配置准备失败',
+  CLEANUP:'临时目录清理失败',STREAM:'回复格式检查失败',RECEIPT:'回执检查失败',
+  TIMEOUT:'本机 CLI 达到时限',CANCELLED:'宿主取消了 CLI',BUFFER:'本机输出缓冲达到上限'
+})
+export const kimiFailureLabel=stage=>typeof stage==='string'&&Object.hasOwn(reasons,stage)?reasons[stage]:undefined
+const observations=Object.freeze({
+  OPEN:'未观察到步骤或回合结束',STEP_END:'观察到步骤结束，未见回合结束',
+  RETRY:'观察到重试事件',TOOL:'观察到工具请求标志',TRUNCATED:'观察到输出截断标志',
+  FAILED:'回合标记失败',OTHER_END:'回合结束原因无法确认',COMPLETED:'回合标记完成，交付未核验'
+})
+export const kimiJournalLabel=key=>typeof key==='string'&&Object.hasOwn(observations,key)?observations[key]:undefined
+// Never infer a provider error, a charge or a successful result from these
+// hints. Only examine typed events already loaded for the current run's meter.
+function journalHint(wire){
+  let step=false,ended,retry=false,tool=false,truncated=false
+  if(!wire.length)return
+  for(const row of wire){
+    if(!row||typeof row!=='object'||row.agentId&&row.agentId!=='main')return
+    if(row.type==='turn.ended'){
+      if(ended)return
+      ended=row.reason==='completed'?'COMPLETED':row.reason==='failed'?'FAILED':'OTHER_END'
+    }
+    if(row.type==='turn.step.retrying')retry=true
+    if(row.type!=='context.append_loop_event')continue
+    const event=row.event
+    if(event?.type==='step.retrying')retry=true
+    if(event?.type==='step.end'){
+      step=true
+      if(event.rawFinishReason==='tool_calls')tool=true
+      if(isTruncated(event))truncated=true
+    }
+  }
+  return truncated?'TRUNCATED':tool?'TOOL':ended??(retry?'RETRY':step?'STEP_END':'OPEN')
+}
+function fail(code,stage) {
+  return Object.assign(new Error('Kimi Code 调用未完成'), {code,...(kimiFailureLabel(stage)?{stage}:{})})
+}
+
+function stageOf(error,stderr,aborted){
+  if(aborted||error.name==='AbortError')return 'CANCELLED'
+  if(error.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER')return 'BUFFER'
+  if(error.killed&&error.signal==='SIGKILL')return 'TIMEOUT'
+  if(['ENOENT','EACCES','ENOEXEC','E2BIG','EMFILE','ENFILE'].includes(error.code))return 'START'
+  if(error.signal||error.killed)return 'SIGNAL'
+  if(/\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?)\s*[:=]?\s*5\d\d\b/i.test(stderr))return 'REMOTE'
+  return 'EXIT'
 }
 
 function errorCode(error, stderr) {
@@ -66,13 +117,16 @@ function environment(cwd, home) {
   }
 }
 
-function run(args, cwd, home, timeout, signal) {
+function run(args, cwd, home, timeout, signal, oneShot=false) {
   if (signal?.aborted) throw fail('TIMEOUT')
   const env = environment(cwd, home)
+  // No hot reload in a single-use, tool-free engineering session. A failed
+  // filesystem watcher must not take down the CLI while waiting for an answer.
+  if(oneShot)env.KIMI_CODE_WATCH='0'
   return new Promise((resolve, reject) => {
     const options = {cwd, env, signal, timeout, killSignal: 'SIGKILL', maxBuffer: 128 * 1024}
     childProcess.execFile(CLI, args, options, (error, stdout, stderr) => {
-      if (error) reject(fail(errorCode(error, stderr)))
+      if (error) reject(fail(errorCode(error, stderr),stageOf(error,stderr,signal?.aborted)))
       else resolve(stdout)
     }).stdin?.end()
   })
@@ -85,9 +139,9 @@ async function isolated(fn) {
     return await fn(dir)
   } catch (err) {
     if (err?.message === 'Kimi Code 调用未完成') throw err
-    throw fail('UNAVAILABLE')
+    throw fail('UNAVAILABLE','PROFILE')
   } finally {
-    if (dir) await rm(dir, {recursive: true, force: true}).catch(() => { throw fail('UNAVAILABLE') })
+    if (dir) await rm(dir, {recursive: true, force: true}).catch(() => { throw fail('UNAVAILABLE','CLEANUP') })
   }
 }
 
@@ -95,6 +149,9 @@ export async function probeKimi() {
   // Plain provider list prints provider labels and the default model. The
   // --json form may include credentials and must never be used here.
   const ready = await isolated(async dir => {
+    // Check only the executable in a disposable HOME before probing provider
+    // configuration. Neither local probe proves subscription balance.
+    if (!supportedKimiCli((await run(['-V'], dir, dir, 7000)).trim())) return false
     const info = await run(['provider', 'list'], dir, login(), 7000)
     return /^managed:kimi-code +type=kimi +models=[1-9]\d* +source=oauth\r?$/m.test(info) &&
       /^Default model: kimi-code\/k3\.1-pro\r?$/m.test(info)
@@ -144,10 +201,18 @@ function meter(wire) {
   return {input:input || null, output:count(u.output) || null}
 }
 
-async function receipt(home, visual, testOrder = false, author=false) {
+async function receipt(home, visual, testOrder = false, author=false, short=false) {
   const wire = await journal(home, visual?.sessionId, author)
+  const single=author&&!visual
+  if(short){
+    const profiles=wire.filter(r=>r?.type==='profile.bind')
+    if(profiles.length!==1||profiles[0].thinkingEffort!=='low'||
+      wire.some(r=>r?.type==='config.update'&&[r.thinkingEffort,r.thinkingLevel].some(v=>v!=null&&v!=='low')))throw fail('PROTOCOL')
+  }
+  let end
   let model = null
   for (const item of wire) {
+    if(single&&item?.agentId&&item.agentId!=='main')throw fail('PROTOCOL')
     if (testOrder) {
       if (item?.type === 'turn.step.retrying' || item?.event?.type === 'step.retrying') throw fail('NETWORK')
       if (['tool.call', 'tool.result'].includes(item?.event?.type) ||
@@ -161,32 +226,52 @@ async function receipt(home, visual, testOrder = false, author=false) {
       throw fail('TOOL_DENIED')
     }
     if (item?.type === 'turn.ended') {
+      if(single&&(end||item.error!=null))throw fail('PROTOCOL')
+      end=item
       if (item.reason !== 'completed') throw fail('PROTOCOL')
       const id = item.replyModel?.model
       if (id && id !== 'k3.1-pro' && id !== MODEL) throw fail('PROTOCOL')
       model = id || null
     }
     if (item?.type === 'context.append_loop_event' && item.event?.type === 'step.end' &&
-        ['length', 'max_tokens'].includes(item.event.rawFinishReason)) throw fail('LIMIT')
+        isTruncated(item.event)) throw fail('LIMIT')
   }
-  return {model, ...meter(wire), ...(visual ? verifyVisual(wire, visual) : {})}
+  const usage=meter(wire)
+  if(single){
+    const turn=wire.find(r=>r?.type==='usage.record'&&r.usageScope==='turn'&&r.agentId==='main')
+    if(turn?.turnId!=null&&end?.turnId!=null&&turn.turnId!==end.turnId)throw fail('PROTOCOL')
+    if(!model||!usage.input||!usage.output)throw fail('NO_RECEIPT')
+  }
+  return {model, ...usage, ...(visual ? verifyVisual(wire, visual) : {})}
 }
 
 async function observeFailure(error, home, sessionId, author=false) {
   try {
-    const {input, output} = meter(await journal(home, sessionId, author))
+    const wire=await journal(home, sessionId, author)
+    if(author&&!sessionId){
+      error.journal=wire.length?'PRESENT':'ABSENT'
+      const hint=journalHint(wire)
+      if(hint)error.journalHint=hint
+      const failure=failedTurn(wire)
+      if(failure)error.turnFailure=failure
+    }
+    const {input, output} = meter(wire)
     if (input || output) error.observed = sessionId ? {partialInput:input, partialOutput:output} : {
       ...(input ? {partialInput:input} : {}), ...(output ? {partialOutput:output} : {}),
     }
   } catch { /* A missing or ambiguous meter is unknown, never zero. */ }
 }
 
-function textAnswer(stdout, limit, testOrder) {
-  let text
+function textAnswer(stdout, limit, testOrder, author) {
+  let text, version
   for (const item of jsonLines(stdout)) {
     if (item?.role === 'tool' || item?.tool_calls?.length || item?.function_call) throw fail('TOOL_DENIED')
-    if (testOrder && ['length', 'max_tokens'].includes(item?.finish_reason)) throw fail('LIMIT')
+    if ((testOrder||author) && ['length','max_tokens','truncated'].includes(item?.finish_reason)) throw fail('LIMIT')
     if (item?.role === 'meta') {
+      if (item.type === 'system.version') {
+        if (version || !supportedKimiCli(item.version)) throw fail('PROTOCOL')
+        version = item.version
+      }
       if (item.type === 'turn.step.retrying') throw fail('NETWORK')
       continue
     }
@@ -199,8 +284,10 @@ function textAnswer(stdout, limit, testOrder) {
   return text
 }
 
-export async function callKimi({prompt, model, signal, deep = false, images, [STUDIO_TEST_ORDER]:testOrder, [STUDIO_CODE_ORDER]:codeOrder, [ENGINEERING_INPUT]:engineering}) {
+export async function callKimi({prompt, model, signal, deep = false, images, [STUDIO_TEST_ORDER]:testOrder, [STUDIO_CODE_ORDER]:codeOrder, [ENGINEERING_INPUT]:engineering, [SHORT_IMPLEMENTATION]:short=false}) {
   const author=codeOrder===true
+  if(short!==false&&!(short===true&&author&&engineering===true&&deep===true&&images===undefined&&
+      typeof prompt==='string'&&prompt.startsWith('IMPLEMENT ')))throw fail('TOOL_DENIED')
   if(author&&(!deep||testOrder!==undefined))throw fail('TOOL_DENIED')
   if (model !== MODEL) throw fail('UNAVAILABLE')
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.includes('\0')) throw fail('PROTOCOL')
@@ -222,7 +309,7 @@ export async function callKimi({prompt, model, signal, deep = false, images, [ST
       await mkdir(join(home, 'agents'))
       await writeFile(join(home, 'agents','agent.md'), reviewer)
     } else await writeFile(agent, AGENT)
-    await writeFile(join(home, 'config.toml'), config(deep, visual, testOrder))
+    await writeFile(join(home, 'config.toml'), config(deep, visual, testOrder, short))
     // Only the official CLI opens and refreshes its own login. No credential
     // content is read or copied by MAOE. rm removes this link, not its target.
     await symlink(join(login(), 'credentials'), join(home, 'credentials'), 'dir')
@@ -240,15 +327,20 @@ export async function callKimi({prompt, model, signal, deep = false, images, [ST
         throw err
       }
     }
+    let stage='START'
     try {
       const stdout = await run(['--skills-dir', skills, '--agent-file', agent, '--model', MODEL,
         '--output-format', 'stream-json', '--prompt=' + prompt], work, home,
-        timeout, signal)
-      const text = textAnswer(stdout, deep ? 20_000 : testOrder ? STUDIO_TEST_LIMIT.chars : 4500, testOrder)
-      return {text, ...await receipt(home, null, testOrder, author)}
+        timeout, signal, author&&engineering===true)
+      stage='STREAM'
+      const text = textAnswer(stdout, deep ? 20_000 : testOrder ? STUDIO_TEST_LIMIT.chars : 4500, testOrder,author)
+      stage='RECEIPT'
+      return {text, ...await receipt(home, null, testOrder, author,short)}
     } catch (err) {
-      if (testOrder||author) await observeFailure(err, home,undefined,author)
-      throw err
+      const safe=err?.message==='Kimi Code 调用未完成'?err:fail('UNAVAILABLE',stage)
+      safe.stage??=stage
+      if (testOrder||author) await observeFailure(safe, home,undefined,author)
+      throw safe
     }
   })
 }

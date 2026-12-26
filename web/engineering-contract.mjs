@@ -1,9 +1,10 @@
 // Host side only. Paths come from the validated project registration and
 // a frozen, owner-approved list. The model cannot request more context.
 import {dirname,join} from 'node:path'
+import {lstat} from 'node:fs/promises'
 import {directory,registration} from './lab-entry.mjs'
 import {clean,selectedSource} from './project-files.mjs'
-import {gitBaseline} from './git-policy.mjs'
+import {gitBaseline,gitBoundary} from './git-policy.mjs'
 import {createIntake} from './intake.mjs'
 import {cloudProject} from './cloud-git.mjs'
 import {validateUI} from './engineering-ui.mjs'
@@ -24,7 +25,9 @@ export const fingerprint=files=>Object.fromEntries(Object.keys(files).sort().map
 
 function specOf(input,p){
   check(plain(input)&&input.project===p.id&&Object.keys(input).every(k=>
-    ['project','sourceMode','goal','files','context','subscriptions','timeoutMs','maxRepairs','ui','feedbackId','acceptance','local'].includes(k)))
+    ['project','sourceMode','goal','files','context','subscriptions','timeoutMs','maxRepairs','ui','feedbackId','acceptance','local','implementationEffort'].includes(k)))
+  const implementationEffort=Object.hasOwn(input,'implementationEffort')?input.implementationEffort:undefined
+  check(implementationEffort===undefined||implementationEffort==='low')
   const {goal,files,context=[],local=[],acceptance='patch',subscriptions,timeoutMs,maxRepairs,sourceMode='contract',ui,feedbackId}=input
   check(field(goal,3000)&&(!feedbackId?feedbackId===undefined:uuid.test(feedbackId)))
   check(['contract','scoped'].includes(sourceMode)&&Array.isArray(files)&&files.length&&Array.isArray(context))
@@ -37,11 +40,12 @@ function specOf(input,p){
   const paths=[...files,...context]
   check(paths.length+local.length<=caps.paths&&[...paths,...local].every(f=>
     typeof f==='string'&&f.length<=400&&f.normalize()===f&&p.include.includes(f.split('/')[0])))
-  check(files.every(f=>policy(p.id,f).writable)&&context.every(f=>policy(p.id,f).external))
+  check(files.every(f=>policy(p.id,f,p).writable)&&context.every(f=>policy(p.id,f,p).external))
   // Local evidence must also match the verified index exactly, never a free path.
   check(local.every(f=>f.split('/').every(part=>part&&!part.startsWith('.')&&!part.includes('\\'))))
   check(Buffer.byteLength(JSON.stringify(input))<=30000&&Buffer.byteLength(JSON.stringify([goal,files,ui]))<=16500)
   const tests=context.filter(testPath)
+  if(implementationEffort)insist(subscriptions.codex>=(tests.length?1:2),'BUDGET')
   if(!tests.length){
     const proposed=join(dirname(files[0]),'maoe.test.mjs')
     // A host-generated test is staged only. A root-level test need not be
@@ -59,14 +63,14 @@ function specOf(input,p){
   // TSX and CSS syntax alone cannot satisfy the functional target gate.
   insist(files.some(moduleTarget)||(ui&&files.some(f=>/\.(?:html|css)$/.test(f))),'TEST_TARGET')
   return {project:p.id,sourceMode,goal,files,context,local,acceptance,subscriptions:{kimi:subscriptions.kimi,codex:subscriptions.codex},
-    timeoutMs,maxRepairs,...(ui?{ui}:{}),...(feedbackId?{feedbackId}:{}),tests}
+    timeoutMs,maxRepairs,...(ui?{ui}:{}),...(feedbackId?{feedbackId}:{}),...(implementationEffort?{implementationEffort}:{}),tests}
 }
 
 async function registered(account){
   const dir=join(account.home,'.maoe-independent','intake','projects',account.id)
   await directory(dir)
   const p=await registration(join(dir,'project.json'))
-  insist(p.id===account.id&&p.parked===false&&Array.isArray(p.include)&&
+  insist(p.id===account.id&&p.parked===false&&!Object.hasOwn(p,'activationRequired')&&Array.isArray(p.include)&&
     await directory(p.root,false)===p.identity,'SCOPE')
   return p
 }
@@ -75,6 +79,9 @@ async function capture(p,spec){
   const proof=await projectProof(p)
   const index=new Map(proof.files.map(({path,hash})=>[path,hash]))
   insist(spec.local.every(f=>index.has(f)),'MISSING')
+  // A named document must have a current proof row before selectedSource
+  // opens it. Recheck the digest below after privacy and UTF-8 validation.
+  if(p.documentIndex)insist(spec.context.every(f=>!f.endsWith('.md')||index.has(f)),'MISSING')
   const base={}
   for(const path of new Set([...spec.files,...spec.context,...spec.tests])){
     const absentOnly=spec.sourceMode==='contract'||spec.tests.includes(path)&&!spec.context.includes(path)
@@ -91,8 +98,58 @@ async function capture(p,spec){
     adapter:adapterFor(p.id)?.id??null}
   return {base,git,hashes:fingerprint(base),binding,proof}
 }
-export async function contract(account,input,remote=cloudProject){
+// Compare only the approved local inputs. No synthetic remote verification
+// and no scan of files beyond the project registration.
+export function checkLocalSpec(p,{spec,stamp}){
+  const {tests,...input}=spec
+  insist(stamp.version===3&&p.identity===stamp.root&&same(p.include,stamp.include)&&same(specOf(input,p),spec),'SCOPE')
+}
+export async function localBaseline(account,meta,drift=false,documentHash,original){
+  const {spec,stamp}=meta,p=await registered(account)
+  checkLocalSpec(p,meta)
+  const {git,hashes,binding,proof}=await capture(p,spec)
+  const intake=createIntake(join(account.home,'.maoe-independent','intake'),p.id==='maoe'?p.root:undefined)
+  const ticket=spec.feedbackId?await intake.feedback(p.id,spec.feedbackId):null
+  const parts={git:same(git,stamp.git),binding:same(binding,stamp.binding),
+    selected:same(hashes,stamp.hashes),models:same(routes,stamp.models),ticket:same(ticket,stamp.ticket)}
+  const summary={parts,match:Object.values(parts).every(Boolean)}
+  if(drift){
+    const {classifyDrift}=await import('./engineering-drift.mjs')
+    summary.drift=await classifyDrift(intake,p,stamp.binding,binding,proof.files,documentHash,original)
+  }
+  // Two captures can disagree even if both differ from the old approval.
+  const documentDiff=[]
+  if(!parts.git&&original&&stamp.git.head!==git.head){
+    const next=new Map(proof.files.map(row=>[row.path,row.hash]))
+    for(const {path,hash} of original){
+      if(next.get(path)!==hash)documentDiff.push([path,[hash,next.get(path)]])
+    }
+  }
+  return {summary,observed:digest(JSON.stringify({binding,git,hashes,ticket})),git,binding,documentDiff}
+}
+
+async function bindGitBoundary(account,p,stamp,spec,prior){
+  if(spec.sourceMode!=='contract'||spec.acceptance!=='patch'||spec.local.length)return
+  if(prior&&!Object.hasOwn(prior,'gitBoundary'))return
+  if(!prior){
+    const root=join(account.home,'.maoe-independent','engineering')
+    const exists=file=>lstat(file).catch(e=>{if(e.code!=='ENOENT')throw e})
+    const occupied=async key=>await exists(join(root,key))||await exists(join(root,'linked-'+key+'.json'))
+    if(await occupied(digest(JSON.stringify({stamp,spec}))))return
+    if(await occupied(digest(JSON.stringify({stamp:{...stamp,gitBoundary:null},spec})))){
+      stamp.gitBoundary=null
+      return
+    }
+  }
+  stamp.gitBoundary=prior?.gitBoundary===null?null:await gitBoundary(p.root,stamp.git).catch(e=>{
+    if(e.code!=='GIT_INVALID')throw e
+    return null
+  })
+}
+
+export async function contract(account,input,remote=cloudProject,prior){
   const p=await registered(account)
+  if(prior)insist(same(prior.include,p.include),'SCOPE')
   const spec=specOf(input,p)
   const intake=createIntake(join(account.home,'.maoe-independent','intake'),p.id==='maoe'?p.root:undefined)
   const ticket=spec.feedbackId?await intake.feedback(p.id,spec.feedbackId):null
@@ -101,6 +158,9 @@ export async function contract(account,input,remote=cloudProject){
   insist(cloud.verified===true&&Number.isSafeInteger(cloud.repository),'CLOUD_REQUIRED')
   const stamp={version:3,binding,project:p.id,root:p.identity,include:p.include,git,hashes,ticket,
     repository:cloud.repository,remote:cloud.full,models:routes}
+  // Old approvals retain their original key. A witness cannot be backfilled
+  // from today's repository for a previously approved order.
+  await bindGitBoundary(account,p,stamp,spec,prior)
   const approval=digest(JSON.stringify({stamp,spec}))
   async function verify(current,online=false){
     insist(current.linked&&current.home===account.home&&current.id===account.id&&current.owner===account.owner,'SCOPE')
@@ -115,7 +175,8 @@ export async function contract(account,input,remote=cloudProject){
       insist(same(await gitBaseline(next.root),git),'CHANGED')
     }
   }
-  return {spec,stamp,base,approval,verify,profile:p,proof}
+  // Owner is trusted host context. Never include it in the contract or prompt.
+  return {spec,stamp,base,approval,verify,profile:p,proof,owner:account.owner}
 }
 
 export function mergeFiles(current,changes,spec){

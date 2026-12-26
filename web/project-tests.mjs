@@ -80,13 +80,13 @@ function diagnostic(text, work) {
 // The maintenance path uses actual node:test events. A log line mentioning
 // ERR_ASSERTION or an Error with that code is not an AssertionError. This
 // fixed reporter runs inside the same sandbox without any extra file access.
-async function* checkReporter(events, prefix, collectNames, control) {
+async function* checkReporter(events, prefix, collectNames, control, anonymous) {
   const {AssertionError} = await import('node:assert')
   const {inspect} = await import('node:util')
   const show = value => inspect(value, {customInspect: false, depth: 2, maxArrayLength: 6,
     maxStringLength: 160, breakLength: Infinity}).slice(0, 240)
   let tests = 0, failed = 0, assertions = 0, valid = true, plan, summary
-  const messages = [], names = []
+  const messages = [], names = [], failures = [], issues = []
   for await (const {type, data} of events) {
     if (type === 'test:plan' && data.nesting === 0) plan = data.count
     if (type === 'test:summary') summary = data
@@ -106,7 +106,20 @@ async function* checkReporter(events, prefix, collectNames, control) {
       cause instanceof AssertionError && cause.code === 'ERR_ASSERTION'
     if (assertion) assertions++
     else valid = false
+    if (leaf && collectNames && !control && issues.length < 64) {
+      const kind = assertion ? 'ASSERTION' : cause instanceof TypeError ? 'TYPE_ERROR' :
+        cause instanceof RangeError ? 'RANGE_ERROR' : cause instanceof ReferenceError ? 'REFERENCE_ERROR' :
+        cause instanceof SyntaxError ? 'SYNTAX_ERROR' : 'EXCEPTION'
+      issues.push([tests,data.line,kind,assertion && typeof cause.operator === 'string' &&
+        cause.operator.length <= 32 ? cause.operator : null])
+    }
     if (control && cause?.operator !== control) valid = false
+    if (anonymous) {
+      // Test declaration line, not a stack frame. No actual/expected values,
+      // user message, console transcript or failing test name in this mode.
+      if (assertion && failures.length < 64) failures.push([tests,data.line,cause.operator])
+      continue
+    }
     if (messages.length < 3) {
       const name = String(data.name).slice(0, 160)
       const details = assertion ? '\nexpected: '+show(cause.expected)+'\nactual: '+show(cause.actual)+
@@ -116,17 +129,20 @@ async function* checkReporter(events, prefix, collectNames, control) {
     }
   }
   const counts = summary?.counts
-  const complete = valid && tests > 0 && plan > 0 && counts?.topLevel === plan &&
+  const tallied = tests > 0 && plan > 0 && counts?.topLevel === plan &&
     counts.tests === tests && counts.failed === failed && counts.passed + failed === tests &&
     !counts.cancelled && !counts.skipped && !counts.todo && summary.success === (failed === 0)
-  yield '\n'+prefix+JSON.stringify({complete, tests, failed, assertions, messages, names})+'\n'
+  const complete = valid && tallied
+  yield '\n'+prefix+JSON.stringify({complete, tests, failed, assertions, messages, names,
+    ...(collectNames && !control && (failed || !complete) ? {issues,tallied} : {}),
+    ...(anonymous?{failures}:{})})+'\n'
 }
 
 // Frame the summary separately from ordinary test output. This prevents a
 // printed sample transcript being parsed as a result, not a security boundary.
-function reporter(prefix, collectNames, control) {
+function reporter(prefix, collectNames, control, anonymous) {
   const source = 'export default events=>('+checkReporter.toString()+')(events,'+
-    JSON.stringify(prefix)+','+(collectNames===true)+','+JSON.stringify(control)+')'
+    JSON.stringify(prefix)+','+(collectNames===true)+','+JSON.stringify(control)+','+(anonymous===true)+')'
   return 'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
 }
 
@@ -175,6 +191,35 @@ function negativeControl(token) {
   return 'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
 }
 
+const operators=new Set(['strictEqual','notStrictEqual','deepStrictEqual','notDeepStrictEqual',
+  'equal','notEqual','deepEqual','notDeepEqual','ok','fail','match','doesNotMatch','throws',
+  'doesNotThrow','rejects','doesNotReject','ifError','partialDeepStrictEqual'])
+
+// Observations never upgrade an incomplete or mixed result to a pass or a
+// pure assertion failure. No names, values, stack frames or messages escape.
+function testDiagnostic(report, code, stderr, loaded) {
+  const flags={stderr,loaded}
+  const incomplete={kind:!report?'NO_REPORT':stderr?'STDERR':'INCOMPLETE',...flags}
+  if (!report || report.tallied !== true || code !== 1 || !Number.isSafeInteger(report.tests) ||
+      report.tests < 1 || report.tests > 64 || !Array.isArray(report.issues) ||
+      report.issues.length !== report.failed || !report.failed) return incomplete
+  const failures=[]
+  let assertions=0
+  for (const row of report.issues) {
+    if (!Array.isArray(row) || row.length!==4) return incomplete
+    const [index,line,kind,operator]=row
+    if (!Number.isSafeInteger(index) || index<=(failures.at(-1)?.index??0) || index>report.tests ||
+        !Number.isSafeInteger(line) || line<1 || line>160*1024 ||
+        !['ASSERTION','TYPE_ERROR','RANGE_ERROR','REFERENCE_ERROR','SYNTAX_ERROR','EXCEPTION'].includes(kind))
+      return incomplete
+    if (kind==='ASSERTION') assertions++
+    failures.push({index,line,type:kind==='ASSERTION' ? (operators.has(operator)?operator:'assertion') : kind})
+  }
+  if (assertions!==report.assertions) return incomplete
+  const kind=assertions===failures.length?'ASSERTION':assertions?'MIXED':'RUNTIME'
+  return {kind,...flags,tests:report.tests,failures}
+}
+
 function classified(out, err, work, code, prefix, collectNames, probe) {
   const reports = out.split('\n').filter(line => line.startsWith(prefix))
   let report
@@ -191,6 +236,8 @@ function classified(out, err, work, code, prefix, collectNames, probe) {
     report.messages.join('\n') : ''
   const hint = sanitizeText(details.replaceAll(work+'/', '').replaceAll(NODE, 'node')).slice(0, 1800) ||
     diagnostic(err, work)
+  const observed=()=>collectNames&&probe?.ids?{diagnostic:testDiagnostic(report,code,!!err.trim(),
+    probe.ids.every(id=>out.split('\n').includes(id+' loaded')))}:{}
   if (report?.complete === true && Number.isSafeInteger(report.tests) && report.tests > 0 && !err.trim() &&
       Number.isSafeInteger(report.failed) && report.failed <= report.tests &&
       Number.isSafeInteger(report.assertions) && report.assertions <= report.failed) {
@@ -205,13 +252,29 @@ function classified(out, err, work, code, prefix, collectNames, probe) {
       const loaded = probe?.targets.filter((_,i)=>lines.has(probe.ids[i]+' loaded'))
       if (probe && !loaded.length)
         return {ok:false, classification:'evidence', output:'测试没有加载本单的实现模块'}
-      return {ok:true, count:report.tests, names:report.names, loaded}
+      return {ok:true, count:report.tests, names:report.names, loaded,
+        ...(probe?.bodyMarker?{entered:lines.has(probe.bodyMarker)}:{})}
     }
-    if (code === 1 && report.failed > 0 && report.assertions > 0 && details) {
-      return {ok: false, classification: 'assertion', output: hint}
+    if (probe?.anonymous && code===1 && report.failed>0 && report.failed===report.assertions &&
+        report.tests<=64 && Array.isArray(report.failures) && report.failures.length===report.failed) {
+      const lines=new Set(out.split('\n'))
+      if (!probe.ids.every(id=>lines.has(id+' loaded')))
+        return {ok:false,classification:'evidence',output:'测试没有加载本单的实现模块'}
+      const failures=[]
+      for (const row of report.failures) {
+        if (!Array.isArray(row)||row.length!==3)return problem('测试结果无效')
+        const [index,line,operator]=row
+        if (!Number.isSafeInteger(index)||index<=(failures.at(-1)?.index??0)||index>report.tests||
+            !Number.isSafeInteger(line)||line<1||line>160*1024)return problem('测试结果无效')
+        failures.push({index,line,type:operators.has(operator)?operator:'assertion'})
+      }
+      return {ok:false,classification:'assertion',output:'断言未通过',count:report.tests,failures}
+    }
+    if (!probe?.anonymous && code === 1 && report.failed > 0 && report.assertions > 0 && details) {
+      return {ok: false, classification: 'assertion', output: hint,...observed()}
     }
   }
-  return problem('未取得完整有效的 node:test 结果。'+hint)
+  return {...problem('未取得完整有效的 node:test 结果。'+hint),...observed()}
 }
 
 // Kill even a test with a blocked event loop or a handler for SIGTERM.
@@ -221,7 +284,8 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
   const program = py ? PYTHON : NODE
   const file = './' + path
   const prefix = test && classify ? 'MAOE_TEST_RESULT_'+randomUUID()+' ' : null
-  const jsx = kind === 'components'
+  const batch = kind === 'syntax-batch'
+  const jsx = kind === 'components' || batch
   const preload = probe && (probe.control ? negativeControl(probe.token) : observeModules(probe.targets))
   const args = py ? ['-I', '-B', '-S', '-c', PY_PARSE, file] : [
     '--permission', '--allow-fs-read=' + work, '--no-addons', '--no-global-search-paths',
@@ -230,7 +294,7 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
     ...ts ? ['--input-type=module', '--experimental-vm-modules', '--eval', TS_PARSE]
       : jsx ? ['--jitless', '--input-type=commonjs', '--eval', JSX_PARSE]
       : ['--jitless', ...(stripped ? ['--import='+TS_LOADER] : []), ...(preload ? ['--import='+preload] : []),
-          test ? '--test-reporter='+(prefix ? reporter(prefix,collectNames,probe?.control && probe.token) : 'tap') : '--check'],
+          test ? '--test-reporter='+(prefix ? reporter(prefix,collectNames,probe?.control && probe.token,probe?.anonymous) : 'tap') : '--check'],
     '--', file,
   ]
   if (signal.aborted) return Promise.resolve(unavailable())
@@ -249,7 +313,9 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
       child.kill('SIGKILL')
     }
     const cancel = () => stop('检查已取消或超时')
-    const timer = setTimeout(cancel, 4000)
+    // Only the pinned inert parser may borrow time from the 45 s preflight
+    // budget. Executable tests, negative controls and their limits are unchanged.
+    const timer = setTimeout(cancel, batch ? 12000 : 4000)
     signal.addEventListener('abort', cancel, {once: true})
     if (stripped) {
       child.stdin.on('error',()=>stop('无法启动受限检查'))
@@ -266,6 +332,7 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
     child.once('close', (code, endedBy) => {
       clearTimeout(timer)
       signal.removeEventListener('abort', cancel)
+      if (batch && reason === '检查已取消或超时') return resolve({...unavailable(), timedOut:true})
       if (reason) return resolve(reason==='检查已取消或超时'||reason==='无法启动受限检查'
         ? unavailable(reason) : problem(reason))
       const out = Buffer.concat(stdout).toString('utf8')
@@ -301,7 +368,68 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
   })
 }
 
-export async function runChecks(dir, paths, signal, {classify = false, collectNames = false, targets} = {}) {
+// Whole candidate read-only preflight. No project scripts (including tests),
+// compiler settings, module resolution, import hooks or literal paths are run.
+export async function scanSyntax(files,signal){
+  const counts={script:0,css:0,other:0},batch=[]
+  const result=(ok,code,details={})=>({ok,code,counts,...details,syntaxOnly:true})
+  const stop=signal?AbortSignal.any([signal,AbortSignal.timeout(45000)]):AbortSignal.timeout(45000)
+  const utf8=new TextDecoder('utf-8',{fatal:true})
+  let parser,size=0,group=0
+  async function flush(){
+    if(!batch.length)return
+    const name='inputs-'+(group++)+'.json'
+    await writeFile(join(parser,name),JSON.stringify(batch),{flag:'wx',mode:0o400})
+    const r=await isolated(parser,'syntax-batch',name,stop)
+    if(!r.ok){
+      return Number.isInteger(r.index)&&r.index>=0&&r.index<batch.length
+        ?result(false,'SCRIPT_SYNTAX',{item:counts.script-batch.length+r.index+1,location:r.output})
+        :result(false,stop.aborted||r.timedOut?'TIMEOUT':'PARSER')
+    }
+    batch.length=0
+    size=0
+  }
+  try{
+    if(!(files instanceof Map)||!files.size||files.size>12000)return result(false,'INPUT')
+    for(const [name,bytes] of files){
+      if(stop.aborted)return result(false,'TIMEOUT')
+      const ext=extname(name).toLowerCase()
+      const kind=({'.js':'JS','.mjs':'JS','.cjs':'JS','.jsx':'JSX','.ts':'TS','.mts':'TS','.cts':'TS','.tsx':'TSX'})[ext]
+      if(!kind&&ext!=='.css'){counts.other++;continue}
+      if(!Buffer.isBuffer(bytes)||bytes.length>2*1024*1024)return result(false,'LIMIT')
+      let text
+      try{text=utf8.decode(bytes)}catch{return result(false,'ENCODING')}
+      if(ext==='.css'){
+        counts.css++
+        const err=checkCSS(text)
+        if(err)return result(false,'CSS_STRUCTURE',{item:counts.css,location:err})
+        continue
+      }
+      if(!parser){
+        for(const file of [SANDBOX,NODE,TYPESCRIPT]){
+          if(await realpath(file)!==file||!(await lstat(file)).isFile())return result(false,'PARSER')
+        }
+        parser=await realpath(await mkdtemp(join(tmpdir(),'maoe-preflight-')))
+        await copyFile(TYPESCRIPT,join(parser,'parser.cjs'))
+      }
+      if(batch.length>=48||size+bytes.length>2*1024*1024){
+        const error=await flush()
+        if(error)return error
+      }
+      batch.push([kind,text])
+      counts.script++
+      size+=bytes.length
+    }
+    return await flush()??(counts.script+counts.css?result(true,'OK'):result(false,'NO_SYNTAX_INPUT'))
+  }catch{return result(false,stop.aborted?'TIMEOUT':'PARSER')}
+  finally{if(parser)await rm(parser,{recursive:true,force:true})}
+}
+
+export async function runChecks(dir, paths, signal, {classify = false, collectNames = false, targets, anonymous = false, bodyLine} = {}) {
+  if(bodyLine!==undefined&&(!anonymous||!Number.isSafeInteger(bodyLine)||bodyLine<2))
+    return problem('片段检查需要已核验的单个函数体')
+  if (anonymous && (!Array.isArray(targets)||targets.length!==1||typeof targets[0]!=='string'||
+      !moduleTarget(targets[0])))return problem('匿名检查只接受单个目标模块')
   if (collectNames && !classify) return problem('收集测试名称需要结构化检查')
   if (targets !== undefined && (!collectNames || !Array.isArray(targets) || !targets.length ||
       !targets.every(f => Array.isArray(paths) && paths.includes(f) && !f.endsWith('.test.mjs')))) {
@@ -383,34 +511,45 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
       if (['JSON','CSS','TSX','JSX'].includes(kind)) continue
       const result = await isolated(work, kind, path, stop)
       if (result.hostInterrupted) return result
-      if (!result.ok) return problem(path + ' ' + kind + ' 语法检查未通过。' + result.output)
+      if (!result.ok) return {...problem(path + ' ' + kind + ' 语法检查未通过。' + result.output),
+        diagnostic:{kind:path.endsWith('.test.mjs')?'TEST_SYNTAX':'TARGET_SYNTAX'}}
       if (kind==='TypeScript' && tests.length) typed.push([path,result.source])
     }
     const stripped=typed.length?JSON.stringify(typed):undefined
     let total = 0
-    const failures = [], names = [], controls = []
+    const failures = [], names = [], controls = [], locations=[]
+    let failureInfo
     const modules = targets?.filter(moduleTarget)
     const loaded = new Set()
     if (targets && !modules.length && !(paths.some(p=>p.endsWith('.html')) &&
         targets.some(p=>/\.(?:css|html)$/.test(p)))) {
       return {ok:false,classification:'evidence',output:'仅有静态检查目标，无法验证实现模块或页面交互'}
     }
-    for (const path of tests) {
-      const observe = modules?.length ? {targets:modules, ids:modules.map(()=>randomUUID())} : undefined
+    for (const [suite,path] of tests.entries()) {
+      const observe = modules?.length ? {targets:modules, ids:modules.map(()=>randomUUID()),anonymous} : undefined
       const result = await isolated(work, 'test', path, stop, classify, collectNames, observe, stripped)
       if (result.hostInterrupted || result.classification === 'evidence') return result
       if (result.classification === 'assertion') {
+        if (anonymous) {
+          for (const item of result.failures)locations.push({suite:suite+1,...item})
+          total+=result.count
+          continue
+        }
+        failureInfo=result.diagnostic
         failures.push(path+' '+result.output)
         continue
       }
-      if (!result.ok) return problem(path + ' ' + result.output)
+      if (!result.ok) return {...problem(path + ' ' + result.output),
+        ...(result.diagnostic?{diagnostic:result.diagnostic}:{})}
       for (const module of result.loaded ?? []) loaded.add(module)
       if (targets) controls.push({path, names: result.names})
       if (collectNames) names.push(...result.names)
       total += result.count
     }
     if (stop.aborted) return unavailable()
-    if (failures.length) return {ok:false, classification:'assertion', output:failures.join('\n').slice(0, 2000)}
+    if (locations.length) return {ok:false,classification:'assertion',output:'断言未通过',count:total,failures:locations}
+    if (failures.length) return {ok:false, classification:'assertion', output:failures.join('\n').slice(0, 2000),
+      ...(failureInfo&&tests.length===1?{diagnostic:failureInfo}:{})}
     const missing = modules?.filter(path=>!loaded.has(path))
     if (missing?.length) return {ok:false,classification:'evidence',loadedTargets:[...loaded],
       output:('测试未加载 '+missing.length+' 个实现模块。'+missing.join('、')).slice(0,1500)}
@@ -419,6 +558,27 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
       const check = await isolated(work,'test',path,stop,true,true,probe,stripped)
       if (stop.aborted || check.hostInterrupted) return unavailable()
       if (!check.ok) return {ok:false,classification:'evidence',output:'未验证每项测试的断言'}
+    }
+    if(bodyLine!==undefined){
+      // Extra run after unmodified execution and assertion controls. An
+      // import alone cannot prove that any test entered the wrapper.
+      if(typed.length!==1||typed[0][0]!==modules?.[0])return problem('片段目标不匹配')
+      const [module,js]=typed[0],lines=js.split('\n')
+      if(bodyLine>lines.length)return problem('片段范围无效')
+      const bodyMarker=randomUUID()
+      lines.splice(bodyLine-1,0,'if(!globalThis["'+bodyMarker+'"]){globalThis["'+bodyMarker+'"]=true;'+
+        'process.stdout.write("\\n'+bodyMarker+'\\n");}')
+      const marked=JSON.stringify([[module,lines.join('\n')]])
+      let entered=false
+      for(const {path,names} of controls){
+        const probe={targets:modules,ids:[randomUUID()],anonymous:true,bodyMarker}
+        const result=await isolated(work,'test',path,stop,true,true,probe,marked)
+        if(stop.aborted||result.hostInterrupted)return unavailable()
+        if(!result.ok||JSON.stringify(result.names)!==JSON.stringify(names))return {
+          ok:false,classification:'evidence',output:'无法确认片段调用对照使用相同测试'}
+        if(result.entered)entered=true
+      }
+      if(!entered)return {ok:false,classification:'evidence',output:'未观察到受测函数调用'}
     }
     const staticReport = [
       paths.some(p => p.endsWith('.css')) ? 'CSS 仅检查结构，未验证属性兼容性或视觉效果。' : '',

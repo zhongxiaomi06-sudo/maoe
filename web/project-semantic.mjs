@@ -121,9 +121,11 @@ async function stage(work,stop) {
   }
 }
 
-function run(work,data,stop) {
+// Only the fixed parser below can opt into the second mode. Never accept
+// source code for the checker or interpolate module contents into --eval.
+function run(work,data,stop,body=false) {
   stop.throwIfAborted()
-  const source='('+compile.toString()+')().then(value=>process.stdout.write(value)).catch(()=>process.exitCode=1)'
+  const source='('+(body?bodyLayout:compile).toString()+')().then(value=>process.stdout.write(value)).catch(()=>process.exitCode=1)'
   return new Promise(resolve=>{
     const child=spawn(SANDBOX,[
       '-D','PROGRAM='+NODE,'-D','WORK='+work,'-p',PROFILE,NODE,'--permission',
@@ -146,6 +148,79 @@ function run(work,data,stop) {
     })
     child.stdin.end(data)
   })
+}
+
+// This function only parses text inside the same restricted compiler process.
+// Both host versions must contain whole contiguous statements in a function.
+async function bodyLayout(){
+  const ts=require('./parser.cjs')
+  if(ts.version!=='5.9.3')throw Error()
+  const chunks=[]
+  for await(const chunk of process.stdin)chunks.push(chunk)
+  const [wrapper,before,after,first,last,from,to]=JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  const parse=text=>{
+    const file=ts.createSourceFile('unit.ts',text,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS)
+    if(file.parseDiagnostics.length||/[\u2028\u2029]|\r(?!\n)/.test(text))throw Error()
+    return file
+  }
+  const module=parse(wrapper)
+  const live=module.statements.filter(n=>!ts.isTypeAliasDeclaration(n)&&!ts.isInterfaceDeclaration(n))
+  const fn=live[0]
+  if(live.length!==1||!ts.isFunctionDeclaration(fn)||!fn.name||!fn.body||fn.asteriskToken||
+    fn.modifiers?.length!==1||fn.modifiers[0].kind!==ts.SyntaxKind.ExportKeyword||
+    fn.type?.kind!==ts.SyntaxKind.VoidKeyword||fn.parameters.some(p=>
+      !ts.isIdentifier(p.name)||p.initializer||p.dotDotDotToken||p.modifiers?.length)||
+    !fn.body.statements.length)return 'wrapper'
+  const line=(file,pos)=>file.getLineAndCharacterOfPosition(pos).line+1
+  if(line(module,fn.body.getStart(module))!==first-1||line(module,fn.body.end-1)!==last+1||
+    line(module,fn.body.statements[0].getStart(module))<first||
+    line(module,fn.body.statements.at(-1).end-1)>last)return 'bounds'
+  // Forbid executable statements on either brace line, and comments that
+  // could swallow part of the substituted host body.
+  const start=module.getLineStarts()[first-1],end=module.getLineStarts()[last]
+  if(wrapper.slice(fn.body.getStart(module)+1,start).trim()||
+    wrapper.slice(end,fn.body.end-1).trim())return 'braces'
+  const host=(text,lo,hi)=>{
+    const file=parse(text)
+    const lines=file.getLineStarts(),left=lines[lo-1],right=lines[hi]??text.length
+    const span=text.slice(left,right)
+    const fragment=parse(span)
+    const statements=fragment.statements
+    if(!statements.length)return false
+    const pos=left+statements[0].getStart(fragment)
+    let found=false
+    function visit(node,inside){
+      if(found||node.pos>pos||node.end<pos)return
+      if(ts.isFunctionLike(node))inside=true
+      if(inside&&ts.isBlock(node)){
+        const i=node.statements.findIndex(s=>s.getStart(file)===pos)
+        if(i>=0&&statements.every((s,j)=>{
+          const at=node.statements[i+j]
+          return at?.kind===s.kind&&at.end===left+s.end&&at.getStart(file)===left+s.getStart(fragment)
+        })){found=true;return}
+      }
+      ts.forEachChild(node,child=>visit(child,inside))
+    }
+    visit(file,false)
+    return found
+  }
+  return host(before,from,to)&&host(after,from,from+last-first)?'body':'scope'
+}
+
+export async function verifyBodyLayout(layout,signal){
+  const stop=signal?AbortSignal.any([signal,AbortSignal.timeout(16000)]):AbortSignal.timeout(16000)
+  let work
+  try{
+    if(!Array.isArray(layout)||layout.length!==7||
+      !layout.slice(0,3).every(s=>typeof s==='string'&&Buffer.byteLength(s)<=160*1024)||
+      !layout.slice(3).every(n=>Number.isSafeInteger(n)&&n>0)||
+      process.platform!=='darwin'||process.arch!=='arm64')return false
+    stop.throwIfAborted()
+    work=await realpath(await mkdtemp(join(tmpdir(),'maoe-body-')))
+    await stage(work,stop)
+    return await run(work,JSON.stringify(layout),stop,true)==='body'&&!stop.aborted
+  }catch{return false}
+  finally{if(work)await rm(work,{recursive:true,force:true})}
 }
 
 const fail=(report,blocked=true)=>({ok:false,emitted:false,blocked,report})
