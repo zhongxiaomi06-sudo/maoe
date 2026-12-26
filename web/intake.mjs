@@ -4,6 +4,7 @@ import {constants as C} from 'node:fs'
 import {lstat, mkdir, open, opendir, readdir, realpath, rename, unlink, writeFile} from 'node:fs/promises'
 import {dirname, join, resolve, sep} from 'node:path'
 import {projectDirectory,projectProof,publicIndex,validInclude} from './project-proof.mjs'
+import {proofVersion,sameDocumentIndex,validDocumentIndex} from './doc-index.mjs'
 import {homedir} from 'node:os'
 import {fileURLToPath} from 'node:url'
 import {ensureProjectGit,gitBaseline} from './git-policy.mjs'
@@ -133,12 +134,15 @@ async function registeredLab(labs,engineRoot,p){
   // and allowed source areas must still match the controller's registration.
   if(local.id!==p.id||local.parked!==false||local.root!==p.root||local.identity!==p.identity||
     !hashOK(local.version)||!Array.isArray(local.references)||local.references.length||
-    !Array.isArray(p.include)||JSON.stringify(local.include)!==JSON.stringify(p.include))return null
+    !Array.isArray(p.include)||JSON.stringify(local.include)!==JSON.stringify(p.include)||
+    !sameDocumentIndex(p,local)||Object.hasOwn(local,'activationRequired'))return null
   return {entry,base:binding.base,version:local.version,port:binding.port}
 }
 
 function brief(p){
   const refs=p.references.map(x=>'- '+x).join('\n')
+  const roots=p.include.filter(name=>!name.includes('/'))
+  const images=p.include.length-roots.length
   return ['# '+p.name+' · 独立窗口交接','', '## 可复制到新窗口','',
     '本窗口只处理「'+p.name+'」。先读这份交接，确认项目和当前版本，等我给出本轮具体目标再开发。不要主动执行历史任务、切换其他项目或把资料发到模型和平台。'+
       (p.id==='maoe'?'单独复核去标识的问题类别，从最小样例开始。':'遇到调度问题先独立记录，禁止在业务窗口修改共享引擎。'),
@@ -148,7 +152,8 @@ function brief(p){
     '- 本次窗口读取同目录 project.json 的 version 和 parked。停用、主目录不符或版本过期时先核对，勿沿用旧授权。',
     '- 只读核对命令（主仓根目录） `'+(process.env.MAOE_LAB_ID===p.id?'python3 -B tools/lab.py check ':'node tools/intake.mjs check ')+p.id+'`。',
     ...(process.env.MAOE_LAB_ID===p.id?['- 工具代码只在本项目的 ~/.maoe-labs/'+p.id+'/tool 改动。通用改进与业务代码分别提交，主窗口审核。']:[]),
-    '- 索引切面 '+p.include.join('、'),'','## 只读参考，未复制或并入当前项目','',refs||'无附加目录。',
+    '- 索引切面 '+roots.join('、')+(images?'，另含 '+images+' 项只读图片授权':''),
+    '','## 只读参考，未复制或并入当前项目','',refs||'无附加目录。',
     '', '## 下一次迭代','',
     '1. 先核对主目录内的项目规则与最新状态。清单只记录选定代码和入口文档的相对路径及内容摘要，不含源码、依赖或素材备份。若任务涉及图像、字体或音频，另行冻结并核对这些资产。',
     '2. 收到具体开发指令后，用独立工作树或本项目专用副本保留原目录层级及未提交改动。不要覆盖原件。按任务另存版本、变更差异、测试命令、实测证据、未测项与回退办法。不能用此处的接入检查替代业务验收。',
@@ -158,7 +163,16 @@ function brief(p){
 
 export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPath(new URL('..',import.meta.url))),cloud){
   const container=join(base,'projects')
-  const exclusive=(p,work)=>withProjectLock(lockStore(base),p.identity,work)
+  const exclusive=(p,work)=>withProjectLock(lockStore(base),p.identity,async()=>{
+    let folder=lockStore(base)
+    for(const name of ['registry-migrations',p.id]){
+      folder=join(folder,name)
+      if(!await exists(folder))return work()
+      await privateDir(folder)
+    }
+    check(!await exists(join(folder,'pending')),'MIGRATION_PENDING')
+    return work()
+  })
   async function init(){
     await privateDir(base,true)
     await privateDir(container,true)
@@ -169,6 +183,7 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
     await privateDir(path)
     const p=await read(join(path,'project.json'))
     check(p.id===id&&idOK(p.id)&&typeof p.root==='string'&&hashOK(p.version),'STORAGE')
+    check(!Object.hasOwn(p,'activationRequired')||p.parked===true,'ACTIVATION_REQUIRED')
     check(id!=='maoe'||p.root===engineRoot,'SCOPE')
     if(!allowParked)check(!p.parked,'PARKED')
     return p
@@ -248,8 +263,26 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
     const path=join(container,p.id,'versions')
     await privateDir(path)
     const v=await read(join(path,p.version+'.json'))
-    check(v.version===p.version&&sha(JSON.stringify({id:p.id,include:p.include,files:v.files}))===p.version,'STALE')
+    check(v.version===p.version&&Array.isArray(v.files)&&proofVersion(p,v.files)===p.version&&
+      sameDocumentIndex(p,v),'STALE')
     return v
+  }
+  // Owner's in-process comparison only. Never accept a filename, fall back to
+  // a newer version, or create a missing snapshot during an audit.
+  async function historicalIndex(id,version){
+    check(idOK(id)&&hashOK(version))
+    const p=await profile(id)
+    const folder=join(container,id,'versions')
+    if(!await exists(folder))return null
+    await privateDir(folder)
+    const scope=await read(join(folder,version+'.scope.json'),65536).catch(e=>{
+      if(e.code!=='ENOENT')throw e
+    })
+    if(scope!==undefined)check(scope?.id===id&&validInclude(scope.include,scope)&&validDocumentIndex(scope),'STALE')
+    const bound=scope?{id,include:scope.include,documentIndex:scope.documentIndex,version}:{...p,version}
+    const old=await snapshot(bound).catch(e=>{if(e.code!=='ENOENT')throw e;return null})
+    check(json(p)===json(await profile(id)),'CHANGED')
+    return old?.files??null
   }
   async function update(id,mode){
     check(idOK(id)&&['check','save','park','restore','handoff'].includes(mode))
@@ -276,7 +309,10 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
           return {id}
         }
         if(mode==='park'||mode==='restore'){
-          if(mode==='restore')await projectGit(p,true)
+          if(mode==='restore'){
+            check(!Object.hasOwn(p,'activationRequired'),'ACTIVATION_REQUIRED')
+            await projectGit(p,true)
+          }
           await replace(join(path,'project.json'),json({...p,parked:mode==='park'}))
           return {id,parked:mode==='park'}
         }
@@ -507,5 +543,5 @@ export function createIntake(base=defaultStore(),engineRoot=resolve(fileURLToPat
       areas:[...new Set(v.files.map(f=>f.path.split('/')[0]))],issues,inbox,receipts,questions,channel,
       prompt:ready?'请先只读打开 '+join(container,id,'接手.md')+'，核对「'+name+'」当前目录、结构版本 '+version.slice(0,12)+' 和规则。版本变化先说明。本窗口仅限这个项目，不执行旧任务，不外发，不开始开发。等我提出本轮目标。':''}
   }
-  return {register,update,request,record,git,feedback}
+  return {register,update,request,record,git,feedback,historicalIndex}
 }

@@ -32,18 +32,37 @@ async function journal(home, ...events) {
   await writeFile(join(main, 'wire.jsonl'), lines(...events))
 }
 
-test('probe allows only a managed OAuth provider and the pinned default alias', async t => {
+test('probe requires an audited CLI before checking the managed OAuth provider and pinned alias', async t => {
+  let version='2.8.1',providers=0
   let line = 'managed:kimi-code  type=kimi  models=3  source=oauth\n\nDefault model: ' + model + '\n'
-  stub(t, args => {
+  stub(t, (args,{cwd,env}) => {
+    if (args[0]==='-V') {
+      assert.equal(cwd,env.KIMI_CODE_HOME)
+      return version+'\n'
+    }
+    providers++
     assert.deepEqual(args, ['provider', 'list'])
     return line
   })
   assert.deepEqual(await probeKimi(), {ready: true, model, via: 'Kimi Code CLI · OAuth'})
+  version='2.11.1'
+  assert.equal((await probeKimi()).ready,false)
+  assert.equal(providers,1)
+  version='2.11.0'
+  assert.equal((await probeKimi()).ready,true)
   const original = line
   for (const [from, to] of [['oauth', 'inline'], ['managed:', 'custom:'], ['k3.1-pro', 'other']]) {
     line = original.replace(from, to)
     assert.equal((await probeKimi()).ready, false)
   }
+})
+
+test('unknown or conflicting CLI metadata cannot prove completion', async t => {
+  let output=answer.replace('2.8.1','3.0.0')
+  stub(t,()=>output)
+  await assert.rejects(callKimi({model,prompt}),{code:'PROTOCOL'})
+  output=lines({role:'meta',type:'system.version',version:'2.11.0'})+answer
+  await assert.rejects(callKimi({model,prompt}),{code:'PROTOCOL'})
 })
 
 test('isolates the CLI and reads only the final text and this invocation’s usage', async t => {

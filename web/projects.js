@@ -111,6 +111,10 @@ function followUp(p,row,li,engine){
     const evidence=Number.isInteger(receipt.calls)?
       ' · 调用 '+receipt.calls+' 次 · 测试 '+receipt.tests+' 轮 · 返工 '+receipt.repairs+' 次 · 复核 '+receipt.reviews+' 轮':''
     li.append(el('p',(status[receipt.status]||'待核对')+evidence))
+    if(receipt.usageIncomplete||receipt.status==='check_usage'){
+      const countText=Number.isSafeInteger(receipt.incompleteCalls)?receipt.incompleteCalls+' 次':'部分'
+      li.append(el('p',countText+'调用的用量待核对。已保留占用，请勿重复派单。'))
+    }
   }
   if(engine&&p.id!=='maoe')return
   if(p.id!=='maoe'&&p.tool?.mode!=='local')return
@@ -120,7 +124,7 @@ function followUp(p,row,li,engine){
     li.append(a,document.createTextNode('  '))
   }
   if(receipt?.approval)link('查看工单与复检记录','order',receipt.approval)
-  if(!receipt||['failed','stopped'].includes(receipt.status))
+  if(!receipt||!receipt.usageIncomplete&&['failed','stopped'].includes(receipt.status))
     link(receipt?'拟定新工单':'起草工程单','feedback',row.key)
 }
 function feedback(p,epoch){

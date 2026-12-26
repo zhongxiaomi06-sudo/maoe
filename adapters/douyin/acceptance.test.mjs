@@ -36,6 +36,47 @@ test('matches card ids; writes exclude platform, script, alias and credential pa
     assert.equal(adapter.protectedPath(name),false,name)
 })
 
+test('design tokens stay private and only exact local style declarations can be bound',async()=>{
+  const file='src/styles/tokens.css',valid='/* palette */ :root, page { --accent: #123456; --bg: rgba(3,4,5,.5); --gap:calc(2px + var(--base)); }'
+  assert.equal(adapter.protectedPath(file),true)
+  assert.equal(await adapter.validateBuildFile(file,Buffer.from(valid)),true)
+  const notes='/* source commit '+'abc01234'.repeat(5)+' @media sample env(x) */'
+  assert.equal(await adapter.validateBuildFile(file,Buffer.from(notes+valid)),true)
+  for(const edge of ['bottom','left','top','right']){
+    const sheet=notes+':root{--inset: calc(4px + env(safe-area-inset-'+edge+'));}'
+    assert.equal(await adapter.validateBuildFile(file,Buffer.from(sheet)),true)
+  }
+  for(const header of ['/* password=x */','/* access_token: abc */','/* '+'g'.repeat(40)+' */',
+    '/* https://example.invalid */','/* unterminated','/* @media */ @import "x";'])
+    assert.equal(await adapter.validateBuildFile(file,Buffer.from(header+valid)),false)
+  assert.equal(await adapter.validateBuildFile(file,Buffer.from(':root{--x:"/**/";}')),false)
+  assert.equal(await adapter.validateBuildFile('src/token.css',Buffer.from(valid)),false)
+  for(const rule of ['--auth: abc','--token: abc','--key:abc','--x:u/**/rl(x)','--x:url("abc")',
+    '--x: u\\72l(x)','--x:image-set("a.png")','color:red','--broken:(x','--x:env(foo)',
+    '--x:env(safe-area-inset-bottom-bad)','--x:env(safe-area-inset-bottom,url(x))']){
+    assert.equal(await adapter.validateBuildFile(file,Buffer.from(':root{'+rule+'}')),false)
+  }
+  assert.equal(await adapter.validateBuildFile(file,Buffer.from('@import "x";'+valid)),false)
+})
+
+test('a missing deployment declaration only allows offline observation after all other checks',async()=>{
+  const files=candidate()
+  const route='config/card-routing.json'
+  files.set(route,data({}))
+  assert.equal((await adapter.inspect({files,observation:true})).ok,false)
+  assert.equal(await adapter.canObserveLanding(files),true)
+  assert.equal(files.get(route).toString(),data({}).toString())
+  for(const cfg of [{server_deploy_mode:'unknown'},{isCardTypeUpdating:true}]){
+    files.set(route,data(cfg))
+    assert.equal(await adapter.canObserveLanding(files),false)
+  }
+  files.delete(route)
+  assert.equal(await adapter.canObserveLanding(files),false)
+  files.set(route,data({}))
+  files.delete('feed/feed-card.json')
+  assert.equal(await adapter.canObserveLanding(files),false)
+})
+
 test('offline inspection follows static routes and literal assets only, cannot certify a build or interaction',async()=>{
   const files=candidate()
   const receipt=await adapter.inspect({files})
@@ -49,6 +90,18 @@ test('offline inspection follows static routes and literal assets only, cannot c
   files.delete('src/app.json')
   files.set('src/index.tsx',data('export default true'))
   assert.ok((await adapter.inspect({files})).ok)
+})
+test('asset findings distinguish unresolved, empty and unsafe without disclosing references',async()=>{
+  for(const [ref,code] of [['./private.png','ASSET_UNRESOLVED'],['./logo.png','ASSET_EMPTY'],
+    ['../../../private.png','ASSET_PATH'],['https://fixture.invalid/private.png?k=v','ASSET_ADDRESS']]){
+    const files=candidate()
+    files.set('opencard/src/index.tsx',data('export const face=<Image src="'+ref+'"/>'))
+    files.set('opencard/src/logo.png',Buffer.alloc(0))
+    const result=await adapter.inspect({files})
+    assert.equal(result.ok,false)
+    assert.equal(result.code,code)
+    assert.doesNotMatch(JSON.stringify(result),/private|logo|fixture\.invalid/)
+  }
 })
 test('incomplete surfaces, missing routes or assets and unsupported dynamic targets fail closed',async()=>{
   for(const [path,content] of [

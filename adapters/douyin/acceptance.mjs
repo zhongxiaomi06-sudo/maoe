@@ -1,6 +1,7 @@
 // 023 / T003. The host owns the project lock, exact candidate, admission,
 // consent and executable path. Never pass browser/model input through to verify.
 import {resolveCli} from './cli.mjs'
+import {checkCSS} from '../../web/project-css.mjs'
 import {execFile} from 'node:child_process'
 import {createHash,randomUUID} from 'node:crypto'
 import {constants as C} from 'node:fs'
@@ -20,9 +21,12 @@ const segment=s=>s&&s!=='.'&&s!=='..'&&!s.endsWith('.')&&s===s.trim()&&!/[\\:%\0
 const relative=p=>typeof p==='string'&&p.length<=512&&p.split('/').every(segment)
 const safe=p=>relative(p)&&!p.split('/').some(s=>s.startsWith('.'))
 const none={commandPassed:false,verified:false,interactive:false,device:false}
-class Denied extends Error {}
-const check=(value,report)=>{if(!value)throw new Denied(report)}
-const failed=e=>({ok:false,...none,report:e instanceof Denied?e.message:'兴趣卡证据不可读或状态异常，未能验证。'})
+class Denied extends Error {
+  constructor(message,code='PROOF'){super(message);this.code=code}
+}
+const check=(value,report,code)=>{if(!value)throw new Denied(report,code)}
+const failed=e=>({ok:false,...none,code:e instanceof Denied?e.code:'PROOF',
+  report:e instanceof Denied?e.message:'兴趣卡证据不可读或状态异常，未能验证。'})
 
 // Positive write area. Platform scripts, dependency metadata, dot files,
 // generated output and server administration stay outside the grant.
@@ -96,6 +100,24 @@ async function routes(name,bytes) {
 }
 
 const routingPath='config/card-routing.json'
+// Called only on exact, owner-approved output paths. Do not return raw source,
+// unscoped names or CLI errors to the model. Missing deployment choices are
+// a host decision and are deliberately excluded from automatic repairs.
+function repairTarget(files,targets){
+  for(const path of targets){
+    const bytes=files.get(path)
+    if(!Buffer.isBuffer(bytes)||protectedPath(path))continue
+    if(path==='feed/feed-card.json'){
+      try{
+        if(!Object.keys(json(bytes,'')).length)return '展示配置必须是非空 JSON 对象。'
+      }catch{return '展示配置必须是非空 JSON 对象。'}
+    }
+    if(/^(?:opencard\/)?src\/.*\.css$/i.test(path)){
+      const issue=checkCSS(readText(bytes))
+      if(issue)return issue
+    }
+  }
+}
 function routing(bytes){
   check(bytes?.length&&bytes.length<=2*1024*1024,'缺少登记范围内的平台路由。请由宿主单独核对部署声明。')
   const cfg=json(bytes,'平台路由不是有效的 JSON 对象。')
@@ -111,7 +133,16 @@ function inspectSupplement(files){
   }catch(e){return failed(e)}
 }
 
-async function inspect({files}={}) {
+async function inspect(input) {return inspectFiles(input,false)}
+
+// Only a missing declaration can be deferred for a private offline H5
+// observation. Never invent a value or relax the platform inspection.
+async function canObserveLanding(files){
+  if(!files.has(routingPath))return false
+  const result=await inspectFiles({files},true)
+  return result.ok
+}
+async function inspectFiles({files}={},observation=false) {
   try {
     check(files instanceof Map&&files.size>0&&files.size<=30000,'缺少登记的兴趣卡文件或清单过大。')
     for(const [p,b] of files)check(relative(p)&&Buffer.isBuffer(b),'文件清单需要相对路径和二进制内容。')
@@ -123,8 +154,13 @@ async function inspect({files}={}) {
     check(files.has('feed/feed-card.json'),'缺少兴趣卡展示配置。')
     const feed=json(get('feed/feed-card.json'),'缺少有效的兴趣卡展示配置。')
     check(Object.keys(feed).length>0,'兴趣卡展示配置为空。')
-    routing(files.get(routingPath))
-    let pages=0,assets=0,external=0
+    if(observation){
+      const cfg=json(get(routingPath),'需要只读路由材料。')
+      check(cfg.isCardTypeUpdating!==true&&!Object.hasOwn(cfg,'server_deploy_mode'),'只可单独观察缺少部署声明的离线候选。')
+    }else routing(files.get(routingPath))
+    let pages=0,assets=0,external=0,mapped=0
+    const {assetReader}=await import('./asset-references.mjs')
+    const references=assetReader(files,path=>readText(get(path)),media)
     for(const [prefix,label] of [['opencard/src/','卡面'],['src/','落地页']]){
       const configs=configNames.filter(p=>files.has(prefix+p))
       const entry=stem=>['','.tsx','.ts','.jsx','.js','.mjs','.ttml','/index.tsx','/index.jsx','/index.ts','/index.js']
@@ -153,26 +189,35 @@ async function inspect({files}={}) {
     for(const [name,bytes] of files){
       if(!/^(?:opencard\/src|src|feed)\//.test(name)||!/\.(?:[cm]?[jt]sx?|s?css|less|ttml|ttss|json)$/i.test(name))continue
       const text=readText(get(name))
+      if(/\.css$/i.test(name)){
+        const issue=checkCSS(text)
+        check(!issue,issue,'STYLE_STRUCTURE')
+      }
       check(!/<(?:web-?view|iframe)\b/i.test(text),'发现不支持的网页嵌入组件。')
-      // Check only literal asset references. Remote origin and rendering
-      // cannot be proven by matching a string.
-      for(const m of text.matchAll(/["'\x60]([^"'\x60\r\n]{1,2048})["'\x60]|url\(\s*([^'"\s()]{1,2048})\s*\)/g)){
-        const ref=m[1]??m[2],path=ref.split(/[?#]/,1)[0]
-        if(!media.test(path)||ref.includes('$'+'{'))continue
+      for(const {ref,mapped:viaMap,literalMedia} of references(name,text)){
+        check(typeof ref==='string','素材拼接不能在静态检查中确认。','ASSET_UNRESOLVED')
+        const path=ref.split(/[?#]/,1)[0]
+        if(!media.test(path)&&!literalMedia)continue
+        check(media.test(path)&&!ref.includes('$'+'{'),'素材地址不能在静态检查中确认。','ASSET_ADDRESS')
         if(/^https:\/\//i.test(path)){
           const url=new URL(ref)
-          check(!url.username&&!url.password&&!url.search,'素材地址含凭据或时效参数，需核对转存来源。')
+          check(!url.username&&!url.password&&!url.search,'素材地址含凭据或时效参数，需核对转存来源。','ASSET_ADDRESS')
           external++
+          if(viaMap)mapped++
           continue
         }
         const base=name.startsWith('opencard/')?'opencard/':''
         const local=path.startsWith('@/')?base+'src/'+path.slice(2):path.startsWith('/')?base+path.slice(1):posix.join(posix.dirname(name),path)
-        check(safe(local)&&files.get(local)?.length,'素材引用未登记、为空或地址不安全。')
+        check(safe(local),'素材地址越界或不符合本地路径规则。','ASSET_PATH')
+        // A literal can also be a key or a suffix joined to a remote base.
+        // Neither a filename match elsewhere nor syntax proves resolution.
+        check(files.has(local),'登记范围内无法按字面路径定位素材。需核实引用位置或动态拼接方式。','ASSET_UNRESOLVED')
+        check(files.get(local).length,'已登记的素材为空。','ASSET_EMPTY')
         assets++
       }
     }
-    return {ok:true,...none,pages,assets,external,report:'离线检查覆盖 '+pages+' 个卡面和落地页入口、'+assets+
-      ' 处本地素材引用。'+external+' 处远端素材未联网核实。未验证平台构建、交互或真机。'}
+    return {ok:true,...none,pages,assets,external,mapped,report:'离线检查覆盖 '+pages+' 个卡面和落地页入口、'+assets+
+      ' 处本地素材引用。'+external+' 处远端引用未联网核实，其中 '+mapped+' 处依赖运行时映射。未验证平台构建、交互或真机。'}
   }catch(e){return failed(e)}
 }
 
@@ -272,11 +317,13 @@ async function invoke(cli,args,cwd,signal,owner,sandboxOnly) {
     })
   }catch(e){
     // Never echo project details, stderr, session paths or vendor output.
-    if(cmd==='verify'&&sandboxOnly&&!signal?.aborted&&!e.killed&&e.stdout){
+    if(cmd==='verify'&&!signal?.aborted&&!e.killed&&e.stdout){
       let receipt
       try{receipt=JSON.parse(e.stdout)}catch{}
       const details=receipt?.error?.details
-      if(receipt?.ok===false&&receipt.error?.code==='CARD_VERIFY_FAILED'&&details?.full===true&&
+      if([receipt,receipt?.error,details].some(timedOut))throw new Denied('官方平台全量校验超时，未自动重试。','VERIFY_TIMEOUT')
+      if(details?.exitCode<0)throw new Denied('平台命令未正常结束，未自动重试。','VERIFY_INCOMPLETE')
+      if(sandboxOnly&&receipt?.ok===false&&receipt.error?.code==='CARD_VERIFY_FAILED'&&details?.full===true&&
         details.status==='completed'&&Number.isSafeInteger(details.exitCode)&&details.exitCode>0){
         return {data:details}
       }
@@ -292,7 +339,8 @@ async function invoke(cli,args,cwd,signal,owner,sandboxOnly) {
       if(['USAGE','OPEN_FAILED','NO_LANDING','SHOT_FAILED','DEV_NOT_READY','SESSION_NOT_OPEN',
           'BROWSER_RUNTIME_MISSING','CLOSE_FAILED','TIMEOUT','BROWSER_PROTOCOL_UNSUPPORTED'].includes(code))stage+=' '+code
     }
-    throw new Denied('官方 CLI '+stage+' 阶段'+reason+'，未自动重试。')
+    throw new Denied('官方 CLI '+stage+' 阶段'+reason+'，未自动重试。',
+      signal?.aborted?'CANCELLED':e.killed?'VERIFY_TIMEOUT':'CLI_EXIT')
   }
   check(!/available .*interest-card-cli upgrade|skills .*out of sync|project skills refreshed/i.test(result.stderr),
     '官方工具或技能有更新，请独立核对版本后再验收。')
@@ -302,13 +350,27 @@ async function invoke(cli,args,cwd,signal,owner,sandboxOnly) {
   const match=cmd==='browser'?body.protocol===1&&body.verb===args[1]&&
     body.session===args[args.indexOf('--session')+1]&&Array.isArray(body.artifacts)
     :names[cmd].includes(body.command)&&object(body.data)
-  check(body.ok===true&&match,'官方 CLI 回执缺失或命令不符。')
+  if(cmd==='verify'){
+    const rows=[body,body.data,body.error,body.error?.details]
+    check(!rows.some(timedOut),'官方平台全量校验超时，未自动重试。','VERIFY_TIMEOUT')
+    check(!rows.some(row=>row?.exitCode<0),'平台命令未正常结束，未自动重试。','VERIFY_INCOMPLETE')
+    check(body.error==null&&(!Object.hasOwn(body,'exitCode')||body.exitCode===0)&&
+      (!Object.hasOwn(body,'status')||['success','completed','ok'].includes(body.status))&&
+      ![body,body.data].some(row=>row?.success===false||row?.observationOnly||row?.failed||
+        row?.cancelled||row?.canceled||row?.aborted||row?.ok===false||row?.error!=null),
+      '官方平台校验回执存在失败或冲突标记。','VERIFY_FAILED')
+  }
+  check(body.ok===true&&match,'官方 CLI 回执缺失或命令不符。','CLI_PROTOCOL')
   return body
 }
 
 // The official command can succeed without attesting to a candidate. Do not
 // substitute a clean working copy or an unchanged remote HEAD for file proof.
 const versionKeys=['remoteRevision','remoteCommitId','remoteHead','remoteVersion','revision','commitId']
+// stdout often contains optimistic progress text. Only structured transport
+// and command fields matter. In particular, -1 is an incomplete outer run.
+const timedOut=row=>row&&(row.timedOut===true||row.timeout===true||
+  ['TIMEOUT','DEADLINE','TIMED_OUT'].includes(row.code)||['timeout','timed_out'].includes(row.status))
 const validVersion=v=>Number.isSafeInteger(v)&&v>=0||
   typeof v==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9.:_-]{0,199}$/.test(v)
 function statusStamp(data,g) {
@@ -393,7 +455,7 @@ async function verify({root,id,signal,authorize,cli,preview=false,sandboxOnly=fa
     const before=await status(),initial=statusStamp(before,g)
     const full=(await call('verify','--full','--timeout','600')).data
     check(full.full===true&&(full.exitCode===0||sandboxOnly&&Number.isSafeInteger(full.exitCode)&&full.exitCode>0)&&full.status==='completed'&&full.conversationId===g.conversation&&
-      (!Object.hasOwn(full,'projectId')||full.projectId===id),'平台全量校验尚未完成、失败或指向了其他项目。')
+      (!Object.hasOwn(full,'projectId')||full.projectId===id),'平台全量校验尚未完成、失败或指向了其他项目。','VERIFY_FAILED')
     commandPassed=full.exitCode===0
     const recheck=async()=>{
       const after=await status()
@@ -409,12 +471,18 @@ async function verify({root,id,signal,authorize,cli,preview=false,sandboxOnly=fa
     // Explicit observation of an existing sandbox never attests to the local
     // candidate. Reject contradictory identifiers even in observation mode.
     check(versionKeys.every(k=>!Object.hasOwn(before,k)||!Object.hasOwn(full,k)||full[k]===before[k]),changed)
+    let revisionHash
     if(!sandboxOnly){
       check(revision&&full[revision]===before[revision],
-        '缺少贯穿校验前后和全量回执的同一版本标识，无法确认本次候选。')
+        '缺少贯穿校验前后和全量回执的同一版本标识，无法确认本次候选。','REVISION_REQUIRED')
+      revisionHash=sha(JSON.stringify([id,g.conversation,revision,before[revision]]))
+      // A separate, trusted on-device observer can supply a complete, signed
+      // readback of this exact revision. Never override a contradictory manifest.
+      if(!Object.hasOwn(full,'manifest'))return {...none,ok:false,commandPassed,versionObserved,revisionHash,
+        code:'MANIFEST_REQUIRED',report:'平台全量命令已通过，候选验收未通过。缺少同版逐文件清单。'}
       const remote=manifestHash(full.manifest)
-      check(remote,'平台全量回执未提供有效的逐文件 SHA-256 清单，无法确认本次候选。')
-      check(remote===candidate,'平台清单与宿主候选的路径或文件摘要不一致。')
+      check(remote,'平台全量回执未提供有效的逐文件 SHA-256 清单，无法确认本次候选。','MANIFEST_INVALID')
+      check(remote===candidate,'平台清单与宿主候选的路径或文件摘要不一致。','MANIFEST_MISMATCH')
     }
     const screenshots=[]
     if(preview){
@@ -446,7 +514,7 @@ async function verify({root,id,signal,authorize,cli,preview=false,sandboxOnly=fa
     if(sandboxOnly)return {ok:commandPassed,commandPassed,verified:false,versionObserved,interactive:false,device:false,
       screenshots,report:(commandPassed?'沙箱校验通过。':'沙箱校验失败。')+
         '已取得三张预览。未绑定候选版本，未证明交互或真机体验。'}
-    return {ok:true,commandPassed,verified:true,versionObserved,interactive:false,device:false,screenshots,
+    return {ok:true,commandPassed,verified:true,versionObserved,revisionHash,interactive:false,device:false,screenshots,
       report:'官方沙箱全量校验通过，版本标识和文件清单与候选一致。'+
         (preview?'已核对三份 PNG 文件，尚未评图。':'')+
         '交互和真机体验尚未验证。'}
@@ -458,4 +526,91 @@ async function verify({root,id,signal,authorize,cli,preview=false,sandboxOnly=fa
 }
 
 const bindFile=path=>path==='feed/feed-card.json'
-export const adapter=Object.freeze({id:'douyin',bindingDirectory,cliName,resolveCli,matches,bindFile,protectedPath,inspect,inspectSupplement,stage,verify,plan})
+const buildFile=path=>/^(?:opencard\/)?(?:config\/(?:index|dev|prod)\.ts|tsconfig\.json|babel\.config\.js|package\.json|src\/index\.html|src\/styles\/tokens\.css)$/.test(path)
+// The ordinary token-name denylist remains in force for inventory, writes
+// and model input. Only explicitly requested local palette sheets qualify.
+async function validateBuildFile(path,bytes){
+  if(!buildFile(path))return false
+  if(!path.endsWith('.css'))return true
+  if(!Buffer.isBuffer(bytes)||bytes.length>64*1024)return false
+  const {clean}=await import('../../web/project-files.mjs')
+  let text
+  try{text=readText(bytes)}catch{return false}
+  const sensitive=/(?:https?|data|file):|password|passwd|secret|credential|cookie|bearer|authorization|api[-_ ]?key|access[-_ ]?token/i
+  if(!clean(text)||checkCSS(text)||sensitive.test(text)||text.includes('\\'))return false
+  // Inspect comments too. Only an isolated 40-hex revision in a comment
+  // is exempt from the long-identifier rule. At-rules remain forbidden in CSS.
+  let quote='',sheet=''
+  for(let i=0;i<text.length;i++){
+    if(text.startsWith('/*',i)){
+      if(quote)return false
+      const end=text.indexOf('*/',i+2)
+      if(end<0)return false
+      const body=text.slice(i+2,end).replace(/\b[a-f0-9]{40}\b/ig,'')
+      if(body.includes('/*')||/[a-z0-9_]{32,}/i.test(body))return false
+      i=end+1
+      continue
+    }
+    if(!quote&&/['"]/.test(text[i]))quote=text[i]
+    else if(quote===text[i])quote=''
+    sheet+=text[i]
+  }
+  sheet=sheet.trim()
+  const functions=sheet.replace(/\benv\(\s*safe-area-inset-(?:top|right|bottom|left)\s*\)/g,'0px')
+  if(quote||!sheet.endsWith('}')||sensitive.test(sheet)||!clean(sheet)||
+    /@|[a-z0-9_]{32,}|(?:url|image|image-set|src|attr|expression|paint|env)\s*\(/i.test(functions))return false
+  let count=0
+  for(const block of sheet.slice(0,-1).split('}')){
+    const parts=block.split('{')
+    if(parts.length!==2||!parts[0].split(',').every(s=>/^(?::root|html|body|page|[.#][a-z][\w-]*)$/i.test(s.trim())))return false
+    for(const item of parts[1].split(';')){
+      if(!item.trim())continue
+      const m=/^--([a-z][\w-]*)\s*:\s*([^:;{}]+)$/i.exec(item.trim())
+      if(!m||/(?:^|[-_])(?:key|auth|token|session|user|login)(?:$|[-_])/i.test(m[1])||
+        !/^[\p{L}\p{N}_.,%#'"\s()+*/-]+$/u.test(m[2])||++count>1024)return false
+    }
+  }
+  return count>0
+}
+const buildH5=async input=>(await import('./build.mjs')).buildH5(input)
+// This owner-only transform receives a tested JSON module from a sealed
+// order, not free-form CLI or browser arguments. Never infer a deployment.
+async function deploy(files,text){
+  const {deploymentPath,applyDeployment}=await import('./deployment.mjs')
+  const match=typeof text==='string'&&/^\s*\{\s*"server_deploy_mode"\s*:\s*"(none|vefaas)"\s*\}\s*$/.exec(text)
+  if(!match||!files.has(deploymentPath))throw Object.assign(Error('SCOPE'),{code:'SCOPE'})
+  const bytes=applyDeployment(files.get(deploymentPath),match[1])
+  routing(bytes)
+  return {path:deploymentPath,bytes}
+}
+const h5Profiles=Object.freeze(['taro-canvas-420','taro-canvas-host-420'])
+const surfaces=Object.freeze(['face','landing'])
+// The owner can approve individual static imports from the shared image
+// location. This selector receives verified source bytes, never a filesystem
+// handle. No project parser, module resolver or build configuration is run.
+const importedImages=Object.freeze({
+  source:path=>/^(?:opencard\/)?src\/.*\.[cm]?[jt]sx?$/i.test(path)&&!/\.d\.[cm]?ts$/i.test(path)&&
+    !/(?:^|[./_-])(?:tests?|specs?|__tests__)(?:[./_-]|$)/i.test(path),
+  target:path=>/^upload-assets\/[\p{L}\p{N}_-]+\.(?:png|jpe?g|webp|gif)$/u.test(path)&&
+    path===path.normalize('NFKC'),
+  async select(path,bytes){
+    if(!bytes.includes('upload-assets/'))return []
+    const {default:ts}=await import('../../web/node_modules/typescript/lib/typescript.js')
+    const tree=ts.createSourceFile(path,readText(bytes),ts.ScriptTarget.Latest,false)
+    if(tree.parseDiagnostics.length)return []
+    const results=[]
+    for(const node of tree.statements){
+      if(!ts.isImportDeclaration(node)||node.importClause?.isTypeOnly||
+        !ts.isStringLiteral(node.moduleSpecifier))continue
+      const bindings=node.importClause?.namedBindings
+      if(!node.importClause?.name&&bindings&&ts.isNamedImports(bindings)&&
+        bindings.elements.every(item=>item.isTypeOnly))continue
+      const spec=node.moduleSpecifier.text
+      if(!/^(?:\.\.\/)+upload-assets\/[^/]+$/.test(spec)||node.moduleSpecifier.getText(tree).slice(1,-1)!==spec)continue
+      const target=posix.join(posix.dirname(path),spec)
+      if(importedImages.target(target))results.push(target)
+    }
+    return results
+  }
+})
+export const adapter=Object.freeze({id:'douyin',surfaces,repairTarget,bindingDirectory,cliName,resolveCli,matches,bindFile,protectedPath,inspect,inspectSupplement,deploy,buildFile,validateBuildFile,buildH5,h5Profiles,canObserveLanding,stage,verify,plan,importedImages})

@@ -1,8 +1,9 @@
-// The 2.8.1 print-mode flag accepts only text. ACP supports in-memory images.
+// Use ACP for in-memory images on the audited Kimi CLI versions.
 // A fresh stdio server gets one session and one turn. No user paths or tools.
 import childProcess from 'node:child_process'
 import {createHash} from 'node:crypto'
 import {isDeepStrictEqual as equal} from 'node:util'
+import {inlineKimiImages, supportedKimiCli} from './kimi-version.mjs'
 
 export const reviewer = `---
 name: agent
@@ -150,8 +151,11 @@ export function reviewImages(cli, {cwd, env, signal, timeout, blocks, model, eff
       const r = row.result
       if (phase === 1) {
         check(r.protocolVersion === 1 && r.agentInfo?.name === 'Kimi Code CLI' &&
-          r.agentInfo.version === '2.8.1' && r.agentCapabilities?.promptCapabilities?.image === true,
+          supportedKimiCli(r.agentInfo.version) && r.agentCapabilities?.promptCapabilities?.image === true,
           'UNAVAILABLE')
+        // Refuse before starting a session, much less sending a prompt or
+        // still. An image-capable CLI need not support inline-only images.
+        check(inlineKimiImages(r.agentInfo.version), 'INLINE_REQUIRED')
         send('session/new', {cwd, mcpServers:[]})
       } else if (phase === 2) {
         sessionId = r.sessionId

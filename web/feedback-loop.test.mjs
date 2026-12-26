@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {randomUUID} from 'node:crypto'
 import {existsSync} from 'node:fs'
-import {mkdir,mkdtemp,realpath,rm,writeFile,unlink} from 'node:fs/promises'
+import {mkdir,mkdtemp,realpath,rm,writeFile,unlink,readFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createIntake} from './intake.mjs'
@@ -83,6 +83,7 @@ test('anonymous ticket → scoped approval → red test → repair → veto → 
   assert.equal(receipt.status,'accepted')
   assert.equal(receipt.repairs,2)
   assert.equal(receipt.calls,6)
+  assert.equal(receipt.incompleteCalls,undefined)
   assert.doesNotMatch(JSON.stringify(receipt),/PRIVATE|controller|counter|approval|补充/)
   assert.equal((await a.send('run',approval)).status,'accepted')
   await assert.rejects(a.send('run',changed.approval),{code:'FEEDBACK_BUSY'})
@@ -119,12 +120,80 @@ test('an uncertain charge blocks a second approval for the same ticket',options,
   assert.equal(failed.status,'check_usage')
   await assert.rejects(a.send('withdraw',approval),{code:'STALE'})
   assert.equal(failed.steps[0].input,77)
-  assert.equal((await a.receipt('alpha')).status,'check_usage')
+  assert.equal(failed.incompleteCalls,1)
+  const first=await a.receipt('alpha')
+  assert.equal(first.status,'check_usage')
+  assert.equal(first.incompleteCalls,1)
   const next=await a.preview({timeoutMs:180000})
   await assert.rejects(a.send('run',next.approval),{code:'FEEDBACK_BUSY'})
   await unlink(join(a.home,'.maoe-independent','feedback-receipts',a.key+'.json'))
   await assert.rejects(a.send('run',next.approval),{code:'FEEDBACK_BUSY'})
   assert.equal(calls,1)
+})
+
+test('024 unresolved calls count retained and newly missing receipts without counting live work',options,async t=>{
+  let calls=0,live
+  const a=await setup(t,async({model})=>{
+    calls++
+    if(calls===1)return {model,threadModel:model,rerouted:false,harness:'native-v1',input:33,output:12,
+      text:JSON.stringify({content:"import 'node:test';import 'node:assert/strict'"})}
+    if(calls===3)live=await a.receipt('alpha')
+    throw Object.assign(Error('PRIVATE'),{code:'UNAVAILABLE',stage:'EXIT',journal:'PRESENT',journalHint:'FAILED'})
+  })
+  const {approval}=await a.preview({maxRepairs:1})
+  assert.equal((await a.send('run',approval)).status,'check_usage')
+  const result=await a.send('retryReserved',approval)
+  assert.equal(result.status,'check_usage')
+  assert.equal(live.status,'running')
+  assert.equal(live.incompleteCalls,1)
+  assert.equal(result.incompleteCalls,2)
+  const row=await a.receipt('alpha')
+  assert.equal(row.incompleteCalls,2)
+  assert.equal(row.usageIncomplete,true)
+  assert.equal(row.calls,3)
+  assert.doesNotMatch(JSON.stringify(row),/PRIVATE|FAILED|EXIT|implement-|approval|counter|kimi/)
+  const file=join(a.home,'.maoe-independent','feedback-receipts',a.key+'.json')
+  const base=JSON.parse(await readFile(file,'utf8'))
+  const change=async patch=>{
+    await writeFile(file,JSON.stringify({...base,...patch}))
+    return a.receipt('alpha')
+  }
+  const old=await change({incompleteCalls:undefined})
+  assert.equal(old.usageIncomplete,true)
+  assert.equal(old.incompleteCalls,undefined)
+  const crash=await change({status:'running',incompleteCalls:1,pid:2147483647,pending:true})
+  assert.equal(crash.status,'check_usage')
+  assert.equal(crash.incompleteCalls,2)
+  for(const incompleteCalls of [-1,0,1.5,4,'PRIVATE']){
+    assert.deepEqual(await change({incompleteCalls}),{status:'unavailable'})
+  }
+  assert.equal(calls,3)
+})
+
+test('024 a failed reserved retry keeps the prior unknown call on the originating ticket',options,async t=>{
+  let calls=0
+  const a=await setup(t,async({model})=>{
+    calls++
+    if(calls===2)throw Object.assign(Error(),{code:'UNAVAILABLE',observed:{partialInput:42}})
+    const data=calls===1?{content:"import test from 'node:test';import assert from 'node:assert/strict';"+
+      "import {increment} from './counter.mjs';test('negative',()=>assert.equal(increment(-1),0))"}:
+      {files:{[mod]:'export const increment=x=>x-1'}}
+    return {model,threadModel:model,rerouted:false,harness:'native-v1',input:45,output:13,text:JSON.stringify(data)}
+  })
+  const {approval}=await a.preview({maxRepairs:1})
+  assert.equal((await a.send('run',approval)).status,'check_usage')
+  const result=await a.send('retryReserved',approval)
+  assert.equal(result.status,'failed')
+  assert.equal(result.steps[1].input,42)
+  const row=await a.receipt('alpha')
+  assert.equal(row.usageIncomplete,true)
+  assert.equal(row.incompleteCalls,1)
+  assert.equal(row.calls,3)
+  const next=await a.preview({timeoutMs:180000})
+  await assert.rejects(a.send('run',next.approval),{code:'FEEDBACK_BUSY'})
+  await unlink(join(a.home,'.maoe-independent','feedback-receipts',a.key+'.json'))
+  await assert.rejects(a.send('run',next.approval),{code:'FEEDBACK_BUSY'})
+  assert.equal(calls,3)
 })
 
 test('023 explicit withdrawal retains the old receipt and permits a separately approved replacement',options,async t=>{

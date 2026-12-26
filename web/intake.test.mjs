@@ -255,6 +255,23 @@ test('paths, hidden configuration, symlinks and hard links cannot grant a source
   await assert.rejects(api.request({action:'open',id:'aa',root:b.root}))
   await assert.rejects(api.request({action:'catalog',source:true}))
 })
+test('025 pending migration blocks competing metadata writes and parked adoption requires explicit activation',async t=>{
+  const {api,cfg,store,path}=await fixture(t,true)
+  const p=await cfg('aa')
+  await api.register(p)
+  const pending=join(store,'..','registry-migrations','aa','pending')
+  await mkdir(pending,{recursive:true,mode:0o700})
+  for(const op of ['park','save','handoff','restore'])
+    await assert.rejects(api.update('aa',op),{code:'MIGRATION_PENDING'})
+  await assert.rejects(api.git('aa',{initialize:true}),{code:'MIGRATION_PENDING'})
+  assert.equal((await api.update('aa','check')).changed,false)
+  await rm(pending,{recursive:true})
+  const record=path('aa','project.json')
+  const paused={...JSON.parse(await readFile(record)),parked:true,activationRequired:true}
+  await writeFile(record,JSON.stringify(paused))
+  await assert.rejects(api.update('aa','restore'),{code:'ACTIVATION_REQUIRED'})
+  assert.deepEqual(JSON.parse(await readFile(record)),paused)
+})
 test('saved versions retain original relative paths, block stale approval and detect tampering',async t=>{
   const {api,cfg,load,path}=await fixture(t)
   const a=await cfg('aa')

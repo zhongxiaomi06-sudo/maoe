@@ -10,6 +10,17 @@ const statuses=['running','failed','stopped','interrupted','check_usage','needs_
 const stages=['test','implement','validate','review','package','accept','tests','ui','return']
 const check=(value,code='STORAGE')=>{if(!value)throw Object.assign(Error(code),{code})}
 
+// The old reservation and its unconfirmed step describe the same call.
+// A live dispatch only joins the count when it freezes without a receipt.
+export function usageSummary(state){
+  const nodes=new Set((state?.steps??[]).filter(s=>s.unconfirmed===true).map(s=>s.node))
+  if(state?.reservedRetry)nodes.add(state.reservedRetry.node)
+  if(state?.status==='check_usage')nodes.add(state.pending?.node)
+  if(!nodes.size)return {}
+  if(nodes.has(undefined))return {usageIncomplete:true}
+  return {usageIncomplete:true,incompleteCalls:nodes.size}
+}
+
 async function location(base,key,create){
   check(uuid.test(key),'FEEDBACK')
   await directory(base)
@@ -27,13 +38,23 @@ export async function feedbackReceipt(base,key,project,source){
     check(row.key===key&&row.project===project&&typeof approval==='string'&&/^[a-f0-9]{64}$/.test(approval)&&
       statuses.includes(status)&&stages.includes(phase)&&Number.isSafeInteger(updated)&&updated>0&&
       [calls,repairs,tests,reviews].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=64))
-    let current=status
+    let current=status,incompleteCalls=row.incompleteCalls
+    if(incompleteCalls!==undefined)check(row.usageIncomplete===true&&
+      Number.isSafeInteger(incompleteCalls)&&incompleteCalls>0&&incompleteCalls<=calls)
     if(status==='running'){
       check(Number.isSafeInteger(row.pid)&&row.pid>0)
       try{process.kill(row.pid,0)}
-      catch{current=row.pending?'check_usage':'interrupted'}
+      catch{
+        current=row.pending?'check_usage':'interrupted'
+        if(row.pending&&(incompleteCalls!==undefined||row.usageIncomplete!==true)){
+          incompleteCalls=(incompleteCalls??0)+1
+          check(incompleteCalls<=calls)
+        }
+      }
     }
-    return {approval,status:current,phase,calls,repairs,tests,reviews,updated}
+    return {approval,status:current,phase,calls,repairs,tests,reviews,updated,
+      ...(row.usageIncomplete===true||current==='check_usage'?{usageIncomplete:true}:{}),
+      ...(incompleteCalls!==undefined?{incompleteCalls}:{})}
   }catch(e){if(e.code!=='ENOENT')throw e}
 }
 
@@ -49,12 +70,12 @@ export async function checkFeedbackOrder(base,meta,action,started){
   // Loss of either one must not turn this ticket into a fresh dispatch.
   if(prior){
     if(prior.approval===meta.approval)check(action!=='run','FEEDBACK_BUSY')
-    else check(replaceable(prior.status),'FEEDBACK_BUSY')
+    else check(!prior.usageIncomplete&&replaceable(prior.status),'FEEDBACK_BUSY')
   }
   let own=false
   for await(const order of started()){
     if(order.meta.approval===meta.approval)own=true
-    else check(replaceable(order.state.status),'FEEDBACK_BUSY')
+    else check(!order.state.reservedRetry&&replaceable(order.state.status),'FEEDBACK_BUSY')
   }
   check(own===(action!=='run'),'FEEDBACK_BUSY')
 }
@@ -65,6 +86,7 @@ export async function publishFeedback(base,meta,state){
   const path=await location(base,key,true)
   const row={key,project,approval:meta.approval,status:state.status,updated:state.updated,
     source:meta.stamp.ticket?.source,
+    ...usageSummary(state),
     ...(state.status==='running'?{pid:state.pid,pending:Boolean(state.pending)}:{}),
     phase:state.status==='accepted'?'accept':state.phase,repairs:state.repairs,
     tests:state.steps.filter(s=>s.phase==='tests').length,

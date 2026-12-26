@@ -161,6 +161,11 @@ def launcher(key):
 def profile(key, *, allow_main=False):
     check(bool(ID.fullmatch(key)) and (allow_main or key != "maoe"), "请选择登记过的业务项目")
     info = read(private(private(REGISTRY) / key) / "project.json")
+    check("activationRequired" not in info, "换根后需要单独确认启用")
+    check(
+        not os.path.lexists(REGISTRY.parent.parent / "registry-migrations" / key / "pending"),
+        "登记迁移尚未收尾，请先核对恢复记录",
+    )
     check(info["id"] == key and info["parked"] is False, "项目已停用或标识不符")
     root = Path(info["root"])
     st = root.lstat()
@@ -290,7 +295,20 @@ def seed_registration(home, master):
     versions = private(REGISTRY / key / "versions")
     snapshot = read(versions / (version + ".json"), 8 * 1024 * 1024)
     files = snapshot["files"]
-    index = {"id": key, "include": master["include"], "files": files}
+    index = {"id": key, "include": master["include"]}
+    if "documentIndex" in master:
+        policy = master["documentIndex"]
+        check(
+            isinstance(policy, dict)
+            and set(policy) == {"version", "references"}
+            and type(policy["version"]) is int
+            and policy["version"] == 1
+            and isinstance(policy["references"], list)
+            and snapshot.get("documentIndex") == policy,
+            "文档索引策略异常",
+        )
+        index["documentIndex"] = {"version": 1, "references": policy["references"]}
+    index["files"] = files
     canonical = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode()
     check(
         snapshot["version"] == version
@@ -310,6 +328,7 @@ def seed_registration(home, master):
         "group",
         "name",
         "include",
+        "documentIndex",
         "focus",
         "rules",
         "origin",
@@ -321,19 +340,68 @@ def seed_registration(home, master):
     local = {k: master[k] for k in fields if k in master}
     local.update(references=[], previous=None)
     skipped = {k: snapshot.get("skipped", {}).get(k, 0) for k in ("linked", "large")}
+    local_index = dict(version=version, files=files, skipped=skipped)
+    if "documentIndex" in index:
+        local_index["documentIndex"] = index["documentIndex"]
     for path, value in (
         (entry / "project.json", local),
         (
             entry / "versions" / (version + ".json"),
-            dict(version=version, files=files, skipped=skipped),
+            local_index,
         ),
     ):
         path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         path.chmod(0o600)
 
 
-def create(key, linked=False):
+def check_index(master):
+    """Check the live document policy with the controller before mirroring a full lab."""
+    result = subprocess.run(
+        [node(ROOT), "tools/intake.mjs", "check", master["id"]],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=True,
+        env=controller_env(),
+    )
+    evidence = json.loads(result.stdout)
+    check(
+        evidence["id"] == master["id"]
+        and evidence["version"] == master["version"]
+        and evidence["changed"] is False
+        and not evidence.get("skipped"),
+        "主登记版本已变更或存在漏扫，先复核",
+    )
+
+
+def verify_existing(key):
+    """Probe the exact recorded origin without provisioning any Git metadata."""
+    result = subprocess.run(
+        [node(ROOT), "tools/visibility.mjs", key, "--preview"],
+        cwd=ROOT,
+        env=controller_env(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    check(result.returncode == 0, "无法复核已绑定的 GitHub 仓库")
+    data = json.loads(result.stdout)
+    check(
+        data.get("readOnly") is True
+        and data["id"] == key
+        and data["pinned"] == data["observed"]
+        and data["observed"] in ("public", "private"),
+        "仓库绑定有变化",
+    )
+
+
+def create(key, linked=False, release=None):
     master = profile(key)
+    if release:
+        check("documentIndex" in master and not linked, "请先核对文档索引并从独立副本开始")
+        ref = installed_release(release)
+        verify_existing(key)
     with lock(private(LABS, True)):
         dest = LABS / key
         check((ROOT.parent / "binding.json").exists() is False, "请从主窗口创建副本")
@@ -357,6 +425,20 @@ def create(key, linked=False):
             )
             head = git(tool, "rev-parse", "HEAD")
             check(head == git(ROOT, "rev-parse", "HEAD"), "主仓版本变更，请重试")
+            if release:
+                git(tool, "fetch", "--no-tags", "--no-recurse-submodules", str(ROOT), ref)
+                check(git(tool, "rev-parse", "FETCH_HEAD") == release, "版本已变化")
+                git(
+                    tool,
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "merge",
+                    "--ff-only",
+                    "--no-overwrite-ignore",
+                    release,
+                )
+                head = git(tool, "rev-parse", "HEAD")
+                check(head == release and installed_release(release) == ref, "版本已变化")
             remote = git(ROOT, "remote", "get-url", "origin")
             check(
                 bool(re.fullmatch(r"(https://github.com/|git@github.com:)[\w.-]+/[\w.-]+", remote)),
@@ -365,10 +447,16 @@ def create(key, linked=False):
             git(tool, "remote", "set-url", "origin", remote)
             git(tool, "switch", "-qc", branch)
             port = port_for_lab()
-            if linked:
+            if linked or "documentIndex" in master:
+                if not linked:
+                    check_index(master)
+                    clone_dependencies(tool)
                 seed_registration(home, master)
                 check(profile(key) == master, "主登记已变化，请重新关联")
-                ensure_git(key)
+                if release:
+                    verify_existing(key)
+                else:
+                    ensure_git(key)
             else:
                 ensure_git(key)
                 clone_dependencies(tool)
@@ -433,7 +521,9 @@ def binding(key):
     info = read(private(projects / key) / "project.json")
     check(
         not info["parked"]
+        and "activationRequired" not in info
         and all(info[k] == master[k] for k in ("id", "root", "identity", "include"))
+        and info.get("documentIndex") == master.get("documentIndex")
         and info["references"] == [],
         "副本和主登记不一致",
     )
@@ -554,7 +644,20 @@ def order(key, action, sha=None, *, media=False, engineer=False):
     check(not (media and engineer), "订单入口异常")
     allowed = ("preview", "run") if media else ("preview", "run", "stop", "status")
     if engineer:
-        allowed += ("resume", "accept", "history", "replay", "platform", "withdraw")
+        allowed += (
+            "resume",
+            "accept",
+            "acceptNative",
+            "history",
+            "replay",
+            "platform",
+            "withdraw",
+            "compose",
+            "composeNative",
+        )
+        allowed += ("retryReserved", "retryAfterWait", "retryFailedRepair", "retryReviewedRepair")
+        allowed += ("auditReceipts", "auditBaseline", "auditFailures", "auditDrift")
+        allowed += ("retryTruncated", "retryTruncatedAfterWait", "planContinuation", "continueOnce")
     check(action in allowed, "订单操作异常")
     check(
         sha is None if action in ("preview", "history") else SHA.fullmatch(sha or ""),
@@ -574,7 +677,20 @@ def order(key, action, sha=None, *, media=False, engineer=False):
         check(linked(key, record), "请先关联本项目")
 
     # Inherit stdin without copying the order or storing the request in argv.
-    if action not in ("status", "stop", "history", "withdraw"):
+    audits = ("auditReceipts", "auditBaseline", "auditFailures", "auditDrift")
+    # Continuation verifies the existing cloud contract. Never initialize or repair Git here.
+    exempt = (
+        "status",
+        "stop",
+        "history",
+        "withdraw",
+        "compose",
+        "composeNative",
+        "acceptNative",
+        "planContinuation",
+        "continueOnce",
+    )
+    if action not in (*exempt, *audits):
         verify()
         ensure_git(key)
     if media:
@@ -594,6 +710,12 @@ def run(key, no_open, models, offline=False):
             not shared
             and (tool / "native/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js").is_file()
         )
+        if installed and "documentIndex" in profile(key):
+            # Legacy checkouts cannot enforce the new document boundary.
+            # Keep the private HOME and any local tool edits untouched.
+            compatible = (tool / "web/doc-index.mjs").is_file()
+            check(compatible or not models, "独立模型模式需要支持文档索引的工具副本")
+            installed = compatible
         check(not models or installed, "轻量副本没有独立依赖，不能使用 --models")
         ensure_git(key)
         if shared or not installed:
@@ -615,26 +737,95 @@ def run(key, no_open, models, offline=False):
         return supervise(args, tool, env, verify)
 
 
-def refresh(key):
-    """Only advance to a local, clean main. Never overwrite a project experiment."""
+def installed_release(commit):
+    """A named local RC must exactly match the controller, even uncommitted 025 files.
+
+    No git add, index writes, checkouts, cache refresh or expansion of .gitignore.
+    Only regular files already in the explicitly selected release may be read.
+    """
+    check(isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit), "版本编号无效")
+    ref = "refs/maoe/releases/" + commit
+    check(git(ROOT, "rev-parse", "--verify", ref + "^{commit}") == commit, "未登记该工具版本")
+    git(ROOT, "merge-base", "--is-ancestor", "HEAD", commit)
+    entries = {}
+    for item in git(ROOT, "ls-tree", "-rz", commit).rstrip("\0").split("\0"):
+        header, name = item.split("\t", 1)
+        mode, kind, blob = header.split(" ")
+        check(kind == "blob" and mode in ("100644", "100755"), "不允许链接或嵌套仓库")
+        entries[name] = (mode, blob)
+    actual = git(ROOT, "ls-files", "-z", "-c", "-o", "--exclude-standard").rstrip("\0").split("\0")
+    check(set(actual) == set(entries) and len(actual) == len(entries), "主控存在未复核的文件")
+    for name, (mode, blob) in entries.items():
+        path = ROOT / name
+        st = path.lstat()
+        check(
+            path.resolve() == path
+            and path.is_file()
+            and st.st_nlink == 1
+            and st.st_uid == os.getuid()
+            and st.st_size <= 32 * 1024 * 1024
+            and bool(st.st_mode & 0o111) == (mode == "100755"),
+            "工具文件身份异常",
+        )
+        content = path.read_bytes()
+        # Git object identity, not an authentication signature.
+        actual_hash = hashlib.sha1(b"blob %d\0" % len(content) + content, usedforsecurity=False)
+        check(actual_hash.hexdigest() == blob, "主控内容与已复核版本不一致")
+    return ref
+
+
+def refresh(key, release=None):
+    """Advance to clean main or an exact host snapshot. Never overwrite a lab."""
     folder, tool, _, record = binding(key)
     with lock(folder), project_lock(record["identity"]):
         check(binding(key)[3] == record, "绑定已变化，请重新复核")
-        check(
-            git(ROOT, "branch", "--show-current") == "main"
-            and not git(ROOT, "status", "--porcelain"),
-            "请先切换到已核对且干净的主线",
-        )
-        check(
-            git(tool, "branch", "--show-current") == record["branch"]
-            and not git(tool, "status", "--porcelain"),
-            "副本有未提交的改动或分支不符",
-        )
-        target = git(ROOT, "rev-parse", "HEAD")
+        if release is None:
+            check(
+                git(ROOT, "branch", "--show-current") == "main"
+                and not git(ROOT, "status", "--porcelain"),
+                "请先切换到已核对且干净的主线",
+            )
+            ref = "refs/heads/main"
+        else:
+            ref = installed_release(release)
+        head = git(tool, "rev-parse", "HEAD")
+        original = dict(record)
+
+        def unchanged(expected, branch):
+            check(
+                not git(
+                    tool,
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignore-submodules=none",
+                )
+                and all(
+                    row.startswith("H ")
+                    for row in git(tool, "ls-files", "-vz").rstrip("\0").split("\0")
+                )
+                and binding(key)[3] == original
+                and git(tool, "branch", "--show-current") == branch
+                and git(tool, "rev-parse", "HEAD") == expected,
+                "副本有未提交的改动、绑定变更或分支不符",
+            )
+
+        unchanged(head, record["branch"])
+        target = release or git(ROOT, "rev-parse", "HEAD")
         if target == record["base"]:
+            git(tool, "merge-base", "--is-ancestor", target, "HEAD")
             print(target)
             return
-        git(tool, "fetch", "--no-tags", str(ROOT), "refs/heads/main")
+        git(
+            tool,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            str(ROOT),
+            ref,
+        )
         check(git(tool, "rev-parse", "FETCH_HEAD") == target, "主线已变动")
         git(tool, "merge-base", "--is-ancestor", record["base"], target)
         check(
@@ -651,18 +842,32 @@ def refresh(key):
             ),
             "依赖版本变化，请先独立安装并复核",
         )
-        head = git(tool, "rev-parse", "HEAD")
         ancestor = git(tool, "merge-base", target, head)
         check(ancestor in (target, head), "有独立提交，请先在副本整理并复测，未覆盖")
         if ancestor == head and head != target:
-            git(tool, "merge", "--ff-only", target)
-        record["base"] = target
-        if git(tool, "rev-parse", "HEAD") == target:
-            record["branch"] = "lab/" + secrets.token_hex(8)
-            git(tool, "switch", "-qc", record["branch"])
+            if release:
+                check(installed_release(release) == ref, "主控已变化")
+            unchanged(head, record["branch"])
+            git(
+                tool,
+                "-c",
+                "core.hooksPath=/dev/null",
+                "merge",
+                "--ff-only",
+                "--no-overwrite-ignore",
+                target,
+            )
+        expected = target if ancestor == head else head
+        unchanged(expected, record["branch"])
+        new = dict(record, base=target)
+        if expected == target:
+            new["branch"] = "lab/" + secrets.token_hex(8)
+            git(tool, "-c", "core.hooksPath=/dev/null", "switch", "-qc", new["branch"])
+        unchanged(expected, new["branch"])
         with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as tmp:
-            json.dump(record, tmp, indent=2)
+            json.dump(new, tmp, indent=2)
         os.replace(tmp.name, folder / "binding.json")
+        record.update(new)
         print(target)
 
 
@@ -799,6 +1004,9 @@ def main():
         ),
     )
     parser.add_argument("id", nargs="?")
+    parser.add_argument(
+        "--release", metavar="COMMIT", help="create 或 refresh 使用，精确核对本机已复核版本"
+    )
     parser.add_argument("--no-open", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--models", action="store_true")
@@ -807,8 +1015,31 @@ def main():
     command.add_argument("--approve", metavar="SHA")
     command.add_argument("--stop", metavar="SHA")
     command.add_argument("--status", metavar="SHA")
+    command.add_argument(
+        "--audit-receipts", metavar="SHA", help="只读核验本单全部 Kimi 步骤，不派单或核销占用"
+    )
     command.add_argument("--resume", metavar="SHA")
+    command.add_argument(
+        "--audit-baseline", metavar="SHA", help="仅对照本机审批范围和执行位，不核验远端或授予执行权"
+    )
+    command.add_argument(
+        "--audit-failures", metavar="SHA", help="仅在临时沙箱复放两次验证失败的匿名单模块合同"
+    )
+    command.add_argument(
+        "--audit-drift", metavar="SHA", help="只读核对差异类别，可从标准输入提供一个旧文档摘要"
+    )
+    command.add_argument(
+        "--plan-continuation", metavar="SHA", help="只读检查旧工单的文档漂移和可用续作范围"
+    )
+    command.add_argument(
+        "--continue-once", metavar="SHA", help="仅读取标准输入中的本次确认，使用原工单剩余额度"
+    )
     command.add_argument("--accept", metavar="SHA")
+    command.add_argument(
+        "--accept-native",
+        metavar="SHA",
+        help="单独授权同版原生复检及验收，可能唤醒平台服务，不上传或发布",
+    )
     command.add_argument(
         "--replay", metavar="SHA", help="按标准输入映射，在本机复放已交付工单的冻结测试"
     )
@@ -816,10 +1047,46 @@ def main():
         "--platform", metavar="SHA", help="单独授权原生全量校验，可能唤醒远端开发服务"
     )
     command.add_argument("--withdraw", metavar="SHA", help="关闭未验收工单并保留历史")
+    command.add_argument("--compose", metavar="SHA", help="按已验收工程单预览、组装和复检私有候选")
+    command.add_argument(
+        "--compose-native",
+        metavar="SHA",
+        help="单独授权组合候选原生校验，可能唤醒平台服务，不上传或发布",
+    )
+    command.add_argument(
+        "--retry-reserved", metavar="SHA", help="仅在逐单明确同意后，保留未知占用并重试首次实现一次"
+    )
+    command.add_argument(
+        "--retry-after-wait", metavar="SHA", help="仅经额外授权，给尚未重试的过期单补回至多 15 分钟"
+    )
+    command.add_argument(
+        "--retry-failed-repair",
+        metavar="SHA",
+        help="须另行逐单授权，仅补一次未回执的返工，限 15 分钟",
+    )
+    command.add_argument(
+        "--retry-reviewed-repair",
+        metavar="SHA",
+        help="仅经独立授权，补一次首版通过测试、复核否决后失联的返工，限 15 分钟",
+    )
     command.add_argument("--history", action="store_true")
+    command.add_argument(
+        "--retry-truncated", metavar="SHA", help="仅经逐单批准，首次实现明确截断后短实现一次"
+    )
+    command.add_argument(
+        "--retry-truncated-after-wait",
+        metavar="SHA",
+        help="仅经逐单批准补时且原单已过期，短实现一次，最多补回 15 分钟",
+    )
     parser.add_argument("--approved", help="人工核对过的完整提交 SHA，只有 pr 会发布")
     args = parser.parse_args()
     check(args.id or args.action in ("connections", "connect-all"), "需要项目标识")
+    check(
+        args.release is None
+        or args.action in ("refresh", "create")
+        and re.fullmatch(r"[0-9a-f]{40}", args.release),
+        "--release 仅用于 refresh 或 create 的完整提交号",
+    )
     check(
         (args.action == "pr") == (args.approved is not None), "发布必须给出 --approved 和完整提交"
     )
@@ -834,11 +1101,26 @@ def main():
                 ("run", args.approve),
                 ("stop", args.stop),
                 ("status", args.status),
+                ("auditReceipts", args.audit_receipts),
+                ("auditBaseline", args.audit_baseline),
+                ("auditFailures", args.audit_failures),
+                ("auditDrift", args.audit_drift),
+                ("planContinuation", args.plan_continuation),
+                ("continueOnce", args.continue_once),
                 ("resume", args.resume),
                 ("accept", args.accept),
+                ("acceptNative", args.accept_native),
                 ("replay", args.replay),
                 ("platform", args.platform),
                 ("withdraw", args.withdraw),
+                ("compose", args.compose),
+                ("composeNative", args.compose_native),
+                ("retryReserved", args.retry_reserved),
+                ("retryAfterWait", args.retry_after_wait),
+                ("retryFailedRepair", args.retry_failed_repair),
+                ("retryReviewedRepair", args.retry_reviewed_repair),
+                ("retryTruncated", args.retry_truncated),
+                ("retryTruncatedAfterWait", args.retry_truncated_after_wait),
             )
             if val is not None
         ),
@@ -856,7 +1138,7 @@ def main():
         print(json.dumps({"id": args.id, "connected": False}))
         return 0
     if args.action == "create":
-        create(args.id)
+        create(args.id, release=args.release)
     elif args.action in ("check", "save", "handoff"):
         folder, _, home, record = binding(args.id)
         with lock(folder):
@@ -871,7 +1153,7 @@ def main():
                 check=True,
             )
     elif args.action == "refresh":
-        refresh(args.id)
+        refresh(args.id, args.release)
     elif args.action == "protect":
         protect(args.id)
     elif args.action == "run":

@@ -6,31 +6,35 @@ import {lstat,open,readdir,realpath} from 'node:fs/promises'
 import {homedir} from 'node:os'
 import {isAbsolute,join,resolve,sep} from 'node:path'
 import {adapterFor} from './adapter-registry.mjs'
+import {documentFolder,documentRoot,documents,indexedDocument,ordinary,proofVersion,safe,
+  specificationPath,referencePath,validDocumentIndex} from './doc-index.mjs'
+export {privateSegment} from './doc-index.mjs'
 
 const check=(ok,code='SCOPE')=>{if(!ok)throw Object.assign(Error(code),{code})}
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex')
 const lookup=path=>lstat(path).catch(e=>{if(e.code!=='ENOENT')throw e})
-const excluded=/^(?:node_modules|vendor|cache|coverage|target|out|output|generated|build|dist|tmp|venv|__pycache__|logs?|evidence|reports?|fixtures|archives?|backups?|data|uploads?|local|runtime|third_party)$/i
-// Shared with model-facing path checks. Keep this predicate pure: indexing
-// must not load the user's optional redaction dictionaries or any account.
-const sensitive=/(?:^|[^a-z0-9])(?:auth|oauth|passwords?|passwd|tokens?|creds?|credentials?|secrets?|secrets?keys?|private|personal|owner[-_. ]?preferences|accounts?|sessions?|api[-_ ]?keys?|keys?|keychain|memories|cookies?|certs?|certificates?|config|configuration|settings?|env|id_rsa|id_ed25519|lock|lockfile|snapshots?|fixtures?|backups?|dumps?|logs?|local|dist|build|out|target|coverage|vendor|node_modules|generated|min|bundle)(?:[^a-z0-9]|$)|密钥|凭据|密码|隐私|私密|账号|简历|个人信息/i
-export function privateSegment(name){
-  const normalized=name.normalize('NFKC')
-  const words=normalized.replace(/([A-Z]+)([A-Z][a-z])/g,'$1-$2').replace(/([a-z\d])([A-Z])/g,'$1-$2')
-  return sensitive.test(normalized)||sensitive.test(words)
-}
 const source=/\.(?:[cm]?[jt]sx?|py|rs|sh|css|scss|less|html|vue|svelte|go|swift|ttml|ttss|wxml|wxss)$/i
 const asset=/\.(?:avif|bmp|gif|ico|jpe?g|png|svg|webp|woff2?|ttf|otf|aac|m4a|mp3|ogg|opus|wav|flac|mp4|mov|webm|glb|gltf)$/i
-const documents=new Set(['AGENTS.md','DESIGN.md','README.md','HANDOFF.md'])
 const dependencies=new Set(['package.json','package-lock.json','npm-shrinkwrap.json',
   'pnpm-lock.yaml','yarn.lock','bun.lock','bun.lockb','pyproject.toml','uv.lock','poetry.lock','Cargo.toml','Cargo.lock'])
 const routes=new Set(['app.json','pages.json','routes.json','route.json','router.json','sitemap.json'])
 const canonical=name=>name.normalize('NFKC').toLowerCase()
-const safe=name=>typeof name==='string'&&name.length>0&&name===name.trim()&&name.isWellFormed()&&
-  !name.startsWith('.')&&!name.endsWith('.')&&!/[\\/:"\x00-\x1f\x7f]/.test(name)&&Buffer.byteLength(name)<=255
-const ordinary=name=>safe(name)&&!excluded.test(name)&&!privateSegment(name)
 const routing=name=>ordinary(name)&&/^[\p{L}\p{N}][\p{L}\p{N}_-]*-routing\.json$/u.test(name)
 const publicConfig=(rel,name)=>routing(name)||(rel==='config'&&name==='index.ts')
+
+// Reporting labels for already-indexed rows only. These never grant access.
+export function indexCategory(rel){
+  const name=rel.split('/').at(-1)
+  if(specificationPath(rel))return 'SPEC'
+  if(referencePath(rel))return 'REFERENCE'
+  if(documents.includes(name))return name.slice(0,-3)
+  if(dependencies.has(name))return 'DEPENDENCY'
+  if(routes.has(name)||routing(name))return 'ROUTE'
+  if(asset.test(name)||name.endsWith('.bin'))return 'ASSET'
+  if(publicFile(rel,name)||rel==='config/index.ts')return 'CONFIG'
+  if(/\.(?:css|scss|less|ttss|wxss)$/i.test(name))return 'STYLE'
+  return source.test(name)?'SOURCE':'OTHER'
+}
 
 // Fixed, public configuration names. Never generalize this to *.config.ts.
 function publicFile(rel,name){
@@ -44,18 +48,38 @@ function eligible(rel,id){
   if(parts.at(-1)==='config')return parts.slice(0,-1).every(ordinary)&&publicConfig(parts.join('/'),name)
   if(!parts.every(ordinary))return false
   if(publicFile(rel,name))return true
-  return ordinary(name)&&(source.test(name)||asset.test(name)||documents.has(name)||adapterFor(id)?.bindFile?.(rel)||
+  return ordinary(name)&&(source.test(name)||asset.test(name)||documents.includes(name)||adapterFor(id)?.bindFile?.(rel)||
     routes.has(name)||routing(name)||(/\.json$/.test(name)&&(parts.some(p=>/^(routes?|router)$/.test(p))||
       /[.-]routes?\.json$/.test(name)))||
     (/\.bin$/.test(name)&&parts.some(p=>/^(assets?|models?)$/.test(p))))
 }
-const limit=rel=>(asset.test(rel)||/\.(?:bin|lockb)$/.test(rel)?32:2)*1024*1024
+const MiB=1024*1024
+// This is a local proof budget only. Neither source selection nor model
+// delivery uses it. A binary dependency lock is not a media asset.
+const media=rel=>asset.test(rel)||rel.endsWith('.bin')
+const html=rel=>/\.html$/i.test(rel)
+const limit=(rel,extended=false)=>
+  (media(rel)||rel.endsWith('.lockb')?32:extended&&html(rel)?8:2)*MiB
 const validPath=rel=>typeof rel==='string'&&Buffer.byteLength(rel)<=400&&
   rel.split('/').length<=21&&rel.split('/').every(safe)
-export function validInclude(include){
-  return Array.isArray(include)&&include.length>0&&include.length<=48&&
-    include.every(n=>safe(n)&&n.length<=100&&(ordinary(n)||n==='config'||publicFile(n,n)))&&
-    new Set(include.map(canonical)).size===include.length
+// Registration remains top-level by default. Only already migrated profiles
+// can carry an exact, non-recursive adapter image grant. No glob or directory
+// prefix is inferred from a single file and no text type can be admitted.
+const adapterImage=(id,path)=>validPath(path)&&
+  path.split('/').length===2&&path.split('/').every(ordinary)&&asset.test(path)&&
+  adapterFor(id)?.importedImages?.target(path)===true
+const imageGrant=(profile,path)=>!!profile?.documentIndex&&adapterImage(profile.id,path)
+export function inProofScope(profile,path){
+  return profile.include.includes(path.split('/')[0])||
+    profile.include.includes(path)&&imageGrant(profile,path)
+}
+export function validInclude(include,profile){
+  if(!Array.isArray(include)||!include.length||include.length>48||
+    !include.every(n=>typeof n==='string'&&n.length<=100))return false
+  const names=new Set(include.map(canonical))
+  return names.size===include.length&&include.every(n=>
+    safe(n)&&(ordinary(n)||n==='config'||publicFile(n,n))||
+    imageGrant(profile,n)&&!names.has(canonical(n.split('/')[0])))
 }
 
 const inode=s=>[s.dev,s.ino].join('-')
@@ -89,7 +113,7 @@ export async function publicIndex(root){
   return false
 }
 
-async function checkedBytes(path,s){
+async function checkedBytes(path,s,scratch){
   check(s.isFile()&&s.uid===process.getuid()&&s.nlink===1&&await realpath(path)===path)
   const f=await open(path,C.O_RDONLY|C.O_NOFOLLOW|C.O_NONBLOCK)
   try{
@@ -99,19 +123,25 @@ async function checkedBytes(path,s){
     }
     await verify()
     // Bound even a growing file to its original size.
-    const bytes=Buffer.alloc(s.size)
+    const bytes=scratch??Buffer.alloc(s.size)
+    const hash=scratch&&createHash('sha256')
     for(let offset=0;offset<s.size;){
-      const {bytesRead}=await f.read(bytes,offset,s.size-offset,offset)
+      const {bytesRead}=await f.read(bytes,scratch?0:offset,Math.min(bytes.length,s.size-offset),offset)
       check(bytesRead>0,'CHANGED')
+      if(hash)hash.update(bytes.subarray(0,bytesRead))
       offset+=bytesRead
     }
     await verify()
-    return bytes
+    return hash?hash.digest('hex'):bytes
   }finally{await f.close()}
 }
 
-export async function readBound(root,path,hash,expectedIdentity,id){
+export async function readBound(root,path,hash,expectedIdentity,id,profile){
   check(validPath(path)&&eligible(path,id)&&typeof hash==='string'&&/^[0-9a-f]{64}$/.test(hash))
+  const extended=profile?.documentIndex!==undefined
+  if(extended)check(profile.root===root&&typeof expectedIdentity==='string'&&profile.identity===expectedIdentity&&
+    profile.id===id&&validInclude(profile.include,profile)&&inProofScope(profile,path)&&
+    validDocumentIndex(profile)&&!documentRoot(profile,path)&&!indexedDocument(profile,path))
   const parents=[[root,await projectRoot(root,expectedIdentity)]]
   let parent=root
   for(const part of path.split('/').slice(0,-1)){
@@ -119,69 +149,135 @@ export async function readBound(root,path,hash,expectedIdentity,id){
     parents.push([parent,await directory(parent)])
   }
   const file=join(root,path),s=await lstat(file)
-  check(s.size<=limit(path),'LIMIT')
+  check(s.size<=limit(path,extended),'LIMIT')
   const bytes=await checkedBytes(file,s)
   check(sha(bytes)===hash,'CHANGED')
   for(const [dir,before] of parents)check(stable(before,await directory(dir)),'CHANGED')
   return bytes
 }
 
-export async function projectProof({root,id,identity,include}){
-  check(typeof id==='string'&&/^[a-z][a-z0-9_-]{1,60}$/.test(id)&&validInclude(include),'INPUT')
+export async function projectProof(profile){
+  return scanProof(profile,profile.documentIndex!==undefined)
+}
+
+// The host compares old and new selectors against the same live bytes during
+// an opt-in migration. The wider comparison is never a legacy registration.
+export async function migrationProof(prior,next,imports){
+  check(next?.documentIndex&&validInclude(next.include,next)&&validDocumentIndex(next)&&
+    next.id===prior.id&&next.root===prior.root&&next.identity===prior.identity&&
+    validInclude(prior.include,prior)&&prior.include.every(name=>next.include.includes(name)),'SCOPE_LOSS')
+  const proof=await scanProof(prior,true,imports)
+  if(!proof.files.length){
+    check((await readdir(prior.root)).every(name=>name==='.git'),'EMPTY')
+    check(await projectDirectory(prior.root)===prior.identity,'CHANGED')
+  }
+  return proof
+}
+
+async function scanProof(profile,extended,imports){
+  const {root,id,identity,include,documentIndex}=profile
+  check(validDocumentIndex(profile),'INPUT')
+  check(typeof id==='string'&&/^[a-z][a-z0-9_-]{1,60}$/.test(id)&&validInclude(include,profile),'INPUT')
   check(typeof identity==='string')
   const original=await projectRoot(root,identity)
   const files=[],skipped={linked:0,large:0}
-  let total=0,visited=0
-  async function walk(rel){
+  const exact=include.filter(name=>name.includes('/'))
+  const selector=(imports||exact.length)?adapterFor(id)?.importedImages:null
+  const selected=new Set()
+  // Reuse a single bounded hash buffer across the sequential traversal.
+  // Materialization separately reads a file only after verifying its scope.
+  const scratch=Buffer.alloc(256*1024)
+  let total=0,ordinaryBytes=0,visited=0
+  async function walk(rel,leafOnly=false){
     check(++visited<=35000&&validPath(rel),'LIMIT')
+    const scoped=documentRoot(profile,rel)
     const path=join(root,rel),s=await lookup(path)
     if(!s)return
     if(s.isSymbolicLink()){skipped.linked++;return}
     if(s.isDirectory()){
+      check(!leafOnly)
       check(s.uid===process.getuid()&&await realpath(path)===path)
+      if(scoped)check(documentFolder(profile,rel))
       const config=rel.split('/').at(-1)==='config'
       check(config||rel.split('/').every(ordinary))
       const names=await readdir(path),seen=new Set()
       check(names.length<=35000,'LIMIT')
+      // A second repository is not a document directory of this project.
+      if(scoped)check(!names.some(n=>canonical(n)==='.git'))
       for(const name of names.sort()){
         const child=rel+'/'+name
         if(config ? !publicConfig(rel,name) : name!=='config'&&!ordinary(name)&&!publicFile(child,name))continue
         const key=canonical(name)
         check(!seen.has(key),'COLLISION')
         seen.add(key)
+        if(scoped&&!documentFolder(profile,child)&&!indexedDocument(profile,child))continue
         await walk(child)
       }
       check(stable(s,await directory(path)),'CHANGED')
-    }else if(eligible(rel,id)){
+    }else if(scoped?indexedDocument(profile,rel):eligible(rel,id)){
       check(s.isFile())
       if(s.nlink!==1){skipped.linked++;return}
-      if(s.size>limit(rel)){skipped.large++;return}
+      if(s.size>limit(rel,extended)){skipped.large++;return}
       total+=s.size
-      check(files.length<12000&&total<=128*1024*1024,'LIMIT')
-      files.push({path:rel,hash:sha(await checkedBytes(path,s))})
+      if(!media(rel)&&!html(rel))ordinaryBytes+=s.size
+      check(files.length<12000&&ordinaryBytes<=128*MiB&&total<=(extended?256:128)*MiB,'LIMIT')
+      if(selector?.source(rel)){
+        const bytes=await checkedBytes(path,s)
+        for(const ref of await selector.select(rel,bytes)){
+          if(adapterImage(id,ref)&&!include.includes(ref.split('/')[0])&&(imports||include.includes(ref))){
+            selected.add(ref)
+            check(selected.size<=48,'LIMIT')
+          }
+        }
+        files.push({path:rel,hash:sha(bytes)})
+      }else files.push({path:rel,hash:await checkedBytes(path,s,scratch)})
     }
   }
-  for(const name of include)await walk(name)
+  for(const name of include)if(!name.includes('/'))await walk(name)
+  // Scan no siblings. A removed import cannot keep pulling an old file into
+  // the candidate. A newly imported name needs another owner approval.
+  for(const name of exact){
+    if(!selected.has(name))continue
+    const parent=join(root,name.split('/')[0])
+    if(!await lookup(parent))continue
+    const before=await directory(parent)
+    check(!await lookup(join(parent,'.git')))
+    await walk(name,true)
+    check(stable(before,await directory(parent)),'CHANGED')
+  }
   check(stable(original,await projectRoot(root,identity)),'CHANGED')
+  if(imports)for(const ref of selected)imports.add(ref)
   // Keep the prior snapshot format so unchanged registrations retain their ID.
-  return {version:sha(JSON.stringify({id,include,files})),files,skipped}
+  return {version:proofVersion(profile,files),files,skipped,...(documentIndex?{documentIndex}:{})}
 }
 
 // Optional one-off owner audit, never a registration or a model grant. Exact
 // evidence names only. No enumeration of additional directories.
 export async function supplementaryEvidence(profile,proof,paths,inspect){
+  return extraEvidence(profile,proof,paths,inspect,path=>!profile.include.includes(path.split('/')[0])&&
+    (dependencies.has(path)||(!profile.documentIndex&&path==='docs/HANDOFF.md')||path==='tsconfig.json'||
+      (/^config\/[^/]+$/.test(path)&&routing(path.slice(7)))))
+}
+
+// Build inputs are not a new include, writable grant or source of model context.
+export async function buildEvidence(profile,proof,paths,inspect){
+  const adapter=adapterFor(profile.id)
+  return extraEvidence(profile,proof,paths,inspect,path=>adapter?.buildFile?.(path)===true&&
+    !proof.files.some(row=>row.path===path),adapter?.validateBuildFile)
+}
+
+async function extraEvidence(profile,proof,paths,inspect,permits,validate){
   check(Array.isArray(paths)&&paths.length>=1&&paths.length<=12&&new Set(paths).size===paths.length,'INPUT')
+  check(paths.every(path=>validPath(path)&&permits(path)),'SCOPE')
   const root=profile.root,original=await projectRoot(root,profile.identity)
   const rows=[],inputs=new Map()
   for(const path of [...paths].sort()){
-    check(validPath(path)&&!profile.include.includes(path.split('/')[0])&&
-      (dependencies.has(path)||path==='docs/HANDOFF.md'||path==='tsconfig.json'||
-        (/^config\/[^/]+$/.test(path)&&routing(path.slice(7)))),'SCOPE')
     const parent=join(root,...path.split('/').slice(0,-1))
     const before=await directory(parent)
     const target=join(root,path),st=await lstat(target)
     check(st.size<=limit(path),'LIMIT')
     const bytes=await checkedBytes(target,st)
+    if(validate)check(await validate(path,bytes),'SCOPE')
     const hash=sha(bytes)
     if(inspect)inputs.set(path,bytes)
     check(stable(before,await directory(parent)),'CHANGED')

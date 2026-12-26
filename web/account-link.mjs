@@ -5,6 +5,7 @@ import {homedir} from 'node:os'
 import {lstat,realpath} from 'node:fs/promises'
 import {fileURLToPath} from 'node:url'
 import {directory,registration} from './lab-entry.mjs'
+import {sameDocumentIndex} from './doc-index.mjs'
 
 const controller=dirname(dirname(fileURLToPath(import.meta.url)))
 const check=ok=>{if(!ok)throw Object.assign(Error('SCOPE'),{code:'SCOPE'})}
@@ -29,6 +30,7 @@ export async function verifyAccount(env,root){
   await Promise.all([main,links,join(main,'intake'),projects,master].map(p=>directory(p)))
   const [record,p]=await Promise.all([registration(file),registration(join(master,'project.json'))])
   if(!flag&&record.controller!==root)return fallback
+  check(!Object.hasOwn(p,'activationRequired')&&!await exists(join(main,'registry-migrations',id,'pending')))
   check(record.controller===root&&await realpath(root)===root&&record.id===id&&record.port===port&&
     record.identity===p.identity&&p.id===id&&p.parked===false&&p.identity===await directory(p.root,false))
   if(lab){
@@ -41,6 +43,7 @@ export async function verifyAccount(env,root){
     check(b.controller===root&&b.id===id&&b.port===port&&b.identity===p.identity&&
       copy.id===id&&copy.parked===false&&copy.identity===p.identity&&copy.root===p.root&&
       JSON.stringify(copy.include)===JSON.stringify(p.include)&&
+      !Object.hasOwn(copy,'activationRequired')&&sameDocumentIndex(p,copy)&&
       Array.isArray(copy.references)&&!copy.references.length)
   }else check(p.root===root)
   // A migrated owner may have an outstanding reservation in the former store.

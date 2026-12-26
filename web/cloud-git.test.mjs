@@ -250,3 +250,27 @@ test('a swapped .git or parked project cannot inherit an existing pin',async t=>
   await assert.rejects(run(init),{code:'CLOUD_MISMATCH'})
   assert.deepEqual(calls,[])
 })
+
+test('a candidate root may verify its existing origin against the original repository without repinning',async t=>{
+  const {remoteOrigin,verifyRecordedGit}=await import('./cloud-git.mjs')
+  const {p,run,pin,project,transport,calls}=await fixture(t)
+  await run(init)
+  const before=await readFile(pin,'utf8'),recorded=JSON.parse(before)
+  const candidate=await project('candidate')
+  const next={...candidate.p,id:p.id,parked:true}
+  const verify=()=>verifyRecordedGit(next,candidate.local,recorded,{transport})
+  calls.length=0
+  assert.equal(await remoteOrigin(candidate.root),null)
+  await assert.rejects(verify(),{code:'CLOUD_MISMATCH'})
+  assert.deepEqual(calls,[])
+  await candidate.origin('git@github.com:'+full+'.git')
+  assert.equal(await remoteOrigin(candidate.root),full)
+  assert.deepEqual(await verify(),{full,repository:789,private:true,created:false,verified:true})
+  assert.deepEqual(calls,['who','read '+full,'probe '+full])
+  for(const changed of [{private:false},{owner:{id:234}},{id:232},{permissions:{push:false}}]){
+    transport.read=async()=>repo(changed)
+    await assert.rejects(verify(),{code:'CLOUD_MISMATCH'})
+  }
+  assert.equal(await readFile(pin,'utf8'),before)
+  await missing(candidate.pin)
+})

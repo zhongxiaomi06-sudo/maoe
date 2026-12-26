@@ -10,6 +10,10 @@ const approval = 'a'.repeat(64)
 const order = action => ({action,approval})
 const preview = {action:'preview',input:{project:'demo',goal:'合成任务'}}
 const history = {action:'history'}
+test('owner-only recovery and local composition cannot be invoked by web clients',async()=>{
+  const service=engineeringService({execute:async()=>assert.fail('owner action reached executor')})
+  for(const action of ['retryReserved','retryAfterWait','retryFailedRepair','retryReviewedRepair','retryTruncated','retryTruncatedAfterWait','compose','planContinuation','continueOnce','auditReceipts','auditBaseline','auditFailures','auditDrift'])await assert.rejects(service.request(order(action)),{code:'INPUT'})
+})
 const fail = code => { throw Object.assign(Error('synthetic private diagnostic'),{code}) }
 
 // Loopback transport only. The handler receives a synthetic engineer, never a
