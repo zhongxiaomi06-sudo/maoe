@@ -126,6 +126,18 @@ export async function gitBaseline(root){
   return {identity,head,state}
 }
 
+// Offline additions have to match a normal, committed blob byte for byte.
+// No filters, working-tree conversions, textconv or arbitrary pathspecs.
+export async function committedInput(root,path,bytes){
+  check(/^[a-zA-Z0-9_.\/-]+$/.test(path)&&!path.split('/').some(x=>!x||x.startsWith('.')))
+  const {head}=await gitBaseline(root)
+  check(head,'BUILD_TRACKING')
+  const row=await git(root,['ls-tree','--full-tree','-z',head,'--',path])
+  const object=createHash(head.length===64?'sha256':'sha1')
+    .update('blob '+bytes.length+'\0').update(bytes).digest('hex')
+  check(row==='100644 blob '+object+'\t'+path+'\0','BUILD_TRACKING')
+}
+
 // Additional approval evidence, not a relaxation of the raw gitBaseline.
 // No path, branch or object content is included in the returned witness.
 const sha=data=>createHash('sha256').update(data).digest('hex')

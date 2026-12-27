@@ -68,5 +68,6 @@ test('empty, out-of-scope, suppressed or cancelled requests never claim compilat
   const cancelled=await checkTypes({'x.ts':'export const y=1'},AbortSignal.abort())
   assert.equal(cancelled.ok,false)
   assert.equal(cancelled.blocked,true)
+  assert.equal(cancelled.hostInterrupted,true)
   assert.match(cancelled.report,/取消/)
 })

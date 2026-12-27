@@ -78,6 +78,14 @@ function spelling(seen,path,record=true){
   }
 }
 
+// TSX is a host only. Check the actual writable path and reuse the pure
+// module policy for its TS spelling, without ever loading that spelling.
+export function bodyTarget(id,path){
+  if(typeof path!=='string')return false
+  if(path.endsWith('.tsx'))return localModule(id,path.slice(0,-1))&&policy(id,path).writable
+  return /\.m?ts$/.test(path)&&localModule(id,path)
+}
+
 function apply(input){
   const {id,files,blocks,getSource}=fields(input,['id','files','blocks','getSource'])
   check(typeof id==='string'&&/^[a-z][a-z0-9_-]{1,60}$/.test(id)&&types.isMap(files)&&
@@ -104,7 +112,7 @@ function apply(input){
       spelling(targetNames,path)
       if(!originals.has(path))originals.set(path,original(Map.prototype.get.call(files,path)))
       const {bytes,framed,changes}=originals.get(path)
-      if(block.fragment)check(localModule(id,path)&&/\.m?ts$/.test(path)&&!changes.length,'SCOPE')
+      if(block.fragment)check(bodyTarget(id,path)&&!changes.length,'SCOPE')
       else check(!changes.some(c=>c.block.fragment),'SCOPE')
       const {start,end}=range(bytes,first,last)
       const old=bytes.subarray(start,end)

@@ -2,6 +2,7 @@
 // outside the sealed in-memory map. Only counts leave this module's caller.
 import ts from '../../web/node_modules/typescript/lib/typescript.js'
 import {posix} from 'node:path'
+import {createHash} from 'node:crypto'
 
 const script=/\.[cm]?[jt]sx?$/i
 const property=(n,k)=>!!n&&ts.isPropertyAccessExpression(n)&&n.name.text===k
@@ -221,7 +222,73 @@ function constants(uses){
   }
 }
 
-export function assetReader(files,read,media){
+// An offline, Git-pinned JSON catalog can describe images relative to a
+// declared project directory. Never infer a directory from a filename, or
+// use this interpretation for a script, native acceptance or another end.
+function catalog(files,name,text,offline,coverage){
+  if(!offline?.imports?.has(name)||!/^src\/config\/.+\.json$/.test(name)||
+    text.length>128*1024||!text.includes('Root'))return
+  const hash=b=>createHash('sha256').update(b).digest('hex')
+  if(hash(files.get(name))!==offline.imports.get(name))return
+  try{JSON.parse(text)}catch{return}
+  const tree=ts.parseJsonText(name,text),data=tree.statements[0]?.expression
+  if(tree.parseDiagnostics.length||!data||!ts.isObjectLiteralExpression(data))return
+  let valid=true
+  visit(data,n=>{
+    // A quote inside an unrelated caption can displace the literal scan.
+    // For diagnostics require it to cover even media outside the file rows.
+    if(coverage&&ts.isStringLiteral(n)&&coverage.media.test(n.text.split(/[?#]/,1)[0]))
+      coverage.pending.set(n.getStart(tree),n.text)
+    if(!ts.isObjectLiteralExpression(n))return
+    const keys=new Set()
+    for(const p of n.properties){
+      const key=literal(p.name)
+      if(!key||keys.has(key)||!ts.isPropertyAssignment(p))valid=false
+      keys.add(key)
+    }
+  })
+  if(!valid)return
+  const roots=[],items=[]
+  const exact=n=>ts.isStringLiteral(n)&&n.getText(tree).slice(1,-1)===n.text
+  for(const p of data.properties){
+    const node=p.initializer
+    if(/^[a-z][a-zA-Z0-9]*Root$/.test(p.name.text)&&ts.isStringLiteral(node)){
+      if(!exact(node)||roots.length===8)return
+      roots.push(node.text)
+    }
+    if(!ts.isArrayLiteralExpression(node))continue
+    for(const row of node.elements){
+      if(!ts.isObjectLiteralExpression(row))continue
+      const value=row.properties.find(x=>x.name.text==='file')?.initializer
+      if(!value||!ts.isStringLiteral(value)||!/\.(?:png|jpe?g)$/i.test(value.text))continue
+      if(!exact(value)||!/^[-\p{L}\p{N}_]+\/[-\p{L}\p{N}_.]+[.](?:png|jpe?g)$/iu.test(value.text)||
+        value.text.includes('/.')||items.length===256||
+        files.has(posix.join(posix.dirname(name),value.text)))return
+      items.push([value.getStart(tree),value.text])
+    }
+  }
+  if(!items.length)return
+  // Exactly one declared root must match any item, and that one root must
+  // cover every item in the original indexed bytes. No per-row guesses.
+  // Select by the declared namespace *before* checking availability. A
+  // backup tree must not stand in for an incomplete primary asset root.
+  const hits=roots.filter(root=>/^src\/assets(?:\/|$)/i.test(posix.normalize(root)))
+  if(hits.length!==1||!/^src\/assets\/[\p{L}\p{N}_-]+$/u.test(hits[0])||
+    roots.some(root=>root!==hits[0]&&items.some(([,file])=>files.has(posix.join(root,file)))))return
+  const resolved=new Map(),verified=new Set()
+  for(const [offset,file] of items){
+    const path=hits[0]+'/'+file
+    if(!verified.has(path)){
+      const image=files.get(path)
+      if(!image?.length||offline.indexed.get(path)!==hash(image))return
+      verified.add(path)
+    }
+    resolved.set(offset,'/'+path)
+  }
+  return resolved
+}
+
+export function assetReader(files,read,media,offline,onCatalog){
   const cache=new Map(),dictionary=new Map()
   let indexed=false
   function dictionaries(){
@@ -245,8 +312,22 @@ export function assetReader(files,read,media){
   }
   return function* refs(name,text){
     if(!script.test(name)){
-      for(const m of text.matchAll(/(["'\x60])([^"'\x60\r\n]{1,2048})\1|url\(\s*([^'"\s()]{1,2048})\s*\)/g))
-        yield {ref:m[2]??m[3]}
+      // Never fall back to literal scanning of an encoded reference
+      // whose decoded extension or separator could differ.
+      if(offline?.imports?.has(name)&&name.endsWith('.json')&&/\\(?:u[0-9a-f]{4}|\/)/i.test(text)){
+        yield {ref:undefined}
+        return
+      }
+      const coverage=onCatalog?{media,pending:new Map()}:undefined
+      const resolved=catalog(files,name,text,offline,coverage)
+      for(const m of text.matchAll(/(["'\x60])([^"'\x60\r\n]{1,2048})\1|url\(\s*([^'"\s()]{1,2048})\s*\)/g)){
+        yield {ref:resolved?.get(m.index)??m[2]??m[3]}
+        if(coverage&&m[2]===coverage.pending.get(m.index))coverage.pending.delete(m.index)
+      }
+      // Audit only the offsets actually consumed by this scan. The caller
+      // discards all counts if any other reference fails inspection.
+      if(coverage?.pending.size)yield {ref:undefined}
+      else if(onCatalog&&resolved)onCatalog(resolved.values())
       return
     }
     const tree=treeFor(name,text)

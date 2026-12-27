@@ -86,14 +86,14 @@ async function stats(base){
     buckets.includes(r.ms)&&count(r.count)&&r.count>0&&r.count<=24))
   return data
 }
-async function historyFor(run,root,share){
+async function historyFor(run,root,share,audit){
   const dir=join(root,'history')
-  await mkdir(dir,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e})
-  await directory(dir)
+  if(!audit)await mkdir(dir,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e})
+  const present=await directory(dir).catch(e=>{if(!audit||e.code!=='ENOENT')throw e})
   const kind=task(run.spec)
   // 025 recorded local checks as successes even when independent review
   // rejected delivery. Keep their timing bound without positive quality credit.
-  const local=(await readHistory(dir,run.spec.project)).filter(row=>
+  const local=(present?await readHistory(dir,run.spec.project):[]).filter(row=>
     (!row.kind||row.kind===kind)&&(!row.model||row.model===models[row.id]))
     .map(row=>({...row,latencyOnly:row.ok&&row.outcome!=='accepted'}))
   if(!share)return local
@@ -174,10 +174,10 @@ export function assignment({profiles,history,spec,state,remainingMs}){
   return candidates.sort((a,b)=>b.score-a.score)[0]??noRoute()
 }
 
-export async function planStep({run,root,state,fixture}){
+export async function planStep({run,root,state,fixture,audit=false}){
   const {spec}=run
   const {providers,share,ledger}=await policy(run)
-  const history=await historyFor(run,root,share)
+  const history=await historyFor(run,root,share,audit)
   const profiles=await Promise.all(ids.map(async id=>{
     const limit=providers[id]
     const remaining=spec.subscriptions[id]-state.steps.filter(s=>s.id===id).length
@@ -186,6 +186,16 @@ export async function planStep({run,root,state,fixture}){
       capabilities:limit?.capabilities??['code','review','long'],health:limit?.health,
       remainingCalls,ready:remainingCalls>0&&(fixture?true:await ready(id)),...fixture?.profiles?.[id]}
   }))
+  if(audit){
+    const available=Object.fromEntries(profiles.map(p=>[p.id,p.ready===true]))
+    try{
+      const {sequence}=assignment({profiles,history,spec,state,remainingMs:state.deadline-Date.now()})
+      return {available,possible:true,sequence}
+    }catch(e){
+      if(e.code!=='NO_ROUTE')throw e
+      return {available,possible:false,reason:'NO_ROUTE'}
+    }
+  }
   const route=assignment({profiles,history,spec,state,remainingMs:state.deadline-Date.now()})
   return {...route,providers}
 }

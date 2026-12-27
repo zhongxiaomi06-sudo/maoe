@@ -210,6 +210,11 @@ function render(order) {
     ['原订阅','Kimi Code '+(order.subscriptions?.kimi ?? '—')+' 次 · Codex '+(order.subscriptions?.codex ?? '—')+' 次'],
     ['本单上限',(order.maxRepairs ?? '—')+' 次返工 · '+(order.timeoutMs/60000 || '—')+' 分钟']]
   rows.push(['交付范围',order.acceptance==='project'?'登记范围内的工程候选':'仅本单局部补丁'])
+  if(status==='preview'&&order.coverage?.scope==='BODY'){
+    const required=order.coverage.requires==='FRAMEWORK_HOST'?
+      '还需在原框架页面验证完整模块和实际交互。':'还需验证完整模块及其调用方。'
+    rows.push(['测试范围','本单只验证函数体。'+required])
+  }
   if (order.binding) rows.push(['版本证明',order.binding.count+' 个文件 · '+order.binding.version],
     ['适配器',order.binding.adapter||'独立模块与静态网页'])
   if (order.local?.length) rows.push(['仅本机核对',order.local.join('\n')])

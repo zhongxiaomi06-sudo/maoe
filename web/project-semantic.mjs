@@ -150,16 +150,17 @@ function run(work,data,stop,body=false) {
   })
 }
 
-// This function only parses text inside the same restricted compiler process.
+// Parse and bind text only, inside the same restricted compiler process.
 // Both host versions must contain whole contiguous statements in a function.
 async function bodyLayout(){
   const ts=require('./parser.cjs')
   if(ts.version!=='5.9.3')throw Error()
   const chunks=[]
   for await(const chunk of process.stdin)chunks.push(chunk)
-  const [wrapper,before,after,first,last,from,to]=JSON.parse(Buffer.concat(chunks).toString('utf8'))
-  const parse=text=>{
-    const file=ts.createSourceFile('unit.ts',text,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS)
+  const {layout:[wrapper,before,after,first,last,from,to],tsx}=JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  const parse=(text,jsx=false)=>{
+    const file=ts.createSourceFile(jsx?'unit.tsx':'unit.ts',text,ts.ScriptTarget.Latest,true,
+      jsx?ts.ScriptKind.TSX:ts.ScriptKind.TS)
     if(file.parseDiagnostics.length||/[\u2028\u2029]|\r(?!\n)/.test(text))throw Error()
     return file
   }
@@ -167,8 +168,14 @@ async function bodyLayout(){
   const live=module.statements.filter(n=>!ts.isTypeAliasDeclaration(n)&&!ts.isInterfaceDeclaration(n))
   const fn=live[0]
   if(live.length!==1||!ts.isFunctionDeclaration(fn)||!fn.name||!fn.body||fn.asteriskToken||
-    fn.modifiers?.length!==1||fn.modifiers[0].kind!==ts.SyntaxKind.ExportKeyword||
-    fn.type?.kind!==ts.SyntaxKind.VoidKeyword||fn.parameters.some(p=>
+    fn.modifiers?.[0]?.kind!==ts.SyntaxKind.ExportKeyword)return 'wrapper'
+  const asyncBody=fn.modifiers[1]?.kind===ts.SyntaxKind.AsyncKeyword
+  const type=fn.type
+  const validReturn=asyncBody?
+    type&&ts.isTypeReferenceNode(type)&&ts.isIdentifier(type.typeName)&&type.typeName.text==='Promise'&&
+      type.typeArguments?.length===1&&type.typeArguments[0].kind===ts.SyntaxKind.VoidKeyword:
+    type?.kind===ts.SyntaxKind.VoidKeyword
+  if(fn.modifiers.length!==(asyncBody?2:1)||!validReturn||fn.parameters.some(p=>
       !ts.isIdentifier(p.name)||p.initializer||p.dotDotDotToken||p.modifiers?.length)||
     !fn.body.statements.length)return 'wrapper'
   const line=(file,pos)=>file.getLineAndCharacterOfPosition(pos).line+1
@@ -180,45 +187,183 @@ async function bodyLayout(){
   const start=module.getLineStarts()[first-1],end=module.getLineStarts()[last]
   if(wrapper.slice(fn.body.getStart(module)+1,start).trim()||
     wrapper.slice(end,fn.body.end-1).trim())return 'braces'
-  const host=(text,lo,hi)=>{
-    const file=parse(text)
-    const lines=file.getLineStarts(),left=lines[lo-1],right=lines[hi]??text.length
+  // An independently parsed TS fragment cannot certify a JSX node in a
+  // TSX host. Inspect the actual selected subtree, including nested callbacks.
+  const jsxNode=node=>ts.isJsxElement(node)||ts.isJsxSelfClosingElement(node)||ts.isJsxFragment(node)||
+    ts.forEachChild(node,jsxNode)
+  const host=(text,lo,hi,replacement)=>{
+    const file=parse(text,tsx)
+    const lines=file.getLineStarts(),left=lines[lo-1],right=lines[hi]
+    if(hi<lo||left===undefined||right===undefined)return false
+    // Keep direct layout checks bound to the same replacement as composition.
+    if(replacement!==undefined&&text.slice(0,left)+wrapper.slice(start,end)+text.slice(right)!==replacement)
+      return false
     const span=text.slice(left,right)
-    const fragment=parse(span)
-    const statements=fragment.statements
+    // A real async function context matters for expressions such as await (x).
+    const prefix=asyncBody?'async function check(){\n':''
+    const fragment=parse(asyncBody?prefix+span+'}':span)
+    if(asyncBody&&(fragment.statements.length!==1||fragment.statements[0].body?.end!==fragment.text.length))
+      return false
+    const statements=asyncBody?fragment.statements[0].body.statements:fragment.statements
     if(!statements.length)return false
-    const pos=left+statements[0].getStart(fragment)
+    const offset=left-prefix.length
+    const pos=offset+statements[0].getStart(fragment)
     let found=false
     function visit(node,inside){
       if(found||node.pos>pos||node.end<pos)return
-      if(ts.isFunctionLike(node))inside=true
+      // The nearest function owns the statements. An async outer component
+      // gives no await permission to an inner synchronous event handler.
+      if(ts.isFunctionLike(node))inside=!!node.body&&(!asyncBody||
+        !node.asteriskToken&&node.modifiers?.some(m=>m.kind===ts.SyntaxKind.AsyncKeyword))
+      if(ts.isClassStaticBlockDeclaration(node))inside=false
       if(inside&&ts.isBlock(node)){
         const i=node.statements.findIndex(s=>s.getStart(file)===pos)
         if(i>=0&&statements.every((s,j)=>{
           const at=node.statements[i+j]
-          return at?.kind===s.kind&&at.end===left+s.end&&at.getStart(file)===left+s.getStart(fragment)
-        })){found=true;return}
+          return at?.kind===s.kind&&at.end===offset+s.end&&at.getStart(file)===offset+s.getStart(fragment)&&
+            (!tsx||!jsxNode(at))
+        })){
+          found={file,left,right,statements:node.statements.slice(i,i+statements.length)}
+          return
+        }
       }
       ts.forEachChild(node,child=>visit(child,inside))
     }
     visit(file,false)
     return found
   }
-  return host(before,from,to)&&host(after,from,from+last-first)?'body':'scope'
+  const old=host(before,from,to,after),next=host(after,from,from+last-first)
+  if(!old||!next)return 'scope'
+
+  const unwrap=node=>{
+    while(node&&(ts.isParenthesizedExpression(node)||ts.isAsExpression(node)||ts.isNonNullExpression(node)||
+      ts.isTypeAssertionExpression(node)||ts.isSatisfiesExpression(node)))node=node.expression
+    return node
+  }
+  const mode=list=>list.flags&ts.NodeFlags.BlockScoped
+  // Bind a single, already parsed unit. Missing framework imports and unrelated
+  // host type errors are outside a fragment check. Never resolve them on disk.
+  function boundary({file,left,right,statements}){
+    const options={noEmit:true,noLib:true,noResolve:true,types:[],target:ts.ScriptTarget.Latest,jsx:ts.JsxEmit.Preserve}
+    const program=ts.createProgram([file.fileName],options,{
+      getCurrentDirectory:()=>'',getDefaultLibFileName:()=>'',getCanonicalFileName:name=>name,
+      useCaseSensitiveFileNames:()=>true,getNewLine:()=>'\n',getDirectories:()=>[],
+      getSourceFile:name=>name===file.fileName?file:undefined,fileExists:name=>name===file.fileName,
+      readFile:()=>undefined,writeFile:()=>{},
+    })
+    const checker=program.getTypeChecker()
+    if(file.bindDiagnostics.some(d=>d.start>=left&&d.start<right))throw Error()
+    const local=new Map(),used=new Map()
+    function collect(node){
+      if((ts.isVariableDeclaration(node)||ts.isBindingElement(node))&&ts.isIdentifier(node.name)){
+        const symbol=checker.getSymbolAtLocation(node.name)
+        if(!symbol||symbol.declarations?.length!==1)throw Error()
+        local.set(symbol,node)
+      }
+      ts.forEachChild(node,collect)
+    }
+    for(const statement of statements)collect(statement)
+    // Resolve actual references, including object shorthand and closures, but
+    // not property keys or an unrelated variable with the same name.
+    function reference(node){
+      if(node.pos>=left&&node.end<=right)return
+      if(ts.isIdentifier(node)&&(node.end<=left||node.getStart(file)>=right)){
+        const symbol=ts.isShorthandPropertyAssignment(node.parent)?
+          checker.getShorthandAssignmentValueSymbol(node.parent):checker.getSymbolAtLocation(node)
+        const decl=local.get(symbol)
+        if(decl){
+          if(!ts.isVariableDeclaration(decl)||!statements.includes(decl.parent.parent))throw Error()
+          const init=unwrap(decl.initializer)
+          if(init&&(init.kind===ts.SyntaxKind.NullKeyword||ts.isVoidExpression(init)||
+            ts.isIdentifier(init)&&init.text==='undefined'))throw Error()
+          used.set(node.text,[mode(decl.parent),!!init])
+        }
+      }
+      ts.forEachChild(node,reference)
+    }
+    if(local.size&&file!==module)reference(file)
+    return used
+  }
+  boundary({file:module,left:start,right:end,statements:fn.body.statements})
+  const previous=boundary(old),current=boundary(next)
+  if(previous.size!==current.size)return 'binding'
+  for(const [name,[kind,initialized]] of previous){
+    const now=current.get(name)
+    if(!now||now[0]!==kind||initialized&&!now[1])return 'binding'
+  }
+  // A standalone constructor is a narrower contract than a general statement
+  // span. Keep the binding and library, with only declarative options.
+  const single=({statements})=>{
+    if(statements.length!==1||!ts.isVariableStatement(statements[0]))return
+    const list=statements[0].declarationList,decl=list.declarations[0],init=unwrap(decl.initializer)
+    if(list.declarations.length===1&&ts.isIdentifier(decl.name)&&init&&ts.isNewExpression(init)){
+      if(statements[0].modifiers?.length||decl.exclamationToken)throw Error()
+      return {kind:mode(list),name:decl.name.text,init}
+    }
+  }
+  const source=single(old)
+  if(!source)return 'body'
+  const target=single(next)
+  if(!target||target.kind!==source.kind||target.name!==source.name||
+    ![0,ts.NodeFlags.Const,ts.NodeFlags.Let].includes(source.kind))return 'constructor'
+  const forbidden=new Set(['constructor','prototype','__proto__'])
+  function path(node){
+    if(ts.isIdentifier(node)&&!forbidden.has(node.text))return node.text
+    if(ts.isPropertyAccessExpression(node)&&!node.questionDotToken&&ts.isIdentifier(node.name))
+      return path(node.expression)+'.'+path(node.name)
+    throw Error()
+  }
+  const library=ref=>ref.slice(0,ref.lastIndexOf('.')+1)
+  const ctor=path(source.init.expression),replacement=path(target.init.expression)
+  const namespace=library(ctor)
+  if(namespace?namespace!==library(replacement):ctor!==replacement)return 'constructor'
+  const references=new Set()
+  function config({init,name},original){
+    if(init.arguments?.length!==1||!ts.isObjectLiteralExpression(init.arguments[0]))throw Error()
+    const flags=new Map()
+    function data(value,key){
+      if(ts.isObjectLiteralExpression(value)){
+        const keys=new Set()
+        for(const p of value.properties){
+          if(!(ts.isPropertyAssignment(p)||ts.isShorthandPropertyAssignment(p))||p.objectAssignmentInitializer||
+            !(ts.isIdentifier(p.name)||ts.isStringLiteral(p.name))||forbidden.has(p.name.text)||
+            keys.has(p.name.text))throw Error()
+          keys.add(p.name.text)
+          data(p.initializer??p.name,[...key,p.name.text])
+        }
+      }else if(ts.isArrayLiteralExpression(value)){
+        value.elements.forEach((v,i)=>data(v,[...key,i]))
+      }else if(value.kind===ts.SyntaxKind.TrueKeyword||value.kind===ts.SyntaxKind.FalseKeyword){
+        flags.set(JSON.stringify(key),value.kind)
+      }else if(ts.isIdentifier(value)||ts.isPropertyAccessExpression(value)){
+        const ref=path(value)
+        if(ref.split('.')[0]===name)throw Error()
+        if(original)references.add(ref)
+        else if(!references.has(ref)&&(!namespace||library(ref)!==namespace))throw Error()
+      }else if(!ts.isStringLiteralLike(value)&&!ts.isNumericLiteral(value)&&
+        !(ts.isPrefixUnaryExpression(value)&&value.operator===ts.SyntaxKind.MinusToken&&
+          ts.isNumericLiteral(value.operand)))throw Error()
+    }
+    data(init.arguments[0],[])
+    return flags
+  }
+  const flags=config(source,true),changed=config(target,false)
+  for(const [key,value] of flags)if(changed.get(key)!==value)return 'options'
+  return 'body'
 }
 
-export async function verifyBodyLayout(layout,signal){
+export async function verifyBodyLayout(layout,signal,tsx=false){
   const stop=signal?AbortSignal.any([signal,AbortSignal.timeout(16000)]):AbortSignal.timeout(16000)
   let work
   try{
-    if(!Array.isArray(layout)||layout.length!==7||
+    if(typeof tsx!=='boolean'||!Array.isArray(layout)||layout.length!==7||
       !layout.slice(0,3).every(s=>typeof s==='string'&&Buffer.byteLength(s)<=160*1024)||
       !layout.slice(3).every(n=>Number.isSafeInteger(n)&&n>0)||
       process.platform!=='darwin'||process.arch!=='arm64')return false
     stop.throwIfAborted()
     work=await realpath(await mkdtemp(join(tmpdir(),'maoe-body-')))
     await stage(work,stop)
-    return await run(work,JSON.stringify(layout),stop,true)==='body'&&!stop.aborted
+    return await run(work,JSON.stringify({layout,tsx}),stop,true)==='body'&&!stop.aborted
   }catch{return false}
   finally{if(work)await rm(work,{recursive:true,force:true})}
 }
@@ -246,7 +391,7 @@ export async function checkTypes(files,signal) {
     if (result==='incomplete') return fail('未能确认每个 TypeScript 源文件的编译输出。')
     throw Error()
   } catch {
-    return fail(stop?.aborted?'TypeScript 检查已取消或超时。':'隔离的 TypeScript 检查环境不可用。')
+    return {...fail(stop?.aborted?'TypeScript 检查已取消或超时。':'隔离的 TypeScript 检查环境不可用。'),hostInterrupted:true}
   } finally {
     if (work) await rm(work,{recursive:true,force:true})
   }

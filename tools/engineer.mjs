@@ -8,9 +8,19 @@ const controller=new AbortController()
 for(const name of ['SIGINT','SIGTERM'])process.on(name,()=>controller.abort())
 console.log=()=>{}
 try{
-  if(process.env.MAOE_LINKED!=='1'||extra.length||
+  const face=action==='verifyFace'
+  if(process.env.MAOE_LINKED!=='1'||(face?
+    !(/^[a-f0-9]{40}$/.test(extra[0])&&(extra.length===1||extra.length===2&&extra[1]==='--public-packages')):
+    extra.length)||
     (['preview','history'].includes(action)?approval!==undefined:!approval))throw Error()
-  await labEntry(import.meta.url,'order')
+  const lab=await labEntry(import.meta.url,'order')
+  let faceCheck
+  if(face){
+    const {buildRelease}=await import('./build-release.mjs')
+    const {verifyRelease}=await buildRelease(lab,extra[0],controller.signal)
+    await verifyRelease()
+    faceCheck={release:extra[0],publicPackages:extra.length===2,verifyRelease}
+  }
   let input
   if(['auditDrift','planContinuation'].includes(action)&&!process.stdin.isTTY){
     let value=''
@@ -23,7 +33,7 @@ try{
       input=value.slice(0,64)
     }
   }
-  if(['preview','replay','compose','composeNative','continueOnce'].includes(action)){
+  if(face||['preview','replay','compose','composeNative','verifyHost','probeTest','continueOnce','auditNative'].includes(action)){
     let text=''
     for await(const value of process.stdin.setEncoding('utf8')){
       text+=value
@@ -36,9 +46,14 @@ try{
   const extraRepair=action==='retryFailedRepair'
   const reviewRepair=action==='retryReviewedRepair'
   const result=await engineer({action:creditWait||extraRepair||reviewRepair||shortRepair?'retryReserved':action,
-    creditWait,extraRepair,reviewRepair,shortRepair,input,approval,signal:controller.signal})
+    creditWait,extraRepair,reviewRepair,shortRepair,input,approval,signal:controller.signal,faceCheck})
+  if(face&&result.status!=='preview'&&result.status!=='built')process.exitCode=2
+  if(action==='auditNative'&&result.status!=='checked')process.exitCode=2
   process.stdout.write(JSON.stringify(result)+'\n')
   if(action==='compose'&&result.status==='blocked')process.exitCode=2
+  if(action==='verifyHost'&&result.status!=='host_checked')process.exitCode=2
+  if(action==='probeTest'&&result.status!=='reproduced')process.exitCode=2
+  if(action==='auditRoute'&&result.route?.possible!==true)process.exitCode=2
   if(['acceptNative','composeNative'].includes(action)&&result.status!=='accepted')process.exitCode=2
   if(action==='planContinuation'&&result.status!=='confirm_required')process.exitCode=2
   if(action==='continueOnce'&&!['accepted','needs_review'].includes(result.status))process.exitCode=1

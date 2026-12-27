@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {caps,policy} from './engineering-policy.mjs'
 import {clean,writeSource} from './project-files.mjs'
-import {runChecks} from './project-tests.mjs'
+import {runChecks,observeSuiteOnce} from './project-tests.mjs'
 import {checkTypes} from './project-semantic.mjs'
 
 const utf8=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
@@ -59,7 +59,17 @@ function snapshot(id,files,selection) {
 
 // Only an in-process host callback may collect anonymous failure positions.
 // Neither input JSON nor the public result gains an evidence/diagnostic field.
-export async function verifyLocal(input,onFailure,bodyLine) {
+export async function verifyLocal(input,onFailure,bodyLine,requireRedCall=false) {
+  return executeLocal(input,onFailure,bodyLine,requireRedCall,false)
+}
+
+export async function observeLocalOnce(input) {
+  let outcome={kind:'scope'}
+  await executeLocal(input,r=>{outcome=r},undefined,false,true)
+  return outcome
+}
+
+async function executeLocal(input,onFailure,bodyLine,requireRedCall,once) {
   const collect=typeof onFailure==='function'?onFailure:null
   try{
     const {id,files,selection,signal}=input
@@ -72,6 +82,10 @@ export async function verifyLocal(input,onFailure,bodyLine) {
     if(typed){
       const result=await checkTypes(entries,signal)
       signal?.throwIfAborted()
+      if(result.hostInterrupted){
+        collect?.({kind:'environment'})
+        return interrupted()
+      }
       if(!result.ok||!result.emitted){
         collect?.({kind:'types'})
         return rejected('本机类型检查或编译未通过，请核对获准依赖和类型。')
@@ -83,14 +97,18 @@ export async function verifyLocal(input,onFailure,bodyLine) {
         signal?.throwIfAborted()
         await writeSource(dir,path,entries[path],{createOnly:true})
       }
-      const result=await runChecks(dir,paths,signal,{classify:true,collectNames:true,targets:modules,anonymous:!!collect,bodyLine})
+      const result=once?await observeSuiteOnce(dir,paths,signal,modules):
+        await runChecks(dir,paths,signal,{classify:true,collectNames:true,targets:modules,anonymous:!!collect,bodyLine,requireRedCall})
       if(signal?.aborted||result.hostInterrupted){
         collect?.({kind:'environment'})
         return interrupted()
       }
       if(!result.ok){
         if(collect){
-          if(result.classification==='assertion'&&result.failures?.length)
+          if(once&&result.issue)collect({kind:'blocked',reason:result.issue})
+          else if(once&&result.classification==='observation')
+            collect({kind:'observation',tests:result.count,failures:result.failed})
+          else if(result.classification==='assertion'&&result.failures?.length)
             collect({kind:'assertion',tests:result.count,failures:result.failures})
           else collect({kind:result.classification==='evidence'?'evidence':'runtime'})
         }

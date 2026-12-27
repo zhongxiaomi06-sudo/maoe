@@ -1,9 +1,9 @@
 // Kimi Code 2.8.1 has no stdin prompt option. Keep --prompt=... a single
 // argument, with no shell, goal commands, project context or inherited secrets.
 import childProcess from 'node:child_process'
-import {mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile} from 'node:fs/promises'
+import {lstat, mkdir, mkdtemp, realpath, readFile, readdir, rm, stat, symlink, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
-import {accountHome} from './account-link.mjs'
+import {hasAlias,kimiCredentials,kimiProfile} from './kimi-subscription.mjs'
 import {join} from 'node:path'
 import {reviewer, reviewImages, verifyVisual, visualInput} from './kimi-acp.mjs'
 import {KIMI_CODE_MS, STUDIO_CODE_ORDER} from './kimi-time.mjs'
@@ -12,7 +12,6 @@ import {supportedKimiCli} from './kimi-version.mjs'
 
 const CLI = '/opt/homebrew/bin/kimi'
 const MODEL = 'kimi-code/k3.1-pro'
-const login = () => join(accountHome(), '.kimi-code')
 const VIA = 'Kimi Code CLI · OAuth'
 // A host-only one-shot grant. JSON requests cannot opt into the larger
 // allowance reserved for authoring the independent Studio acceptance tests.
@@ -145,18 +144,109 @@ async function isolated(fn) {
   }
 }
 
+// The CLI may create a default config, device ID or migration marker even on
+// "provider list". No write, login, credential store, network or project read
+// is allowed in this probe. Only the official CLI parses its local config.
+// Never request --json: that output can include API keys.
+const PROBE_PROFILE = `(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow process-exec (literal "/usr/bin/env") (subpath "/opt/homebrew/Cellar/node")
+  (subpath "/opt/homebrew/lib/node_modules/@moonshot-ai/kimi-code"))
+(allow file-read* file-map-executable
+  (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/bin")
+  (subpath "/opt/homebrew/lib/node_modules/@moonshot-ai/kimi-code")
+  (subpath "/System/Library") (subpath "/usr/lib") (literal "/usr/bin/env")
+  (literal "/opt/homebrew/etc/openssl@3/openssl.cnf") (literal "/dev/null") (literal "/dev/urandom"))
+(allow file-read* (literal (param "CONFIG")) (subpath (param "WORK")))
+(allow file-read-metadata file-test-existence (literal "/opt") (subpath "/opt/homebrew")
+  (path-ancestors (param "CONFIG")) (path-ancestors (param "WORK")))
+(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.os")
+  (sysctl-name "kern.version" "kern.hostname" "kern.maxfilesperproc" "kern.boottime"))`
+
+async function query(cwd, home, file, args) {
+  const env = {...environment(cwd, home), KIMI_CODE_WATCH:'0'}
+  return new Promise((resolve, reject) => {
+    childProcess.execFile('/usr/bin/sandbox-exec', [
+      '-D','WORK='+cwd,'-D','CONFIG='+file,'-p',PROBE_PROFILE,CLI,...args
+    ], {cwd, env, timeout:15000, killSignal:'SIGKILL', maxBuffer:128*1024}, (error, stdout) => {
+      if (error?.killed) reject(Object.assign(Error('PROBE_TIMEOUT'),{code:'PROBE_TIMEOUT'}))
+      else if (error) reject(fail('UNAVAILABLE'))
+      else resolve(stdout)
+    }).stdin?.end()
+  })
+}
+
+function providerStatus(info) {
+  if (/^No providers configured\.(?:\r?\n)?$/.test(info)) return {code:'PROVIDER_ABSENT'}
+  const providers = new Set()
+  let managed, alias, otherKimiOAuth = false
+  for (const line of info.split(/\r?\n/)) {
+    if (!line) continue
+    const entry = /^(\S+) +type=(\S+) +models=(0|[1-9]\d*) +source=(oauth|inline|apiJson\(.*\))$/.exec(line)
+    if (entry && !providers.has(entry[1]) && alias === undefined) {
+      providers.add(entry[1])
+      if (entry[1] === 'managed:kimi-code') managed = entry
+      else if (entry[2] === 'kimi' && entry[4] === 'oauth') otherKimiOAuth = true
+      continue
+    }
+    const row = /^Default model: (\S+)$/.exec(line)
+    if (!row || alias !== undefined) return {code:'LIST_FORMAT'}
+    alias = row[1]
+  }
+  if (!providers.size) return {code:'LIST_FORMAT'}
+  const managedType = !managed ? 'ABSENT' :
+    ['kimi','openai','anthropic','openai_responses'].includes(managed[2]) ? managed[2] : 'OTHER'
+  const managedSource = !managed ? 'ABSENT' : ['oauth','inline'].includes(managed[4]) ? managed[4] : 'REGISTRY'
+  const managedOAuth = managedType === 'kimi' && managedSource === 'oauth'
+  const defaultModel = [MODEL,'kimi-code/k3','kimi-code/kimi-for-coding'].includes(alias) ? alias : alias ? 'OTHER' : 'ABSENT'
+  const code = !managed ? 'MANAGED_ABSENT' : !managedOAuth ? 'OAUTH_MISMATCH'
+    : managed[3] === '0' ? 'MODELS_ABSENT' : alias !== MODEL ? 'DEFAULT_MODEL_MISMATCH' : 'CONFIGURED'
+  return {code, managedOAuth, managedType, managedSource, otherKimiOAuth, defaultModel}
+}
+
+// Closed, local-only observations. This cannot establish remaining quota,
+// cloud availability or remaining entitlement for a listed alias.
+export async function kimiStatus() {
+  return isolated(async dir => {
+    const cwd = await realpath(dir)
+    const version = (await query(cwd,cwd,join(cwd,'config.toml'),['-V'])).trim()
+    if (!supportedKimiCli(version)) return {code:'CLI_UNSUPPORTED'}
+    try {
+      const {home,dedicated}=await kimiProfile(), file=join(home,'config.toml')
+      const folder = await lstat(home)
+      if (!folder.isDirectory() || folder.uid !== process.getuid()) return {version,code:'CONFIG_UNSAFE'}
+      const before = await lstat(file)
+      if (!before.isFile() || before.nlink !== 1 || before.uid !== process.getuid()) return {version,code:'CONFIG_UNSAFE'}
+      if(dedicated&&(before.mode&0o077)!==0)return {version,code:'CONFIG_UNSAFE'}
+      const info = await query(cwd,home,file,['provider','list'])
+      const status=providerStatus(info)
+      if(dedicated){
+        status.dedicated=true
+        const one=/^managed:kimi-code +type=kimi +models=([1-9]\d*) +source=oauth\r?\n(?:\r?\n)*Default model: \S+\r?\n?$/.exec(info)
+        if(!one||!status.managedOAuth)return {version,code:'DEDICATED_MISMATCH'}
+        const listed=await hasAlias({cwd,home,cli:CLI,model:MODEL,version,count:Number(one[1]),
+          defaultModel:status.defaultModel,profile:PROBE_PROFILE,env:environment(cwd,home)}).catch(e=>{
+            if(e?.code==='CATALOG_TIMEOUT')throw e
+          })
+        status.code=listed===undefined?'CATALOG_UNKNOWN':listed?'CONFIGURED':'MODEL_ABSENT'
+        if(listed!==undefined)status.pinnedListed=listed
+        const current=await kimiProfile()
+        if(!current.dedicated||current.home!==home)return {version,code:'CONFIG_CHANGED'}
+      }
+      const after = await lstat(file)
+      if (['dev','ino','ctimeMs','size'].some(k=>before[k]!==after[k])) return {version,code:'CONFIG_CHANGED'}
+      return {version, ...status}
+    } catch (error) {
+      if(['CATALOG_TIMEOUT','PROBE_TIMEOUT'].includes(error?.code))return {version,code:error.code}
+      return {version,code:error.code==='ENOENT' ? 'CONFIG_ABSENT' : error.code==='CONFIG_UNSAFE'?'CONFIG_UNSAFE':'LIST_FAILED'}
+    }
+  }).catch(e => ({code:e?.code==='PROBE_TIMEOUT'?'PROBE_TIMEOUT':'CLI_FAILED'}))
+}
+
 export async function probeKimi() {
-  // Plain provider list prints provider labels and the default model. The
-  // --json form may include credentials and must never be used here.
-  const ready = await isolated(async dir => {
-    // Check only the executable in a disposable HOME before probing provider
-    // configuration. Neither local probe proves subscription balance.
-    if (!supportedKimiCli((await run(['-V'], dir, dir, 7000)).trim())) return false
-    const info = await run(['provider', 'list'], dir, login(), 7000)
-    return /^managed:kimi-code +type=kimi +models=[1-9]\d* +source=oauth\r?$/m.test(info) &&
-      /^Default model: kimi-code\/k3\.1-pro\r?$/m.test(info)
-  }).catch(() => false)
-  return {ready, model: MODEL, via: VIA}
+  const {code} = await kimiStatus()
+  return {ready:code==='CONFIGURED', model: MODEL, via: VIA}
 }
 
 function jsonLines(data) {
@@ -312,7 +402,7 @@ export async function callKimi({prompt, model, signal, deep = false, images, [ST
     await writeFile(join(home, 'config.toml'), config(deep, visual, testOrder, short))
     // Only the official CLI opens and refreshes its own login. No credential
     // content is read or copied by MAOE. rm removes this link, not its target.
-    await symlink(join(login(), 'credentials'), join(home, 'credentials'), 'dir')
+    await symlink(await kimiCredentials(), join(home, 'credentials'), 'dir')
     if (visual) {
       const request = {...visual, model, effort:deep ? 'high' : 'low'}
       try {

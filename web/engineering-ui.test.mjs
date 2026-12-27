@@ -30,6 +30,21 @@ test('host failures stop dispatch while a stalled page remains actionable',{skip
     assert.equal(result.code,'UI_ENVIRONMENT')
     assert.equal(result.screenshot,undefined)
   }
+  for(const code of ['TARGET','POLICY','OK']){
+    reply=JSON.stringify({code,view:'desktop',step:1,cleanupFailed:true})
+    const item=await checkUI(page(''),ui)
+    assert.equal(item.ok,false)
+    assert.equal(item.code,'UI_ENVIRONMENT')
+    assert.equal(item.screenshot,undefined)
+    if(code!=='OK')assert.match(item.report,/关闭验收环境/)
+  }
+  for(const stage of ['BROWSER_CLOSE','UNTRUSTED_VALUE']){
+    reply=JSON.stringify({code:'DEPENDENCY',stage})
+    const item=await checkUI(page(''),ui)
+    assert.equal(item.code,'UI_ENVIRONMENT')
+    assert.equal(item.stage,stage==='BROWSER_CLOSE'?stage:undefined)
+    assert.doesNotMatch(item.report,/UNTRUSTED_VALUE/)
+  }
   reply='{"code":"TIMEOUT","view":"mobile","step":1}'
   const result=await checkUI(page(''),ui)
   assert.deepEqual(result,{ok:false,report:'窄屏 · 第 1 步 · 验收超时'})

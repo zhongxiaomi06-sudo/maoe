@@ -2,7 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {existsSync} from 'node:fs'
-import {localModule,verifyLocal} from './project-local-tests.mjs'
+import {localModule,observeLocalOnce,verifyLocal} from './project-local-tests.mjs'
 import {NODE,SANDBOX,TYPESCRIPT} from './project-semantic.mjs'
 
 const isolated={skip:process.platform!=='darwin'||process.arch!=='arm64'||
@@ -16,6 +16,22 @@ const checks=imports+"import {twice} from './math.js';test('PRIVATE_CASE',()=>as
 const files=(extra={})=>new Map(Object.entries({[js]:code,[suite]:checks,...extra})
   .map(([path,text])=>[path,Buffer.from(text)]))
 const selection={modules:[js],tests:[suite]}
+
+test('029 single diagnostic separates mixed, runtime, syntax and skipped cases without exposing text',typed,async()=>{
+  const file='src/metric.ts'
+  const source='export function measure(value: number): void {\nif (value < 0) throw new RangeError("PRIVATE_VALUE")\n}'
+  const pre=imports+"import {measure} from './metric.ts';"
+  const run=extra=>observeLocalOnce({id,files:files({[file]:source,[suite]:pre+extra}),
+    selection:{modules:[file],tests:[suite]}})
+  const red="test('PRIVATE_CASE',()=>{measure(3);assert.equal(1,2)})"
+  const broken="test('PRIVATE_THROW',()=>measure(-1))"
+  assert.deepEqual(await run(red),{kind:'observation',tests:1,failures:1})
+  for(const [text,reason] of [
+    [red+';'+broken,'PROBE_MIXED'],[broken,'PROBE_RUNTIME'],
+    [red+'}','PROBE_TEST_SYNTAX'],
+    ["test.skip('PRIVATE_SKIP',()=>measure(1))",'PROBE_INCOMPLETE'],
+  ])assert.deepEqual(await run(text),{kind:'blocked',reason})
+})
 
 test('host aliases and real module paths share one adapter-aware gate',()=>{
   for(const ext of ['js','mjs','mts','ts','cjs'])assert.equal(localModule(id,'src/math.'+ext),true)

@@ -17,7 +17,7 @@ async function fixture(t,staging=false){
     await mkdir(p,{recursive:true,mode:0o700})
   const web=(await readdir(new URL('./',import.meta.url))).filter(p=>p.endsWith('.mjs')&&!p.endsWith('.test.mjs'))
   for(const file of ['native/launch.mjs','native/index.mjs','tools/intake.mjs',
-    'adapters/douyin/acceptance.mjs','adapters/douyin/cli.mjs',...web.map(p=>'web/'+p)])
+    'adapters/douyin/acceptance.mjs','adapters/douyin/cli.mjs','adapters/douyin/local-imports.mjs',...web.map(p=>'web/'+p)])
     await copyFile(new URL('../'+file,import.meta.url),join(tool,file))
   await writeFile(join(root,'source.js'),'export const value=1')
   const s=await stat(root),record={id,port,identity:s.dev+'-'+s.ino}

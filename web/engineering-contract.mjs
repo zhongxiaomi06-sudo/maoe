@@ -12,8 +12,10 @@ import {moduleTarget} from './project-tests.mjs'
 import {digest,insist,routes} from './studio-delegate.mjs'
 
 import {projectProof} from './project-proof.mjs'
+import {redSpec,originalWrapper} from './baseline-gate.mjs'
 import {policy,caps} from './engineering-policy.mjs'
 import {adapterFor} from './adapter-registry.mjs'
+import {testProtocol} from './engineering-test-format.mjs'
 
 const check=v=>insist(v,'INPUT')
 const plain=v=>v&&typeof v==='object'&&!Array.isArray(v)
@@ -23,9 +25,9 @@ const testPath=path=>path.endsWith('.test.mjs')
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
 export const fingerprint=files=>Object.fromEntries(Object.keys(files).sort().map(k=>[k,digest(files[k])]))
 
-function specOf(input,p){
+function specOf(input,p,preview=false){
   check(plain(input)&&input.project===p.id&&Object.keys(input).every(k=>
-    ['project','sourceMode','goal','files','context','subscriptions','timeoutMs','maxRepairs','ui','feedbackId','acceptance','local','implementationEffort'].includes(k)))
+    ['project','sourceMode','goal','files','context','subscriptions','timeoutMs','maxRepairs','ui','feedbackId','acceptance','local','implementationEffort','red','testProtocol'].includes(k)))
   const implementationEffort=Object.hasOwn(input,'implementationEffort')?input.implementationEffort:undefined
   check(implementationEffort===undefined||implementationEffort==='low')
   const {goal,files,context=[],local=[],acceptance='patch',subscriptions,timeoutMs,maxRepairs,sourceMode='contract',ui,feedbackId}=input
@@ -45,6 +47,8 @@ function specOf(input,p){
   check(local.every(f=>f.split('/').every(part=>part&&!part.startsWith('.')&&!part.includes('\\'))))
   check(Buffer.byteLength(JSON.stringify(input))<=30000&&Buffer.byteLength(JSON.stringify([goal,files,ui]))<=16500)
   const tests=context.filter(testPath)
+  check(!Object.hasOwn(input,'testProtocol')||input.testProtocol===testProtocol&&!tests.length)
+  const versioned=!tests.length&&(preview||input.testProtocol===testProtocol)
   if(implementationEffort)insist(subscriptions.codex>=(tests.length?1:2),'BUDGET')
   if(!tests.length){
     const proposed=join(dirname(files[0]),'maoe.test.mjs')
@@ -63,7 +67,7 @@ function specOf(input,p){
   // TSX and CSS syntax alone cannot satisfy the functional target gate.
   insist(files.some(moduleTarget)||(ui&&files.some(f=>/\.(?:html|css)$/.test(f))),'TEST_TARGET')
   return {project:p.id,sourceMode,goal,files,context,local,acceptance,subscriptions:{kimi:subscriptions.kimi,codex:subscriptions.codex},
-    timeoutMs,maxRepairs,...(ui?{ui}:{}),...(feedbackId?{feedbackId}:{}),...(implementationEffort?{implementationEffort}:{}),tests}
+    timeoutMs,maxRepairs,...(ui?{ui}:{}),...(feedbackId?{feedbackId}:{}),...(implementationEffort?{implementationEffort}:{}),...redSpec(input,p),...(versioned?{testProtocol}:{}),tests}
 }
 
 async function registered(account){
@@ -105,9 +109,15 @@ export function checkLocalSpec(p,{spec,stamp}){
   insist(stamp.version===3&&p.identity===stamp.root&&same(p.include,stamp.include)&&same(specOf(input,p),spec),'SCOPE')
 }
 export async function localBaseline(account,meta,drift=false,documentHash,original){
+  const {summary,observed,git,binding,documentDiff}=await localSnapshot(account,meta,drift,documentHash,original)
+  return {summary,observed,git,binding,documentDiff}
+}
+// Private host data for local diagnostics only. Never expose the captured
+// source or proof in CLI output and never supply this snapshot to a provider.
+export async function localSnapshot(account,meta,drift=false,documentHash,original){
   const {spec,stamp}=meta,p=await registered(account)
   checkLocalSpec(p,meta)
-  const {git,hashes,binding,proof}=await capture(p,spec)
+  const {git,hashes,binding,proof,base}=await capture(p,spec)
   const intake=createIntake(join(account.home,'.maoe-independent','intake'),p.id==='maoe'?p.root:undefined)
   const ticket=spec.feedbackId?await intake.feedback(p.id,spec.feedbackId):null
   const parts={git:same(git,stamp.git),binding:same(binding,stamp.binding),
@@ -125,7 +135,8 @@ export async function localBaseline(account,meta,drift=false,documentHash,origin
       if(next.get(path)!==hash)documentDiff.push([path,[hash,next.get(path)]])
     }
   }
-  return {summary,observed:digest(JSON.stringify({binding,git,hashes,ticket})),git,binding,documentDiff}
+  return {summary,observed:digest(JSON.stringify({binding,git,hashes,ticket})),git,binding,documentDiff,
+    proof,base,profile:p}
 }
 
 async function bindGitBoundary(account,p,stamp,spec,prior){
@@ -150,17 +161,33 @@ async function bindGitBoundary(account,p,stamp,spec,prior){
 export async function contract(account,input,remote=cloudProject,prior){
   const p=await registered(account)
   if(prior)insist(same(prior.include,p.include),'SCOPE')
-  const spec=specOf(input,p)
+  // New approvals explicitly bind the prompt protocol. Older receipts must
+  // continue to verify byte-for-byte against their original request.
+  const spec=specOf(input,p,!prior)
   const intake=createIntake(join(account.home,'.maoe-independent','intake'),p.id==='maoe'?p.root:undefined)
   const ticket=spec.feedbackId?await intake.feedback(p.id,spec.feedbackId):null
   const {base,git,hashes,binding,proof}=await capture(p,spec)
+  if(spec.red)await originalWrapper({spec,profile:p,proof})
   const cloud=await remote(p,git,{owner:account.owner})
   insist(cloud.verified===true&&Number.isSafeInteger(cloud.repository),'CLOUD_REQUIRED')
   const stamp={version:3,binding,project:p.id,root:p.identity,include:p.include,git,hashes,ticket,
     repository:cloud.repository,remote:cloud.full,models:routes}
   // Old approvals retain their original key. A witness cannot be backfilled
   // from today's repository for a previously approved order.
-  await bindGitBoundary(account,p,stamp,spec,prior)
+  // Do not let a new prompt revision mint a fresh budget for an already
+  // previewed/failed order, including an older Git witness or linked grant.
+  if(!prior&&spec.testProtocol){
+    const old={...spec},witness={...stamp}
+    delete old.testProtocol
+    await bindGitBoundary(account,p,witness,old)
+    const key=digest(JSON.stringify({stamp:witness,spec:old}))
+    const root=join(account.home,'.maoe-independent','engineering')
+    const used=async name=>lstat(join(root,name)).catch(e=>{if(e.code!=='ENOENT')throw e})
+    if(await used(key)||await used('linked-'+key+'.json')){
+      delete spec.testProtocol
+      Object.assign(stamp,witness)
+    }else await bindGitBoundary(account,p,stamp,spec,prior)
+  }else await bindGitBoundary(account,p,stamp,spec,prior)
   const approval=digest(JSON.stringify({stamp,spec}))
   async function verify(current,online=false){
     insist(current.linked&&current.home===account.home&&current.id===account.id&&current.owner===account.owner,'SCOPE')

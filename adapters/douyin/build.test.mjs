@@ -4,7 +4,7 @@ import {chmodSync,copyFileSync,existsSync,linkSync,mkdirSync,mkdtempSync,readFil
   symlinkSync,writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {buildH5} from './build.mjs'
+import {buildH5,canvasProbe420} from './build.mjs'
 
 const supported=process.platform==='darwin'&&process.arch==='arm64'
 const binary=new URL('../../tools/spatial/node_modules/@esbuild/darwin-arm64/bin/esbuild',import.meta.url)
@@ -272,6 +272,9 @@ sandbox('canvas preview rejects unknown profiles, missing hooks and modified fra
   const noHost=await buildH5({...f,root:f.candidate(),h5Profile:'taro-canvas-host-420'})
   assert.equal(noHost.reason,'CANVAS_LAYOUT')
   assert.equal(noHost.dist,null)
+  const noProbe=await buildH5({...f,root:f.candidate(),h5Profile:'taro-canvas-probe-420'})
+  assert.equal(noProbe.reason,'CANVAS_LAYOUT')
+  assert.equal(noProbe.dist,null)
   f.set([success,
     'const {Config}=require("@tarojs/service/dist/index.js"),c=new Config()',
     'c.initialConfig={framework:"react",compiler:"vite",outputRoot:"dist"}',
@@ -283,6 +286,78 @@ sandbox('canvas preview rejects unknown profiles, missing hooks and modified fra
   const changed=await buildH5({...f,h5Profile,root:f.candidate()})
   assert.equal(changed.reason,'CANVAS_LAYOUT')
   assert.equal(changed.dist,null)
+  const untrusted=await buildH5({...f,h5Profile:'taro-canvas-probe-420',root:f.candidate()})
+  assert.equal(untrusted.reason,'CANVAS_LAYOUT')
+  assert.equal(untrusted.dist,null)
+})
+
+const query={single:true,selector:'#chart',fields:{node:true,nodeCanvasType:true,size:true,rect:true}}
+test('probe scope excludes batches, context requests, unbounded selectors and unrelated fields',()=>{
+  for(const batch of [[],[query,query],[{...query,single:false}],...['canvas','.host','#id canvas','#a,#b']
+    .map(selector=>[{...query,selector}]),...[{context:true},{size:false},{node:false},{rect:false},
+      {nodeCanvasType:false},{properties:['type']},{computedStyle:['color']},{scrollOffset:true}]
+    .map(extra=>[{...query,fields:{...query.fields,...extra}}])])
+    assert.equal(canvasProbe420(batch),undefined)
+})
+
+// A deterministic SDK double, without a renderer or a graphics implementation.
+function probeFixture(t){
+  const events=[],calls=[],timers=[],attached=[]
+  t.mock.method(globalThis,'setTimeout',(fn,ms)=>{assert.equal(ms,20);timers.push(fn)})
+  globalThis.__maoeCanvasProbe=(...args)=>events.push(args)
+  t.after(()=>{delete globalThis.__maoeCanvasProbe})
+  class Canvas {}
+  const node=new Canvas()
+  node.isConnected=true
+  const host={isConnected:true,localName:'taro-canvas-core',type:'',child:null,
+    ownerDocument:{defaultView:{HTMLCanvasElement:Canvas}},contains:n=>n===host.child}
+  const scope={host:null,querySelector:s=>{assert.equal(s,query.selector);return scope.host}}
+  const filter=(fields,el)=>!el?null:fields.node?
+    {node:el.type==='webgl'?el.child:null,nodeCanvasType:el.type}:el.bounds
+  const start=()=>canvasProbe420([query],n=>attached.push(n))(scope.host,scope,filter,r=>calls.push(r))
+  const next=()=>{assert.equal(timers.length,1);timers.shift()()}
+  return {events,calls,timers,attached,scope,host,node,start,next}
+}
+
+test('probe waits for the same scope, host type and nonzero layout, forwards one actual result',t=>{
+  const {events,calls,timers,attached,scope,host,node,start,next}=probeFixture(t)
+  start()
+  scope.host=host
+  next()
+  host.child=node
+  next()
+  host.type='webgl'
+  host.bounds={width:0,height:12,left:0,right:0}
+  next()
+  assert.deepEqual(calls,[])
+  assert.deepEqual(attached,[])
+  assert.deepEqual(events,[['QUERY',0,0,0]])
+  host.bounds={width:37,height:12,left:5,right:42}
+  next()
+  assert.deepEqual(calls,[[{node,nodeCanvasType:'webgl',...host.bounds}]])
+  assert.equal(calls[0][0].node,node)
+  assert.deepEqual(attached,[node])
+  assert.deepEqual(timers,[])
+  assert.deepEqual(events,[['QUERY',0,0,0],['CALLBACK',1,1,1]])
+})
+
+test('probe timeout does not invent a host, a size or a successful callback',t=>{
+  const {events,calls,timers,attached,scope,host,node,start,next}=probeFixture(t)
+  start()
+  for(let i=0;i<90;i++)next()
+  assert.deepEqual(timers,[])
+  assert.deepEqual(attached,[])
+  assert.deepEqual(calls,[[null]])
+  assert.deepEqual(events.pop(),['CALLBACK',2,0,0])
+  scope.host=host
+  host.type='webgl'
+  host.child=node
+  host.bounds={width:0,height:12}
+  start()
+  for(let i=0;i<90;i++)next()
+  assert.deepEqual(timers,[])
+  assert.deepEqual(calls[1],[{node,nodeCanvasType:'webgl',...host.bounds}])
+  assert.deepEqual(events.pop(),['CALLBACK',1,2,1])
 })
 
 sandbox('entry version, missing dependency and logs are never reported as successful or leaked',async t=>{

@@ -3,7 +3,7 @@
 import {createHash} from 'node:crypto'
 import {caps,policy} from './engineering-policy.mjs'
 import {localModule,verifyLocal} from './project-local-tests.mjs'
-import {extractBody} from './composition-blocks.mjs'
+import {bodyTarget,extractBody} from './composition-blocks.mjs'
 import {verifyBodyLayout} from './project-semantic.mjs'
 
 const digest=value=>createHash('sha256').update(value).digest('hex')
@@ -75,7 +75,9 @@ export async function replayBlocks({id,blocks,original,candidate,selected,signal
       if(jobs.has(key))continue
       const before=original.get(target),after=candidate.get(target)
       check(Buffer.isBuffer(before)&&Buffer.isBuffer(after)&&jobs.size<caps.paths)
-      const reason=!suite?'mixed':!localModule(id,target)||format(source)!==format(target)?'scope':null
+      const compatible=fragment==='body'?bodyTarget(id,target):
+        localModule(id,target)&&format(source)===format(target)
+      const reason=!suite?'mixed':!compatible?'scope':null
       jobs.set(key,{order,source,target,suite,reason,before,after,block})
     }
   }
@@ -84,7 +86,7 @@ export async function replayBlocks({id,blocks,original,candidate,selected,signal
     if(block.fragment==='body'){
       check(!reason)
       const {old,next,bodyHash,layout}=extractBody(block,before,after,selected.get(order).files[source])
-      const valid=await verifyBodyLayout(layout,signal)
+      const valid=await verifyBodyLayout(layout,signal,target.endsWith('.tsx'))
       signal?.throwIfAborted()
       if(!valid)throw Object.assign(Error('FRAGMENT'),{code:'FRAGMENT'})
       rows.push({order,source,target,mode:'body',bodyHash,

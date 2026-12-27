@@ -7,6 +7,7 @@ import {frozenTest} from './engineering-failures.mjs'
 import {directory,registration} from './lab-entry.mjs'
 import {privateText,readKimiReceipt,readCodexReceipt} from './engineering-receipts.mjs'
 import {caps} from './engineering-policy.mjs'
+import {testProtocol} from './engineering-test-format.mjs'
 import {digest,insist,save} from './studio-delegate.mjs'
 import {proofVersion} from './doc-index.mjs'
 import {gitBoundary,verifyDocumentCommit} from './git-policy.mjs'
@@ -77,21 +78,30 @@ async function gitTransition(project,stamp,local){
   }
 }
 
-// Three key formats can coexist during upgrades: pre-026, a bounded Git
-// witness, or a repository where no witness could be collected. Never let
-// two formats own an execution for the same original contract and version.
+// A generated-test protocol revision never supplies a second call budget.
+// Keep the original key order (testProtocol immediately before tests), and
+// check the same Git shape as well as both older witness formats.
 async function occupiedAlias(root,project,stamp,spec,key){
-  if(spec.sourceMode!=='contract'||spec.acceptance!=='patch'||spec.local.length)return false
-  const {gitBoundary:witness,...legacy}=stamp
-  const variants=[legacy,{...legacy,gitBoundary:null}]
-  if(!witness){
-    const current=await gitBoundary(project.root,stamp.git).catch(e=>{
-      if(e.code!=='GIT_INVALID')throw e
-    })
-    if(current)variants.push({...legacy,gitBoundary:current})
+  const contracts=[spec],variants=[stamp]
+  if(spec.tests.length===1&&!spec.context.includes(spec.tests[0])){
+    const {tests,...other}=spec
+    if(Object.hasOwn(other,'testProtocol'))delete other.testProtocol
+    else other.testProtocol=testProtocol
+    contracts.push({...other,tests})
   }
-  for(const shape of variants){
-    const alt=digest(json({stamp:shape,spec}))
+  if(spec.sourceMode==='contract'&&spec.acceptance==='patch'&&!spec.local.length){
+    const {gitBoundary:witness,...legacy}=stamp
+    if(witness!==undefined)variants.push(legacy)
+    if(witness!==null)variants.push({...legacy,gitBoundary:null})
+    if(!witness){
+      const current=await gitBoundary(project.root,stamp.git).catch(e=>{
+        if(e.code!=='GIT_INVALID')throw e
+      })
+      if(current)variants.push({...legacy,gitBoundary:current})
+    }
+  }
+  for(const shape of variants)for(const contract of contracts){
+    const alt=digest(json({stamp:shape,spec:contract}))
     if(alt!==key&&(await present(join(root,alt))||await present(targetPath(root,alt))))return true
   }
   return false

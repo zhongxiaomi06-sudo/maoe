@@ -84,41 +84,74 @@ export async function verifier({owner,profile,approval,candidate,service}){
   const guard=async()=>check(await store()===identity&&(await signer(base)).pin===trust.pin,'VERIFIER_CHANGED')
   const prefix=join(base,scope)
   const request=prefix+'.request.json',proof=prefix+'.proof.json'
-  const write=async(path,data)=>{
+  const write=async(path,data,expires)=>{
     await guard()
+    check(Date.now()<expires,'EXPIRED')
     await writeFile(path,json(data),{mode:0o600,flag:'wx'})
     await guard()
   }
-  return async(revision,verify)=>{
-    await guard()
-    check(digest(revision),'REVISION_REQUIRED')
-    // The verifier must supply its own revision and file digest. The expected
-    // answers cannot simply be copied out of the challenge.
-    const binding=hash(json([revision,hash(json(candidate.manifest)),candidate.manifest.length]))
-    const contract={schema:1,scope,pin:trust.pin,binding,surfaces:service.surfaces}
+  const manifest=hash(json(candidate.manifest)),count=candidate.manifest.length
+  const bind=revision=>hash(json([revision,manifest,count]))
+  const contract=binding=>({schema:1,scope,pin:trust.pin,binding,surfaces:service.surfaces})
+  const pending=expires=>({pending:true,scope,expires})
+  // Before a platform check the stored binding is only a constraint. Acceptance
+  // requires re-reading everything against the independently observed revision.
+  const local=async revision=>{
     if(!await exists(request)){
       check(!await exists(proof),'CHALLENGE')
-      const issued=Date.now()
-      await write(request,{...contract,nonce:randomUUID(),issued,expires:issued+45*60*1000})
+      return null
     }
     const challenge=await read(request),{nonce,issued,expires,...stored}=challenge
-    check(json(stored)===json(contract)&&typeof nonce==='string'&&/^[a-f0-9-]{36}$/.test(nonce),'CHALLENGE')
+    const binding=revision===undefined?stored.binding:bind(revision)
+    check(digest(binding)&&json(stored)===json(contract(binding))&&
+      typeof nonce==='string'&&/^[a-f0-9-]{36}$/.test(nonce),'CHALLENGE')
     const now=Date.now()
     check(Number.isSafeInteger(issued)&&issued<=now&&expires===issued+45*60*1000&&expires>now,'EXPIRED')
     const used=prefix+'.'+nonce+'.used'
     check(!await exists(used),'REPLAYED')
-    if(!await exists(proof))return {pending:true,scope,expires}
+    if(!await exists(proof))return pending(expires)
     const envelope=await read(proof)
     check(only(envelope,['payload','signature'])&&
       verifySignature(null,Buffer.from(json(envelope.payload)),trust.key,decode(envelope.signature,64)),'SIGNATURE')
     const actions=inspect(envelope.payload,challenge,now)
-    const receipt=hash(json(envelope))
+    const {readback}=envelope.payload
+    check(readback.manifest===manifest&&readback.count===count,'READBACK')
+    return {challenge,used,actions,receipt:hash(json(envelope))}
+  }
+  let before
+  const consume=async(revision,verify,beforeConsume)=>{
+    await guard()
+    check(digest(revision),'REVISION_REQUIRED')
+    const current=await local(revision)
+    // A request cannot disappear, appear, or exchange signed answers while
+    // the platform is running. Only a fresh first visit can issue a challenge.
+    if(before!==undefined)check(before===null?current===null:
+      !!before.receipt&&before.receipt===current?.receipt,'CHALLENGE')
+    if(!current){
+      const issued=Date.now(),expires=issued+45*60*1000
+      const challenge={...contract(bind(revision)),nonce:randomUUID(),issued,expires}
+      await write(request,challenge,expires)
+      check(json(await read(request))===json(challenge),'CHALLENGE')
+      check(Date.now()<expires,'EXPIRED')
+      return pending(expires)
+    }
+    if(current.pending)return current
+    const {challenge,used,actions,receipt}=current
     await verify()
+    // Close the owner stop window before the irreversible single-use marker.
+    // This callback originates exclusively in the live owner process.
+    await beforeConsume?.()
     check(json(await read(request))===json(challenge)&&hash(json(await read(proof)))===receipt,'CHALLENGE')
-    check(Date.now()<expires,'EXPIRED')
     // The owner lock serializes normal use; exclusive create also blocks a
     // racing read. The successful result is never a replayable grant.
-    await write(used,{scope,receipt,consumed:Date.now()})
+    await write(used,{scope,receipt,consumed:Date.now()},challenge.expires)
     return {receipt,actions,scope}
   }
+  consume.preflight=async()=>{
+    await guard()
+    before=await local()
+    await guard()
+    if(before?.pending)return before
+  }
+  return consume
 }

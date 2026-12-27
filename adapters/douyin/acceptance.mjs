@@ -1,6 +1,10 @@
 // 023 / T003. The host owns the project lock, exact candidate, admission,
 // consent and executable path. Never pass browser/model input through to verify.
 import {resolveCli} from './cli.mjs'
+import * as localImports from './local-imports.mjs'
+import {face} from './offline-face.mjs'
+import {offlineSourcePath as scriptPath,offlineSourceIssue as scriptIssue} from './offline-source.mjs'
+import {ordinary} from '../../web/doc-index.mjs'
 import {checkCSS} from '../../web/project-css.mjs'
 import {execFile} from 'node:child_process'
 import {createHash,randomUUID} from 'node:crypto'
@@ -135,6 +139,27 @@ function inspectSupplement(files){
 
 async function inspect(input) {return inspectFiles(input,false)}
 
+// Local diagnosis only. Keep the counter out of inspection inputs and
+// receipts so a caller cannot enable catalog resolution for a native check.
+async function auditAssets({files,offline}={}){
+  const empty={catalogs:0,references:0,uniqueAssets:0}
+  if(!(files instanceof Map)||!(offline?.imports instanceof Map)||!(offline.indexed instanceof Map))return empty
+  for(const [name,pin] of offline.imports){
+    const bytes=files.get(name)
+    if(!Buffer.isBuffer(bytes)||sha(bytes)!==pin)return empty
+  }
+  let catalogs=0,references=0
+  const targets=new Set()
+  const inspected=await inspectFiles({files,offline},false,paths=>{
+    catalogs++
+    for(const path of paths){
+      references++
+      targets.add(path)
+    }
+  })
+  return inspected.ok?{catalogs,references,uniqueAssets:targets.size}:empty
+}
+
 // Only a missing declaration can be deferred for a private offline H5
 // observation. Never invent a value or relax the platform inspection.
 async function canObserveLanding(files){
@@ -142,7 +167,7 @@ async function canObserveLanding(files){
   const result=await inspectFiles({files},true)
   return result.ok
 }
-async function inspectFiles({files}={},observation=false) {
+async function inspectFiles({files,offline}={},observation=false,onCatalog) {
   try {
     check(files instanceof Map&&files.size>0&&files.size<=30000,'缺少登记的兴趣卡文件或清单过大。')
     for(const [p,b] of files)check(relative(p)&&Buffer.isBuffer(b),'文件清单需要相对路径和二进制内容。')
@@ -160,7 +185,7 @@ async function inspectFiles({files}={},observation=false) {
     }else routing(files.get(routingPath))
     let pages=0,assets=0,external=0,mapped=0
     const {assetReader}=await import('./asset-references.mjs')
-    const references=assetReader(files,path=>readText(get(path)),media)
+    const references=assetReader(files,path=>readText(get(path)),media,offline,onCatalog)
     for(const [prefix,label] of [['opencard/src/','卡面'],['src/','落地页']]){
       const configs=configNames.filter(p=>files.has(prefix+p))
       const entry=stem=>['','.tsx','.ts','.jsx','.js','.mjs','.ttml','/index.tsx','/index.jsx','/index.ts','/index.js']
@@ -532,6 +557,22 @@ const buildFile=path=>/^(?:opencard\/)?(?:config\/(?:index|dev|prod)\.ts|tsconfi
 async function validateBuildFile(path,bytes){
   if(!buildFile(path))return false
   if(!path.endsWith('.css'))return true
+  return palette(bytes)
+}
+// A directly imported stylesheet excluded from general indexing may be
+// pinned for this one offline build. It is never a free-form build input.
+function palettePath(path){
+  if(typeof path!=='string')return false
+  const m=/^opencard\/src\/tokens?\.([a-z][a-z0-9-]{0,39})\.css$/.exec(path)
+  return !!m&&(m[1]==='generated'||ordinary(m[1])&&
+    !/(?:auth|private|access|keys?|secret|credential|password|session|login|user|profile|owner|token|config|server|module|cookie|admin|env|api|[a-z0-9]{32})/.test(m[1]))
+}
+const offlineSourcePath=path=>scriptPath(path)||palettePath(path)
+async function offlineSourceIssue(path,bytes,context){
+  if(!palettePath(path))return scriptIssue(path,bytes,context)
+  return context?.offlineBuild===true&&await palette(bytes)?null:'SOURCE_POLICY'
+}
+async function palette(bytes){
   if(!Buffer.isBuffer(bytes)||bytes.length>64*1024)return false
   const {clean}=await import('../../web/project-files.mjs')
   let text
@@ -566,7 +607,9 @@ async function validateBuildFile(path,bytes){
     for(const item of parts[1].split(';')){
       if(!item.trim())continue
       const m=/^--([a-z][\w-]*)\s*:\s*([^:;{}]+)$/i.exec(item.trim())
-      if(!m||/(?:^|[-_])(?:key|auth|token|session|user|login)(?:$|[-_])/i.test(m[1])||
+      if(!m)return false
+      const words=m[1].replace(/([A-Z]+)([A-Z][a-z])/g,'$1-$2').replace(/([a-z\d])([A-Z])/g,'$1-$2')
+      if(/(?:^|[-_])(?:keys?|auth|tokens?|sessions?|user|login)(?:$|[-_])/i.test(words)||
         !/^[\p{L}\p{N}_.,%#'"\s()+*/-]+$/u.test(m[2])||++count>1024)return false
     }
   }
@@ -583,7 +626,7 @@ async function deploy(files,text){
   routing(bytes)
   return {path:deploymentPath,bytes}
 }
-const h5Profiles=Object.freeze(['taro-canvas-420','taro-canvas-host-420'])
+const h5Profiles=Object.freeze(['taro-canvas-420','taro-canvas-host-420','taro-canvas-probe-420'])
 const surfaces=Object.freeze(['face','landing'])
 // The owner can approve individual static imports from the shared image
 // location. This selector receives verified source bytes, never a filesystem
@@ -613,4 +656,7 @@ const importedImages=Object.freeze({
     return results
   }
 })
-export const adapter=Object.freeze({id:'douyin',surfaces,repairTarget,bindingDirectory,cliName,resolveCli,matches,bindFile,protectedPath,inspect,inspectSupplement,deploy,buildFile,validateBuildFile,buildH5,h5Profiles,canObserveLanding,stage,verify,plan,importedImages})
+export const adapter=Object.freeze({id:'douyin',surfaces,repairTarget,bindingDirectory,cliName,resolveCli,matches,bindFile,protectedPath,inspect,auditAssets,inspectSupplement,deploy,buildFile,validateBuildFile,buildH5,h5Profiles,canObserveLanding,stage,verify,plan,importedImages,
+  face,offlineSourcePath,offlineSourceIssue,tableBudget:localImports.tableBudget,
+  localImportPath:localImports.localImportPath,validateLocalImport:localImports.validateLocalImport,
+  localImportIssue:localImports.localImportIssue,localImportGroup:path=>path.endsWith('.js')?'decoder':null})
