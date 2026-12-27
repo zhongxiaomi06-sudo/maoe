@@ -5,6 +5,7 @@ import {join} from 'node:path'
 import {checkLocalSpec,mergeFiles} from './engineering-contract.mjs'
 import {privateText,readKimiReceipt} from './engineering-receipts.mjs'
 import {caps} from './engineering-policy.mjs'
+import {testIssue} from './engineering-test-format.mjs'
 import {registration} from './lab-entry.mjs'
 import {clean} from './project-files.mjs'
 import {digest,insist,routes} from './studio-delegate.mjs'
@@ -32,7 +33,7 @@ export async function frozenTest(dir,step,prompt){
     ['input','output'].every(k=>Number.isSafeInteger(r[k])&&r[k]>0&&r[k]===step[k])&&
     !await lstat(path+'.failure.json').catch(e=>{if(e.code!=='ENOENT')throw e}))
   const content=answer(text,'content')
-  check(clean(content)&&Buffer.byteLength(content)<=8000&&content.includes('node:test')&&content.includes('node:assert'))
+  check(!testIssue({content}))
   return content
 }
 

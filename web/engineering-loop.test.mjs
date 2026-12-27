@@ -2,7 +2,7 @@
 // sandbox, Chromium, local Git, ZIP, patch and integrity checks are real.
 import assert from 'node:assert/strict'
 import {execFileSync,spawnSync} from 'node:child_process'
-import {createHash} from 'node:crypto'
+import {createHash,generateKeyPairSync} from 'node:crypto'
 import {existsSync} from 'node:fs'
 import {cp,mkdir,mkdtemp,readFile,readdir,realpath,rm,stat,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
@@ -111,6 +111,274 @@ function stalledValidation({phase}){
   assert.fail('Validation has not completed')
 }
 
+// The simulated verifier has its own private HOME and no transport. A live
+// child deliberately waits so the test must cancel the actual adapter call.
+async function nativeOrder(action){
+  const id='card_12345678_ext',composed=action==='composeNative'
+  const f=await setup(({phase})=>phase==='TEST'?{content:checks}:
+    phase==='IMPLEMENT'?{files:{[app]:source}}:{approved:true,reason:'verified'},
+    {id,include:['src','opencard','feed','config']})
+  const base=join(f.home,'.maoe-independent'),root=join(base,'engineering'),bin=join(base,'bin')
+  const store=join(base,'acceptance',id),active=join(root,'active.json'),calls=join(bin,'calls')
+  const session={version:1,projectId:id,platform:'ext',remoteRoot:'card-app',conversationId:'conv_SYNTHETIC_ext'}
+  for(const p of [bin,store,...['.dycard','config','opencard/src','feed'].map(p=>join(f.root,p))])
+    await mkdir(p,{mode:0o700,recursive:true})
+  const target='opencard/src/index.mjs'
+  for(const [path,text] of Object.entries({
+    'src/index.mjs':wrong,[target]:wrong,'feed/feed-card.json':'{"title":"fixture"}',
+    'config/card-routing.json':'{"server_deploy_mode":"none"}','.dycard/project.json':JSON.stringify(session)
+  }))await writeFile(join(f.root,path),text,{mode:0o600})
+  const {privateKey,publicKey}=generateKeyPairSync('ed25519')
+  await writeFile(join(store,'verifier.json'),JSON.stringify({schema:1,
+    publicKey:publicKey.export({type:'spki',format:'der'}).toString('base64')}),{mode:0o600})
+  await writeFile(join(bin,'interest-card-cli'),[
+    '#!/usr/bin/env node',
+    'const command=process.argv[2]',
+    'require("node:fs").appendFileSync(__dirname+"/calls",command+"\\n")',
+    'setTimeout(()=>{require("node:fs").appendFileSync(__dirname+"/calls","expired");process.exit(9)},8000)'
+  ].join('\n'),{mode:0o700})
+  const {approval,binding}=await f.preview({files:[app],ui:undefined,acceptance:composed?'patch':'project'})
+  assert.equal((await f.send('run',approval)).status,'needs_review')
+  let input
+  if(composed){
+    assert.equal((await f.send('accept',approval)).status,'accepted')
+    const plan={base:binding.version,blocks:[{order:approval,source:app,targets:[target],
+      first:1,last:1,beforeHash:sha(wrong.trimEnd())}]}
+    const assemble=input=>engineer({action:'compose',approval,input},f.fixture)
+    const {seal}=await assemble(plan)
+    assert.equal((await assemble({...plan,confirm:seal})).status,'assembled')
+    input={...plan,confirm:seal,check:true,native:true}
+  }
+  const dir=join(root,approval),count=f.calls.length
+  const snapshot=()=>Promise.all(['preview.json','state.json'].map(name=>readFile(join(dir,name))))
+  const initial=await snapshot()
+  return {...f,approval,active,calls,root,dir,store,session,privateKey,cli:join(bin,'interest-card-cli'),
+    perform:(fixture=f.fixture,signal)=>
+    engineer({action,approval,input,signal},fixture),unchanged:async()=>{
+      assert.deepEqual(await snapshot(),initial)
+      assert.equal(f.calls.length,count)
+      assert.equal(existsSync(active),false)
+      assert.equal(existsSync(join(dir,'stop.json')),false)
+    }}
+}
+
+test('029 acceptNative finishes exactly once when the owner signal aborts just after proof consumption',requiresSandbox,async t=>{
+  const f=await nativeOrder('acceptNative')
+  const {assembled}=await f.send('status',f.approval)
+  const manifest=[]
+  for(const path of (await readdir(assembled,{recursive:true})).sort()){
+    const file=join(assembled,path)
+    if((await stat(file)).isFile())manifest.push({path,hash:sha(await readFile(file))})
+  }
+  // The CLI and signing device are disposable doubles. Exercise the real
+  // challenge, signature, exclusive consume, final rechecks and state write.
+  const json=JSON.stringify,metadata={...f.session,remoteRevision:'A'}
+  const replies={upgrade:{updateAvailable:false},status:{...metadata,loggedIn:true,sandboxOnline:true,
+    unsynced:{changed:[],deleted:[]},pendingCommit:false,conflicts:[]},
+    verify:{...metadata,status:'completed',full:true,exitCode:0,manifest}}
+  await writeFile(f.cli,[
+    '#!/usr/bin/env node',
+    'const command=process.argv[2],data='+json(replies)+'[command]',
+    'if(!data||process.argv.at(-1)!=="--json")process.exit(9)',
+    'require("node:fs").appendFileSync(__dirname+"/calls",command+"\\n")',
+    'process.stdout.write(JSON.stringify({ok:true,command:"card-"+command,data}))'
+  ].join('\n'))
+  const pending=await f.perform()
+  assert.equal(pending.code,'WITNESS_PENDING')
+  const prefix=join(f.store,pending.scope),challenge=JSON.parse(await readFile(prefix+'.request.json'))
+  const {sign}=await import('node:crypto')
+  const revision=sha(json([f.session.projectId,f.session.conversationId,'remoteRevision','A']))
+  const artifact=sha('synthetic artifact')
+  const payload={challenge:sha(json(challenge)),started:challenge.issued,finished:Date.now(),
+    readback:{kind:'remote',revision,manifest:sha(json(manifest)),count:manifest.length},
+    device:'physical-ios',build:{exitCode:0,status:'completed',artifact,typeCheck:'passed'},
+    steps:['face','landing'].map(surface=>({surface,action:'tap',before:sha(surface),after:sha(surface+'-after'),
+      result:'passed',assertion:sha('synthetic assertion'),artifact}))}
+  const proof=json({payload,signature:sign(null,Buffer.from(json(payload)),f.privateKey).toString('base64')})
+  await writeFile(prefix+'.proof.json',proof,{flag:'wx',mode:0o600})
+  const {default:fs}=await import('node:fs/promises')
+  const {syncBuiltinESMExports}=await import('node:module')
+  const write=fs.writeFile,used=prefix+'.'+challenge.nonce+'.used',controller=new AbortController()
+  let writes=0
+  const hook=t.mock.method(fs,'writeFile',async(path,...args)=>{
+    await write(path,...args)
+    if(path===used){
+      controller.abort()
+      writes++
+      assert.equal(JSON.parse(await readFile(f.active)).closing,true)
+    }
+  })
+  syncBuiltinESMExports()
+  let result
+  try{result=await f.perform(f.fixture,controller.signal)}
+  finally{hook.mock.restore();syncBuiltinESMExports()}
+  assert.equal(controller.signal.aborted,true)
+  assert.equal(writes,1)
+  assert.equal(result.status,'accepted')
+  assert.equal(result.nativeAcceptance.receipt,sha(proof))
+  assert.equal(JSON.parse(await readFile(used)).receipt,sha(proof))
+  await assert.rejects(f.perform(),{code:'STALE'})
+  const persisted=await f.send('status',f.approval)
+  assert.equal(persisted.status,'accepted')
+  assert.equal(persisted.steps.filter(s=>s.phase==='accept').length,1)
+  assert.deepEqual((await readdir(f.store)).filter(name=>name.endsWith('.used')),[pending.scope+'.'+challenge.nonce+'.used'])
+  assert.equal(await readFile(f.calls,'utf8'),'upgrade\nstatus\nverify\nstatus\n'.repeat(2))
+})
+
+test('029 native stop before the final fence wins, after it cannot claim cancellation',requiresSandbox,async t=>{
+  const f=await nativeOrder('acceptNative')
+  await rm(join(f.store,'verifier.json'))
+  const {default:fs}=await import('node:fs/promises')
+  const {syncBuiltinESMExports}=await import('node:module')
+  const rename=fs.rename,requests=[]
+  const hook=t.mock.method(fs,'rename',async(from,to)=>{
+    if(to!==f.active||!JSON.parse(await readFile(from)).closing)return rename(from,to)
+    // Stop just before the final marker replaces the open one. The next
+    // poll is too late. A second stop sees the closed marker and must not
+    // return a fresh acknowledgement.
+    requests.push((await f.send('stop',f.approval)).nativeStopRequested)
+    await rename(from,to)
+    requests.push((await f.send('stop',f.approval)).nativeStopRequested)
+  })
+  syncBuiltinESMExports()
+  try{await assert.rejects(f.perform(),{code:'CANCELLED'})}
+  finally{hook.mock.restore();syncBuiltinESMExports()}
+  assert.deepEqual(requests,[true,undefined])
+  assert.equal(existsSync(f.calls),false)
+  await f.unchanged()
+})
+
+for(const action of ['acceptNative','composeNative']){
+  test('029 '+action+' owner stop reaches a live synthetic CLI without touching the order',requiresSandbox,async()=>{
+    const f=await nativeOrder(action)
+    const pending=f.perform().then(value=>({value}),error=>({error}))
+    const started=Date.now()
+    while(!existsSync(f.calls)&&Date.now()-started<45000)
+      assert.equal(await Promise.race([pending,new Promise(resolve=>setTimeout(resolve,30))]),undefined)
+    assert.equal(existsSync(f.calls),true)
+    const active=JSON.parse(await readFile(f.active))
+    assert.equal(active.action,action)
+    assert.equal(active.approval,f.approval)
+    const stopped=await f.send('stop',f.approval)
+    assert.equal(stopped.nativeStopRequested,true)
+    assert.equal(stopped.status,action==='composeNative'?'accepted':'needs_review')
+    assert.equal((await pending).error?.code,'CANCELLED')
+    assert.ok(existsSync(join(f.root,'stop-local-'+active.nonce+'.json')))
+    assert.equal(await readFile(f.calls,'utf8'),'upgrade\n')
+    assert.deepEqual(await readdir(f.store),['verifier.json'])
+    assert.equal((await f.send('stop',f.approval)).nativeStopRequested,undefined)
+    await f.unchanged()
+  })
+  test('029 '+action+' checks a stop immediately during preflight and does not replay it on a new nonce',requiresSandbox,async()=>{
+    const f=await nativeOrder(action)
+    const remote=async()=>{
+      const result=await f.send('stop',f.approval)
+      assert.equal(result.nativeStopRequested,true)
+      return f.fixture.remote()
+    }
+    await assert.rejects(f.perform({...f.fixture,remote}),{code:'CANCELLED'})
+    assert.equal(existsSync(f.calls),false)
+    await f.unchanged()
+    await rm(join(f.store,'verifier.json'))
+    const result=await f.perform()
+    assert.equal(result.code,'VERIFIER_REQUIRED')
+    assert.equal(result.autoRetry,false)
+    await f.unchanged()
+    await assert.rejects(f.perform(f.fixture,AbortSignal.abort()),{code:'CANCELLED'})
+    await f.unchanged()
+  })
+}
+
+test('029 auditNative checks a project locally without a challenge, platform, remote, or receipt mutation',requiresSandbox,async()=>{
+  const f=await nativeOrder('acceptNative')
+  const fixture={...f.fixture,remote:async()=>assert.fail('unexpected remote')}
+  const inspect=input=>engineer({action:'auditNative',approval:f.approval,input},fixture)
+  const plan=await inspect({project:true})
+  assert.equal(plan.scope,'project')
+  assert.equal(plan.status,'checked')
+  assert.equal(plan.next,'SEPARATE_NATIVE_APPROVAL')
+  assert.deepEqual(plan.blockers,[])
+  assert.ok(plan.verifierPinned&&!plan.authorized&&!plan.accepted&&!plan.proofConsumed)
+  assert.deepEqual(await readdir(f.store),['verifier.json'])
+  assert.equal(existsSync(f.calls),false)
+  await assert.rejects(inspect({project:true,authorize:true}),{code:'INPUT'})
+  const marker=JSON.stringify({pid:process.pid,action:'acceptNative',approval:f.approval})
+  await writeFile(f.active,marker,{mode:0o600})
+  assert.equal((await inspect({project:true})).status,'busy')
+  assert.equal(await readFile(f.active,'utf8'),marker)
+  await rm(f.active)
+  await f.unchanged()
+  const archive=join(f.dir,'release','source.zip'),bytes=await readFile(archive)
+  await writeFile(archive,Buffer.alloc(bytes.length))
+  await assert.rejects(inspect({project:true}),{code:'CHANGED'})
+  assert.deepEqual(await readFile(archive),Buffer.alloc(bytes.length))
+  await writeFile(archive,bytes)
+  await f.unchanged()
+  const project=JSON.parse(await readFile(join(f.record,'project.json'),'utf8'))
+  await writeFile(join(project.root,'src/index.mjs'),'export const drift=1')
+  await assert.rejects(inspect({project:true}),{code:'CHANGED'})
+  await f.unchanged()
+})
+
+test('029 verifyFace replays only the accepted card tree without a dispatch or an implicit first assembly',requiresSandbox,async()=>{
+  const id='card_12345678_ext',target='opencard/src/index.mjs'
+  const f=await setup(({phase})=>phase==='TEST'?{content:checks}:
+    phase==='IMPLEMENT'?{files:{[app]:source}}:{approved:true,reason:'verified'},
+    {id,include:['src','opencard','feed','config']})
+  for(const path of ['config','opencard/src','opencard/config','feed'])await mkdir(join(f.root,path),{recursive:true})
+  for(const [path,text] of Object.entries({
+    'src/index.mjs':wrong,[target]:wrong,'feed/feed-card.json':'{"demo":true}',
+    'config/card-routing.json':'{"server_deploy_mode":"none","cardData":{"serviceDomain":"none"}}',
+    'opencard/config/index.ts':'export default {}','opencard/package.json':'{}',
+    'opencard/pnpm-lock.yaml':'lockfileVersion: "9.0"'
+  }))await writeFile(join(f.root,path),text)
+  const {approval,binding}=await f.preview({files:[app],ui:undefined})
+  assert.equal((await f.send('run',approval)).status,'needs_review')
+  assert.equal((await f.send('accept',approval)).status,'accepted')
+  const count=f.calls.length
+  const request={base:binding.version,buildInputs:['opencard/config/index.ts'],
+    blocks:[{order:approval,source:app,targets:[target],first:1,last:1,beforeHash:sha(wrong.trimEnd())}]}
+  const assemble=input=>engineer({action:'compose',approval,input},f.fixture)
+  const {seal}=await assemble(request),composition={...request,confirm:seal}
+  const audit=input=>engineer({action:'auditNative',approval,input},
+    {...f.fixture,remote:async()=>assert.fail('unexpected remote check')})
+  await assert.rejects(audit({composition}),{code:'MISSING'})
+  let checked=0
+  const faceCheck={release:'b'.repeat(40),publicPackages:false,verifyRelease:async()=>{checked++}}
+  const verify=input=>engineer({action:'verifyFace',approval,input,faceCheck},f.fixture)
+  await assert.rejects(verify({composition:{...composition,native:true}}),{code:'INPUT'})
+  await assert.rejects(verify({composition}),{code:'MISSING'})
+  const assembled=await assemble(composition)
+  assert.equal(assembled.status,'assembled')
+  const preview=await verify({composition})
+  const home=join(f.home,'.maoe-independent')
+  const prior=await readdir(home,{recursive:true})
+  const auditResult=await audit({composition})
+  assert.equal(auditResult.status,'blocked')
+  assert.equal(auditResult.readOnly,true)
+  assert.equal(auditResult.authorized,false)
+  assert.equal(auditResult.nativeStructure,true)
+  assert.equal(auditResult.next,'CONNECT_INDEPENDENT_VERIFIER')
+  assert.deepEqual(auditResult.blockers,['VERIFIER_REQUIRED'])
+  assert.deepEqual(prior,await readdir(home,{recursive:true}))
+  assert.doesNotMatch(JSON.stringify(auditResult),/opencard|[a-f0-9]{32}|Users|increment/)
+  await assert.rejects(audit({composition:{...composition,confirm:'5'.repeat(64)}}),{code:'APPROVAL'})
+  await assert.rejects(audit({composition:{...composition,native:true}}),{code:'INPUT'})
+  await assert.rejects(audit({composition,confirm:seal}),{code:'INPUT'})
+  await assert.rejects(audit({project:true}),{code:'SCOPE'})
+  assert.equal(preview.status,'preview')
+  assert.equal(preview.composition,seal)
+  assert.equal(preview.candidate,assembled.candidate)
+  assert.equal(preview.accepted,false)
+  assert.ok(checked>1)
+  await assert.rejects(verify({composition,confirm:seal}),{code:'APPROVAL'})
+  await writeFile(join(assembled.directory,target),wrong)
+  await assert.rejects(audit({composition}),{code:'CHANGED'})
+  await assert.rejects(verify({composition}),{code:'CHANGED'})
+  assert.equal(f.calls.length,count)
+  assert.equal(await readFile(join(f.root,target),'utf8'),wrong)
+})
+
 test('024 compose requires accepted scoped receipts and immutable twin targets, no outside files or dispatch',requiresSandbox,async()=>{
   const id=['card','12345678','ext'].join('_')
   const decision='src/decision.json',route='config/card-routing.json'
@@ -199,6 +467,17 @@ test('024 compose requires accepted scoped receipts and immutable twin targets, 
   assert.equal(observed.canAccept,false)
   assert.equal(observed.landing.observationOnly,true)
   assert.equal(observed.landing.code,'DEPENDENCIES')
+  const hostInput={composition:{base:request.base,supplement:request.supplement,blocks:request.blocks,
+    confirm:only.seal},trial:{entry:'index.html',steps:[{action:'tap',x:30,y:22}],
+      claim:{ready:'#ready',effect:'#done',ms:600}}}
+  const host=()=>engineer({action:'verifyHost',approval:module,input:hostInput},a.fixture)
+  const checked=await host()
+  assert.equal(checked.status,'blocked')
+  assert.equal(checked.accepted,false)
+  assert.equal(checked.attempts.length,1)
+  assert.equal(checked.attempts[0].build,false)
+  assert.equal((await a.send('status',module)).status,'accepted')
+  assert.equal(a.calls.length,count)
   assert.equal(await readFile(join(observed.directory,route),'utf8'),initial)
   await writeFile(join(a.root,route),initial+' ')
   await assert.rejects(compose({confirm}),{code:'CHANGED'})
@@ -206,6 +485,352 @@ test('024 compose requires accepted scoped receipts and immutable twin targets, 
   await writeFile(join(result.directory,targets[0]),wrong)
   await assert.rejects(compose({confirm,check:true}),{code:'CHANGED'})
   assert.equal(a.calls.length,count)
+})
+
+const gateHeader='export function update(r:{n:number},x:number):void {'
+const gateBody='  r.n-=x'
+const gateHost="import 'HOST_MUST_NOT_LEAVE'\nclass Demo {\n  apply(r:{n:number},x:number){\n"+gateBody+"\n  }\n}\n"
+const gateSpec="import {update} from './update.ts'\nimport test from 'node:test'\n"+
+  "import assert from 'node:assert/strict'\ntest('increase',()=>{const r={n:7};update(r,2);assert.equal(r.n,9)})"
+async function gated(content=gateSpec,{wrong=false,tsx=false,custom}={}){
+  const file='src/update.ts',target='src/scene.'+(tsx?'tsx':'ts')
+  const host=tsx?gateHost+'export const page=<div/>\n':gateHost
+  const a=await setup(({phase,attempt,prompt})=>{
+    assert.doesNotMatch(prompt,/HOST_MUST_NOT_LEAVE|scene\.tsx?|r\.n-=x|forbidden-hint/)
+    if(phase==='TEST')return {content}
+    if(phase==='IMPLEMENT')return {files:{[file]:custom??gateHeader+'\n'+(wrong&&attempt===1?'  r.n=x':'  r.n+=x')+'\n}\n'}}
+    return {approved:true,reason:'checked'}
+  })
+  await writeFile(join(a.root,target),host)
+  const red={header:gateHeader,first:4,last:4,beforeHash:sha(gateBody)}
+  const patch={ui:undefined,files:[file],goal:'匿名递增 '+gateHeader,local:[target],red}
+  return {a,patch,red,host,file,target}
+}
+test('029 explicit single replay of a metered oversized test only examines the original body',requiresSandbox,async()=>{
+  for(const [bytes,legacy] of [[8911,true],[18666,false]]){
+    const {a,patch,target,host}=await gated(gateSpec+' '.repeat(bytes-Buffer.byteLength(gateSpec)),{tsx:true})
+    let {approval}=await a.preview(patch)
+    if(legacy){
+      const root=join(a.home,'.maoe-independent','engineering')
+      const meta=JSON.parse(await readFile(join(root,approval,'preview.json'),'utf8'))
+      const {spec,stamp}=meta
+      delete spec.testProtocol
+      await rm(join(root,approval),{recursive:true})
+      approval=sha(JSON.stringify({stamp,spec}))
+      await mkdir(join(root,approval),{mode:0o700})
+      await writeFile(join(root,approval,'preview.json'),JSON.stringify({...meta,approval}),{mode:0o600})
+    }
+    const result=await a.send('run',approval)
+    if(legacy)assert.doesNotMatch(a.calls[0].prompt,/8000 UTF-8/)
+    assert.equal(result.code,'TEST_BYTES')
+    const [step]=result.steps
+    const dir=join(a.home,'.maoe-independent','engineering',approval)
+    const path=join(dir,'state.json')
+    if(legacy){
+      const state=JSON.parse(await readFile(path,'utf8'))
+      delete state.steps[0].testIssue
+      state.code='TEST_PROTOCOL'
+      await writeFile(path,JSON.stringify(state))
+    }
+    const before=await readFile(path)
+    const run=extra=>engineer({action:'probeTest',approval,
+      input:{once:true,bytes,receipt:step.hash,...extra}},a.fixture)
+    a.fixture.remote=()=>assert.fail('no remote')
+    a.fixture.driver=()=>assert.fail('no dispatch')
+    await assert.rejects(run({once:false}),{code:'INPUT'})
+    await assert.rejects(run({bytes:20001}),{code:'INPUT'})
+    await assert.rejects(run({bytes:bytes-1}),{code:'RECHECK'})
+    await assert.rejects(run({receipt:'0'.repeat(64)}),{code:'RECHECK'})
+    await writeFile(join(a.root,target),host+' ')
+    await assert.rejects(run(),{code:'CHANGED'})
+    await writeFile(join(a.root,target),host)
+    const output=await run()
+    assert.deepEqual(output,{status:'reproduced',authorized:false,accepted:false,frozen:false,
+      modelCalls:0,bytes,consumed:true,kind:'assertion',tests:1,failures:1})
+    await assert.rejects(run(),{code:'PROBE_USED'})
+    assert.deepEqual(await readFile(path),before)
+    assert.equal(a.calls.length,1)
+  }
+})
+test('029 green isolated probe never grants implementation or another replay',requiresSandbox,async()=>{
+  const content=gateSpec.replace('r.n,9','r.n,5')+' '.repeat(8100)
+  const {a,patch}=await gated(content)
+  const {approval}=await a.preview(patch)
+  const task=await a.send('run',approval)
+  const input={once:true,receipt:task.steps[0].hash,bytes:Buffer.byteLength(content)}
+  const run=()=>engineer({action:'probeTest',approval,input},a.fixture)
+  const result=await run()
+  assert.equal(result.status,'blocked')
+  assert.equal(result.reason,'BASELINE_GREEN')
+  await assert.rejects(run(),{code:'PROBE_USED'})
+  assert.equal(a.calls.length,1)
+})
+test('029 stopping a probe before consumption only marks this live action',requiresSandbox,async()=>{
+  const content=gateSpec+' '.repeat(8100)
+  const {a,patch}=await gated(content)
+  const {approval}=await a.preview(patch)
+  const task=await a.send('run',approval)
+  const root=join(a.home,'.maoe-independent','engineering')
+  const input={once:true,receipt:task.steps[0].hash,bytes:Buffer.byteLength(content)}
+  const marker=join(root,'test-probe-'+approval+'.once.json')
+  const before=await readFile(join(root,approval,'state.json'))
+  let stopped=false
+  const fixture={...a.fixture,context:async()=>{
+    if(!stopped&&existsSync(join(root,'active.json'))){
+      const out=await a.send('stop',approval)
+      assert.equal(out.probeStopRequested,true)
+      stopped=true
+    }
+    return a.binding
+  }}
+  await assert.rejects(engineer({action:'probeTest',approval,input},fixture),{code:'CANCELLED'})
+  assert.equal(stopped,true)
+  assert.equal(existsSync(marker),false)
+  assert.equal(existsSync(join(root,approval,'stop.json')),false)
+  assert.deepEqual(await readFile(join(root,approval,'state.json')),before)
+  await writeFile(marker,'{}',{mode:0o600})
+  await assert.rejects(engineer({action:'probeTest',approval,input},a.fixture),{code:'PROBE_USED'})
+  assert.equal(a.calls.length,1)
+})
+test('028 legacy preview stays on its byte-identical test prompt and cannot be reissued by a format upgrade',requiresSandbox,async()=>{
+  const a=await setup(()=>({content:gateSpec+' '.repeat(8000)}))
+  const config={ui:undefined,files:[app]}
+  const {approval}=await a.preview(config)
+  const root=join(a.home,'.maoe-independent','engineering')
+  const meta=JSON.parse(await readFile(join(root,approval,'preview.json'),'utf8'))
+  const {spec,stamp}=meta
+  delete spec.testProtocol
+  const key=sha(JSON.stringify({stamp,spec}))
+  await rm(join(root,approval),{recursive:true})
+  await mkdir(join(root,key),{mode:0o700})
+  await writeFile(join(root,key,'preview.json'),JSON.stringify({...meta,approval:key}),{mode:0o600})
+  assert.equal((await a.preview(config)).approval,key)
+  const old=await a.send('run',key)
+  assert.equal(old.code,'TEST_BYTES')
+  assert.doesNotMatch(a.calls[0].prompt,/8000 UTF-8/)
+  // Reconstruct the former terminal shape. Its authenticated bytes remain
+  // untouched, and a repeat preview must not authorize the same slot again.
+  const path=join(root,key,'state.json')
+  const state=JSON.parse(await readFile(path,'utf8'))
+  delete state.steps[0].testIssue
+  state.code='TEST_PROTOCOL'
+  await writeFile(path,JSON.stringify(state))
+  const prior=await a.preview({...config,testProtocol:'utf8-8000-v1'})
+  assert.equal(prior.approval,key)
+  assert.equal(prior.status,'failed')
+  assert.equal((await a.send('auditTest',key)).issue.reason,'BYTES')
+  assert.equal(a.calls.length,1)
+})
+
+test('028 one repair receives all failed case indices while details stay bounded',requiresSandbox,async()=>{
+  const {repairDetail,testProtocol}=await import('./engineering-test-format.mjs')
+  const data={tests:64,loaded:true,stderr:false,kind:'ASSERTION',
+    failures:Array.from({length:64},(_,i)=>({index:i+1}))}
+  const long='note '.repeat(500)
+  const detail=repairDetail(testProtocol,data,long)
+  assert.match(detail,/#1 #2 #3 #4 #5/)
+  assert.match(detail,/#64/)
+  assert.ok(detail.length<=1600)
+  assert.equal(repairDetail(undefined,data,long),long.slice(0,1600))
+  const a=await setup(call=>{
+    if(call.phase==='TEST')return {content:checks.split("test('")[0]+
+      "for(let i=0;i<5;i++)test('add '+i,()=>assert.equal(increment(i),i+1))\n"}
+    if(call.phase==='IMPLEMENT')return {files:{[app]:call.attempt===1?wrong:source}}
+    return {approved:true,reason:'ok'}
+  })
+  const {approval}=await a.preview({files:[app],ui:undefined,maxRepairs:1})
+  const result=await a.send('run',approval)
+  assert.equal(result.status,'needs_review',result.code)
+  const attempts=a.calls.filter(c=>c.phase==='IMPLEMENT')
+  assert.equal(attempts.length,2)
+  assert.match(attempts[1].prompt,/#1 #2 #3 #4 #5/)
+})
+
+test('028 invalid envelope is auditable only with complete terminal evidence',requiresSandbox,async()=>{
+  const a=await setup(()=>[])
+  const {approval}=await a.preview({ui:undefined,files:[app]})
+  const result=await a.send('run',approval)
+  assert.equal(result.code,'TEST_PROTOCOL')
+  const file=join(a.home,'.maoe-independent','engineering',approval,'state.json')
+  const state=JSON.parse(await readFile(file,'utf8'))
+  const checked=()=>a.send('auditTest',approval)
+  assert.deepEqual((await checked()).issue,{reason:'SHAPE'})
+  delete state.steps[0].testIssue
+  state.code='PROTOCOL'
+  await writeFile(file,JSON.stringify(state))
+  assert.equal((await checked()).issue.reason,'SHAPE')
+  for(const key of ['output','ms','model','input','unconfirmed']){
+    const altered=structuredClone(state)
+    if(key==='unconfirmed')altered.steps[0][key]=true
+    else delete altered.steps[0][key]
+    await writeFile(file,JSON.stringify(altered))
+    await assert.rejects(checked(),{code:'RECHECK'})
+  }
+  assert.equal(a.calls.length,1)
+})
+
+test('028 invalid generated test byte counts are metered, classified and auditable without retry',requiresSandbox,async()=>{
+  const {testIssue}=await import('./engineering-test-format.mjs')
+  const prefix=gateSpec+'// 合成🙂'
+  const sample=n=>prefix+' '.repeat(n-Buffer.byteLength(prefix))
+  assert.equal(testIssue({content:sample(8000)}),null)
+  assert.equal(testIssue({content:'x'}).reason,'IMPORTS')
+  assert.equal(testIssue({content:gateSpec,x:0}).reason,'SHAPE')
+  assert.equal(testIssue({content:gateSpec+'\u0000'}).reason,'UNSAFE')
+  for(const bytes of [8001,8911,18666]){
+    const a=await setup(()=>({content:sample(bytes)}))
+    const preview=await a.preview({ui:undefined,files:[app]})
+    const {approval}=preview
+    assert.equal(preview.testProtocol,'utf8-8000-v1')
+    const result=await a.send('run',approval)
+    assert.equal(result.status,'failed')
+    assert.equal(result.code,'TEST_BYTES')
+    const issue={reason:'BYTES',bytes,limit:8000}
+    assert.deepEqual(result.steps[0].testIssue,issue)
+    assert.ok(result.steps[0].input>0&&result.steps[0].output>0)
+    assert.match(a.calls[0].prompt,/8000 UTF-8/)
+    a.fixture.remote=()=>assert.fail('audit cannot go online')
+    const checked=await a.send('auditTest',approval)
+    assert.deepEqual(checked,{status:'checked',readOnly:true,authorized:false,issue})
+    assert.equal(a.calls.length,1)
+    const dir=join(a.home,'.maoe-independent','engineering',approval)
+    assert.equal((await readdir(dir)).some(f=>f.startsWith('implement-')),false)
+    await writeFile(join(dir,'test-1.txt'),'{}')
+    await assert.rejects(a.send('auditTest',approval),{code:'RECHECK'})
+  }
+})
+test('028 an advisory route for an unstarted preview never debits, dispatches or creates history',requiresSandbox,async()=>{
+  const a=await setup(response)
+  const {approval}=await a.preview()
+  a.fixture.remote=async()=>assert.fail('no remote in local route audit')
+  const root=join(a.home,'.maoe-independent'),store=join(root,'engineering')
+  const audit=()=>a.send('auditRoute',approval)
+  const plan=await audit()
+  assert.equal(plan.readOnly,true)
+  assert.equal(plan.authorized,false)
+  assert.equal(plan.route.possible,true)
+  assert.deepEqual(plan.route.sequence.map(r=>r[0]),['test','implement','review'])
+  assert.notEqual(plan.route.sequence[1][1],plan.route.sequence[2][1])
+  a.fixture.profiles={kimi:{ready:false}}
+  const hold=await audit()
+  assert.deepEqual(hold.route,{available:{kimi:false,codex:true},possible:false,reason:'NO_ROUTE'})
+  assert.equal(a.calls.length,0)
+  assert.deepEqual(await readdir(store),[approval])
+  assert.equal(existsSync(join(root,'routing-allocation.json')),false)
+  await a.unchanged()
+})
+test('029 paired red orders bind two independent witnesses on one host without extra calls',requiresSandbox,async()=>{
+  const target='src/host.ts'
+  const host=['function main(ns:any, raw:any, r:any,x:number){',
+    '  const component = new ns.Widget({enabled:true,raw})',
+    '  component.start()',
+    '  r.n-=x',
+    '}',''].join('\n')
+  const head='export function open(ns:{Widget:new(o:{enabled:boolean,raw?:object})=>object}, raw:object):void {'
+  const init='src/open.ts',update='src/update.ts'
+  const tests="import test from 'node:test'\nimport assert from 'node:assert/strict'\n"+
+    "import {open} from './open.ts'\n"+
+    "test('only options',()=>{const seen=[];class Widget{constructor(o){seen.push(o)}};"+
+    "open({Widget},{});assert.deepEqual(seen,[{enabled:true}])})"
+  const f=await setup(({phase,prompt})=>{
+    const first=prompt.includes(init)
+    assert.doesNotMatch(prompt,/component\.start|src\/host|r\.n-=x|enabled:true,raw/)
+    if(phase==='TEST')return {content:first?tests:gateSpec}
+    if(phase==='IMPLEMENT')return {files:first?
+      {[init]:head+'\n  const component = new ns.Widget({enabled:true})\n}'}:
+      {[update]:gateHeader+'\n  r.n+=x\n}'}}
+    return {approved:true,reason:'reviewed'}
+  })
+  await writeFile(join(f.root,target),host)
+  let base
+  const blocks=[]
+  for(const [source,header,first] of [[init,head,2],[update,gateHeader,4]]){
+    const anchor={first,last:first,beforeHash:sha(host.split('\n')[first-1])}
+    const {approval,binding}=await f.preview({goal:'匿名实例验证 '+header,files:[source],
+      subscriptions:{codex:2,kimi:2},implementationEffort:'low',maxRepairs:1,
+      ui:undefined,red:{header,...anchor},local:[target]})
+    const run=await f.send('run',approval)
+    assert.equal(run.status,'needs_review',run.code)
+    assert.equal(run.baseline.failures,1)
+    assert.equal((await f.send('accept',approval)).status,'accepted')
+    blocks.push({order:approval,source,targets:[target],...anchor,fragment:'body',pickFirst:2,pickLast:2})
+    base=binding.version
+  }
+  const compose=extra=>engineer({action:'compose',approval:blocks[0].order,
+    input:{base,blocks,...extra}},f.fixture)
+  const {seal}=await compose()
+  const result=await compose({confirm:seal})
+  assert.equal(result.status,'assembled')
+  assert.equal(result.canAccept,false)
+  assert.equal(result.partialReplay,true)
+  assert.deepEqual(result.replay.rows.map(r=>[r.before.kind,r.after.ok]),[['assertion',true],['assertion',true]])
+  assert.equal(await readFile(join(f.root,target),'utf8'),host)
+  assert.equal(f.calls.length,6)
+})
+
+test('028 gated test must fail on real host bytes before repair, acceptance and same-boundary composition',requiresSandbox,async()=>{
+  const {a,patch,red,file,target,host}=await gated(gateSpec,{wrong:true,tsx:true})
+  const {approval,binding,coverage}=await a.preview(patch)
+  assert.deepEqual(coverage,{scope:'BODY',wholeProject:false,targets:1,requires:'FRAMEWORK_HOST'})
+  const audit=await a.send('auditRoute',approval)
+  assert.deepEqual(audit.coverage,coverage)
+  assert.equal(audit.authorized,false)
+  assert.equal(a.calls.length,0)
+  const result=await a.send('run',approval)
+  assert.equal(result.status,'needs_review',result.code)
+  assert.deepEqual(a.calls.map(r=>r.phase),['TEST','IMPLEMENT','IMPLEMENT','REVIEW'])
+  assert.equal(result.baseline.kind,'assertion')
+  assert.equal(result.baseline.tests,1)
+  assert.equal(result.baseline.failures,1)
+  assert.equal((await a.send('auditRoute',approval)).route.reason,'ALREADY_STARTED')
+  assert.equal((await a.send('auditRoute',approval)).coverage,undefined)
+  assert.equal(result.repairs,1)
+  assert.equal((await a.send('accept',approval)).status,'accepted')
+  await assert.rejects(engineer({action:'replay',approval,
+    input:{replace:{[file]:'src/other.ts'}}},a.fixture),{code:'SCOPE'})
+  const {header,...anchor}=red
+  const block={order:approval,source:file,targets:[target],...anchor,pickFirst:2,pickLast:2,fragment:'body'}
+  const compose=(block,extra={})=>engineer({action:'compose',approval,
+    input:{base:binding.version,blocks:[block],...extra}},a.fixture)
+  await assert.rejects(compose({...block,fragment:undefined}))
+  const plan=await compose(block)
+  const assembled=await compose(block,{confirm:plan.seal})
+  assert.equal(assembled.status,'assembled')
+  const final=await compose(block,{confirm:plan.seal,check:true})
+  assert.equal(final.status,'rechecked')
+  assert.equal(final.partialReplay,true)
+  assert.equal(final.replay.rows[0].before.kind,'assertion')
+  assert.equal(final.replay.rows[0].after.ok,true)
+  assert.equal(await readFile(join(a.root,target),'utf8'),host)
+  const store=join(a.home,'.maoe-independent','engineering',approval)
+  await writeFile(join(store,'test-1.txt'),'{}')
+  await assert.rejects(compose(block),{code:'RECHECK'})
+  assert.equal(a.calls.length,4)
+})
+test('028 no author on green, runtime, skipped, no wrapper call, missing imports or drift',requiresSandbox,async()=>{
+  for(const [content,code] of [
+    [gateSpec.replace('r.n,9','r.n,5'),'BASELINE_GREEN'],
+    [gateSpec.replace('assert.equal(r.n,9)',"throw new Error('forbidden-hint')"),'BASELINE_RUNTIME'],
+    [gateSpec.replace("test('increase'","test.skip('increase'"),'BASELINE_RUNTIME'],
+    [gateSpec.replace('update(r,2);',''),'BASELINE_EVIDENCE'],
+    [gateSpec.replace('./update.ts','./missing.ts'),'BASELINE_RUNTIME']
+  ]){
+    const {a,patch}=await gated(content)
+    const {approval}=await a.preview(patch)
+    const res=await a.send('run',approval)
+    assert.equal(res.status,'failed',res.status)
+    assert.equal(res.code,code,JSON.stringify(res.steps))
+    assert.deepEqual(a.calls.map(x=>x.phase),['TEST'])
+    assert.ok(res.steps[0].input>0&&res.steps[0].output>0)
+    assert.doesNotMatch(JSON.stringify(res),/forbidden-hint|HOST_MUST_NOT_LEAVE/)
+    assert.equal((await a.send('run',approval)).status,'failed')
+    assert.equal(a.calls.length,1)
+  }
+  const {a,patch,red}=await gated()
+  for(const p of [{local:[]},{red:{...red,extra:0}},{red:{...red,first:0}},{red:{...red,beforeHash:sha('other')}},
+      {sourceMode:'scoped'},{goal:'missing signature'},{acceptance:'project'},{local:['src/other.ts']}])
+    await assert.rejects(a.preview({...patch,...p}))
+  assert.equal(a.calls.length,0)
 })
 
 test('024 body replay binds the repaired order, leaves both originals intact and cannot accept a whole app',requiresSandbox,async()=>{

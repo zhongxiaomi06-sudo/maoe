@@ -125,11 +125,15 @@ export async function verifyTree(root,candidate){
   requireOk(!expected.size&&!dirs.size&&await directory(root)===identity)
 }
 
-export async function inspectCandidate(profile,proof,candidate){
+export async function inspectCandidate(profile,proof,candidate,offlineImports){
   const service=adapterFor(profile.id)
   const total=candidate.files.size
   const partial=incomplete(proof)
-  const platform=service?await service.inspect({files:candidate.files}):null
+  // Only a local, already-bound composition supplies import pins. Native
+  // acceptance and platform checks always inspect the unassisted candidate.
+  const offline=offlineImports?{imports:new Map(offlineImports.map(r=>[r.path,r.sha256])),
+    indexed:new Map(proof.files.map(r=>[r.path,r.hash]))}:undefined
+  const platform=service?await service.inspect({files:candidate.files,offline}):null
   return {base:proof.version,candidate:candidate.version,count:total,partial,
     adapter:service?.id??null,structure:platform?{ok:platform.ok===true,report:platform.report,
       ...(platform.ok===true&&[platform.assets,platform.external,platform.mapped].every(Number.isSafeInteger)

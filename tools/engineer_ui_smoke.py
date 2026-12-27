@@ -140,6 +140,18 @@ def smoke(browser):
     def press(label):
         page.get_by_role("button", name=label, exact=True).click()
 
+    expect(page.locator("#scope")).not_to_contain_text("本单只验证函数体")
+    record.update(coverage={"scope": "BODY", "requires": "FRAMEWORK_HOST"})
+    press("查询状态")
+    expect(page.locator("#scope")).to_contain_text("还需在原框架页面验证完整模块和实际交互")
+    record["coverage"]["requires"] = "WHOLE_MODULE"
+    press("查询状态")
+    expect(page.locator("#scope")).to_contain_text("还需验证完整模块及其调用方")
+    record.pop("coverage")
+    press("查询状态")
+    expect(page.locator("#scope")).not_to_contain_text("本单只验证函数体")
+    assert all(req["action"] in ("history", "preview", "status") for req in requests)
+
     press("授权本单并执行")
     expect(page.locator("#status")).to_have_text("执行中")
     press("停止本单")

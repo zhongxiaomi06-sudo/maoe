@@ -8,6 +8,7 @@ import os
 import select
 import subprocess
 import sys
+from io import StringIO
 from pathlib import Path
 
 import pytest
@@ -367,6 +368,85 @@ def test_release_lab_never_provisions_or_links(project, monkeypatch):
     assert lab.binding("sample")[3]["version"] == version
 
 
+def test_verify_face_linked_release_only(monkeypatch, tmp_path):
+    """Exercise argv and supervision without a project, account, Git or Node process."""
+    sha, release = "b" * 64, "a" * 40
+    tool, home = tmp_path / "tool", tmp_path / "home"
+    record = {"id": "sample", "port": 24000}
+    launches, checked = [], []
+    state = dict(link=True, head=release, installed=True)
+    monkeypatch.setattr(lab, "ROOT", tmp_path)
+    monkeypatch.setattr(lab.os, "umask", lambda _: None)
+    payload = StringIO('{"synthetic":true}')
+    monkeypatch.setattr(sys, "stdin", payload)
+    monkeypatch.setattr(lab, "ensure_git", lambda *_: pytest.fail("unexpected provisioning"))
+    monkeypatch.setattr(lab, "controller_env", lambda: pytest.fail("controller account"))
+    monkeypatch.setattr(lab, "node", lambda root: str(root / "local-node"))
+    monkeypatch.setattr(lab, "binding", lambda key: (tmp_path, tool, home, record))
+    monkeypatch.setattr(
+        lab, "linked", lambda key, item: key == "sample" and item == record and state["link"]
+    )
+
+    def head(repo, *args):
+        assert repo == tool and args == ("rev-parse", "HEAD")
+        return state["head"]
+
+    def installed(commit):
+        assert commit == release
+        lab.check(state["installed"], "untrusted release")
+        checked.append(commit)
+        return "refs/maoe/releases/" + commit
+
+    def launch(args, cwd, env, verify):
+        verify()
+        assert sys.stdin is payload and payload.tell() == 0
+        assert cwd == tmp_path and env["HOME"] == str(home)
+        assert env["MAOE_LAB_ID"] == "sample"
+        assert env["MAOE_LAB_MODELS"] == env["MAOE_LINKED"] == "1"
+        launches.append(args)
+        return 7
+
+    monkeypatch.setattr(lab, "git", head)
+    monkeypatch.setattr(lab, "installed_release", installed)
+    monkeypatch.setattr(lab, "supervise", launch)
+
+    def invoke(*args):
+        monkeypatch.setattr(sys, "argv", ["lab.py", *args])
+        return lab.main()
+
+    assert invoke("engineer", "sample", "--audit-native", sha) == 7
+    assert launches.pop()[-3:] == ["tools/engineer.mjs", "auditNative", sha]
+    assert not checked
+    with pytest.raises(ValueError):
+        invoke("engineer", "sample", "--audit-native", sha, "--public-packages")
+    verify = ["--verify-face", sha, "--release", release]
+    for extra in ([], ["--public-packages"]):
+        assert invoke("engineer", "sample", *verify, *extra) == 7
+        assert checked.pop() == release
+        assert launches.pop() == [
+            str(tmp_path / "local-node"), "tools/engineer.mjs", "verifyFace", sha, release, *extra,
+        ]
+    for args in (
+        ("engineer", "maoe", *verify),
+        ("order", "sample", *verify),
+        ("engineer", "sample", "--verify-face", sha),
+        ("engineer", "sample", "--verify-face", sha[:-1], "--release", release),
+        ("engineer", "sample", "--verify-face", sha, "--release", release[:-1]),
+        ("engineer", "sample", *verify, "--release", release),
+        ("engineer", "sample", "--verify-host", sha, "--public-packages"),
+        ("engineer", "sample", "--verify-host", sha, "--release", release),
+    ):
+        with pytest.raises(ValueError):
+            invoke(*args)
+    for key, bad in (("head", "0" * 40), ("link", False), ("installed", False)):
+        previous = state[key]
+        state[key] = bad
+        with pytest.raises(ValueError):
+            invoke("engineer", "sample", *verify, "--public-packages")
+        state[key] = previous
+    assert not checked and not launches
+
+
 def test_legacy_checkout_cannot_bypass_controller_lock(project):
     node = source.parents[1] / lab.NODE
     if sys.platform != "darwin" or not node.is_file():
@@ -383,6 +463,9 @@ def test_legacy_checkout_cannot_bypass_controller_lock(project):
         "web/doc-index.mjs",
         "web/adapter-registry.mjs",
         "adapters/douyin/acceptance.mjs",
+        "adapters/douyin/local-imports.mjs",
+        "adapters/douyin/offline-face.mjs",
+        "adapters/douyin/offline-source.mjs",
         "adapters/douyin/cli.mjs",
         "web/lab-entry.mjs",
         "web/git-policy.mjs",

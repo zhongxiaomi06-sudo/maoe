@@ -86,13 +86,22 @@ const failure=code=>({ok:false,report:reasons[code],
   ...(['DEPENDENCY','RUNNER','TIMEOUT'].includes(code)?{code:'UI_ENVIRONMENT'}:{})})
 function decode(bytes,actions){
   const n=actions.length
-  const {code,view,step,png,changes}=JSON.parse(bytes)
+  const {code,view,step,png,changes,cleanupFailed,stage}=JSON.parse(bytes)
+  check(cleanupFailed===undefined||cleanupFailed===true)
+  if(code==='DEPENDENCY'&&['DRIVER','LAUNCH','CONTEXT','PAGE','CONTEXT_CLOSE','BROWSER_CLOSE','DRIVER_CLOSE'].includes(stage)){
+    const result=failure(code)
+    return {...result,stage,report:result.report+'（'+stage+'）'}
+  }
   if(code==='DEPENDENCY'||code==='RUNNER')return failure(code)
   check(['desktop','mobile'].includes(view)&&Number.isInteger(step)&&step>=0&&step<=n)
   const ok=code==='OK'
   check(ok?view==='mobile'&&step===n:Object.hasOwn(reasons,code))
   const position=(view==='desktop'?'桌面':'窄屏')+' · '+(step?'第 '+step+' 步':'页面加载')
   const result={ok,report:position+' · '+reasons[code]}
+  if(cleanupFailed){
+    if(ok)return failure('RUNNER')
+    return {...result,code:'UI_ENVIRONMENT',report:result.report+'。关闭验收环境时中断，未授权返工。'}
+  }
   if(ok){
     // Correlate host-observed assertion numbers, never a page's own success flag.
     const desktop=changes?.desktop,mobile=changes?.mobile

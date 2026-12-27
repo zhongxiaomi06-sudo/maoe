@@ -25,7 +25,7 @@ function github(home){
   async function api(path,...args){
     try{return JSON.parse((await exec(gh,['api','--hostname','github.com',path,...args],
       path==='user/repos'?{...options,timeout:20000}:options)).stdout)}
-    catch{check(false,path==='user'?'CLOUD_AUTH':path==='user/repos'?'CLOUD_CREATE':'CLOUD_UNAVAILABLE')}
+    catch(e){check(false,path==='user'?identityError(e):path==='user/repos'?'CLOUD_CREATE':'CLOUD_UNAVAILABLE')}
   }
   return {
     who:()=>api('user'),
@@ -38,6 +38,17 @@ function github(home){
       catch{check(false,'CLOUD_UNREACHABLE')}
     }
   }
+}
+// A timed-out identity lookup is not a rejected credential. Keep arbitrary
+// CLI diagnostics private. Never infer authorization from a transient error.
+export function identityError(error){
+  const reason=typeof error?.stderr==='string'?error.stderr:''
+  if(/HTTP (?:401|403)\b|authentication required|bad credentials|not logged|gh auth login/i.test(reason))
+    return 'CLOUD_AUTH'
+  if(error?.killed||error?.code==='ETIMEDOUT'||
+    /HTTP (?:408|5\d\d)\b|timeout|timed out|could not resolve|error connecting|dial tcp|connection reset/i.test(reason))
+    return 'CLOUD_UNAVAILABLE'
+  return 'CLOUD_AUTH'
 }
 // One bounded retry for idempotent repository reads. Never replay a POST
 // after a missing response, and never treat an unverified pin as a pass.
@@ -93,7 +104,7 @@ async function inspectRecorded(p,local,pin,{owner=homedir(),transport}){
     await directory(p.root,false)===p.identity&&(await ensureProjectGit(p.root)).identity===local.identity&&
     full===await remote(p.root)&&typeof full==='string'&&typeof pin.private==='boolean')
   const api=transport??github(owner)
-  const user=await api.who()
+  const user=await readRemote(()=>api.who())
   check(typeof user?.login==='string'&&/^[a-zA-Z0-9-]+$/.test(user.login)&&
     Number.isSafeInteger(user.id)&&user.id>0&&pin.owner===user.id,'CLOUD_AUTH')
   check(full.startsWith(user.login+'/'))
@@ -162,7 +173,7 @@ export async function cloudProject(p,local,{owner=homedir(),initialize=false,slu
   if(!initialize)check(pin&&origin,'CLOUD_REQUIRED')
   if(pin)check(pin.identity===p.identity&&pin.git===local.identity&&pin.id===p.id&&
     (!origin||origin===pin.full)&&(!slug||pin.full.endsWith('/'+slug)))
-  const user=await api.who()
+  const user=await readRemote(()=>api.who())
   check(/^[a-zA-Z0-9-]+$/.test(user?.login)&&Number.isSafeInteger(user.id)&&(!pin||pin.owner===user.id),'CLOUD_AUTH')
   let full=origin||pin?.full
   let createdId=null

@@ -640,9 +640,15 @@ def supervise(args, cwd, env, verify):
                 child.wait()
 
 
-def order(key, action, sha=None, *, media=False, engineer=False):
+def order(
+    key, action, sha=None, *, media=False, engineer=False, release=None, public_packages=False
+):
     check(not (media and engineer), "订单入口异常")
     allowed = ("preview", "run") if media else ("preview", "run", "stop", "status")
+    audits = (
+        "auditReceipts", "auditBaseline", "auditFailures", "auditDrift", "auditRoute", "auditTest",
+        "auditNative",
+    )
     if engineer:
         allowed += (
             "resume",
@@ -653,12 +659,25 @@ def order(key, action, sha=None, *, media=False, engineer=False):
             "platform",
             "withdraw",
             "compose",
+            "verifyHost",
+            "verifyFace",
+            "probeTest",
             "composeNative",
         )
         allowed += ("retryReserved", "retryAfterWait", "retryFailedRepair", "retryReviewedRepair")
-        allowed += ("auditReceipts", "auditBaseline", "auditFailures", "auditDrift")
+        allowed += audits
         allowed += ("retryTruncated", "retryTruncatedAfterWait", "planContinuation", "continueOnce")
     check(action in allowed, "订单操作异常")
+    face = action == "verifyFace"
+    if face:
+        check(key != "maoe", "卡面复检只允许已关联的业务项目")
+        check(
+            isinstance(release, str) and re.fullmatch(r"[0-9a-f]{40}", release),
+            "卡面复检需要指定完整的受信版本",
+        )
+        check(type(public_packages) is bool, "公共包选项无效")
+    else:
+        check(release is None and public_packages is False, "该订单操作不允许指定构建参数")
     check(
         sha is None if action in ("preview", "history") else SHA.fullmatch(sha or ""),
         "订单摘要无效",
@@ -667,7 +686,7 @@ def order(key, action, sha=None, *, media=False, engineer=False):
         record = None
         env = controller_env()
     else:
-        _, _, home, record = binding(key)
+        _, tool, home, record = binding(key)
         env = environment(home, key, record["port"], True)
     env["MAOE_LINKED"] = "1"
 
@@ -675,9 +694,10 @@ def order(key, action, sha=None, *, media=False, engineer=False):
         if record is not None:
             check(binding(key)[3] == record, "项目绑定已改变")
         check(linked(key, record), "请先关联本项目")
+        if face:
+            check(git(tool, "rev-parse", "HEAD") == release, "工具副本尚未适配该版本")
 
     # Inherit stdin without copying the order or storing the request in argv.
-    audits = ("auditReceipts", "auditBaseline", "auditFailures", "auditDrift")
     # Continuation verifies the existing cloud contract. Never initialize or repair Git here.
     exempt = (
         "status",
@@ -685,12 +705,20 @@ def order(key, action, sha=None, *, media=False, engineer=False):
         "history",
         "withdraw",
         "compose",
+        "verifyHost",
+        "probeTest",
         "composeNative",
         "acceptNative",
         "planContinuation",
         "continueOnce",
     )
-    if action not in (*exempt, *audits):
+    if face:
+        # Check the linked project before reading the local release tree.
+        # supervise repeats the binding and tool HEAD checks before spawn.
+        verify()
+        installed_release(release)
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    elif action not in (*exempt, *audits):
         verify()
         ensure_git(key)
     if media:
@@ -698,7 +726,32 @@ def order(key, action, sha=None, *, media=False, engineer=False):
     else:
         script = "tools/engineer.mjs" if engineer else "tools/order.mjs"
         args = [node(ROOT), script, action] + ([sha] if sha else [])
+        if face:
+            args.append(release)
+            if public_packages:
+                args.append("--public-packages")
     return supervise(args, ROOT, env, verify)
+
+
+def build_baseline(key, release, public_packages=False):
+    """Preview and seal the selected project without creating a model order."""
+    check(release and re.fullmatch(r"[0-9a-f]{40}", release), "需要指定受信构建版本")
+    folder, tool, home, record = binding(key)
+    with lock(folder):
+        installed_release(release)
+        check(git(tool, "rev-parse", "HEAD") == release, "工具副本尚未适配该版本")
+        check(linked(key, record), "项目尚未关联")
+
+        def verify():
+            check(binding(key)[3] == record and linked(key, record), "绑定已变更")
+            check(git(tool, "rev-parse", "HEAD") == release, "请重新确认工具版本")
+
+        env = environment(home, key, record["port"], False)
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        arguments = [node(ROOT), "tools/build-baseline.mjs", release]
+        if public_packages:
+            arguments.append("--public-packages")
+        return supervise(arguments, ROOT, env, verify)
 
 
 def run(key, no_open, models, offline=False):
@@ -1001,11 +1054,14 @@ def main():
             "order",
             "media",
             "engineer",
+            "build",
         ),
     )
     parser.add_argument("id", nargs="?")
     parser.add_argument(
-        "--release", metavar="COMMIT", help="create 或 refresh 使用，精确核对本机已复核版本"
+        "--release",
+        metavar="COMMIT",
+        help="create、refresh、build 或卡面复检使用，核对本机已复核版本",
     )
     parser.add_argument("--no-open", action="store_true")
     mode = parser.add_mutually_exclusive_group()
@@ -1019,6 +1075,12 @@ def main():
         "--audit-receipts", metavar="SHA", help="只读核验本单全部 Kimi 步骤，不派单或核销占用"
     )
     command.add_argument("--resume", metavar="SHA")
+    command.add_argument(
+        "--audit-test", metavar="SHA", help="只读核对匿名出题失败回执，不复放或执行测试"
+    )
+    command.add_argument(
+        "--audit-route", metavar="SHA", help="只对新预览试排订阅路由，不预约、不授权、不请求推理"
+    )
     command.add_argument(
         "--audit-baseline", metavar="SHA", help="仅对照本机审批范围和执行位，不核验远端或授予执行权"
     )
@@ -1036,6 +1098,9 @@ def main():
     )
     command.add_argument("--accept", metavar="SHA")
     command.add_argument(
+        "--audit-native", metavar="SHA", help="只读核对终验范围与前置条件，不访问平台"
+    )
+    command.add_argument(
         "--accept-native",
         metavar="SHA",
         help="单独授权同版原生复检及验收，可能唤醒平台服务，不上传或发布",
@@ -1048,6 +1113,15 @@ def main():
     )
     command.add_argument("--withdraw", metavar="SHA", help="关闭未验收工单并保留历史")
     command.add_argument("--compose", metavar="SHA", help="按已验收工程单预览、组装和复检私有候选")
+    command.add_argument(
+        "--verify-host", metavar="SHA", help="按已确认封印和受限断言复检离线宿主，不发布"
+    )
+    command.add_argument(
+        "--verify-face", metavar="SHA", help="指定 --release 复检同版卡面，默认只用已安装的依赖"
+    )
+    command.add_argument(
+        "--probe-test", metavar="SHA", help="额外授权后一次性隔离复放超限出题，仅诊断"
+    )
     command.add_argument(
         "--compose-native",
         metavar="SHA",
@@ -1079,13 +1153,30 @@ def main():
         help="仅经逐单批准补时且原单已过期，短实现一次，最多补回 15 分钟",
     )
     parser.add_argument("--approved", help="人工核对过的完整提交 SHA，只有 pr 会发布")
+    parser.add_argument(
+        "--public-packages",
+        action="store_true",
+        help="仅经授权，在临时目录核验和获取卡面锁定的公共包",
+    )
     args = parser.parse_args()
+    face = args.verify_face is not None
+    if face:
+        check(args.action == "engineer", "--verify-face 仅用于工程单")
+        for option in ("--verify-face", "--release", "--public-packages"):
+            check(
+                sum(arg.partition("=")[0] == option for arg in sys.argv[1:]) <= 1,
+                "卡面复检参数不可重复",
+            )
+    check(
+        not args.public_packages or args.action == "build" or face,
+        "公共包选项仅用于构建或卡面复检",
+    )
     check(args.id or args.action in ("connections", "connect-all"), "需要项目标识")
     check(
         args.release is None
-        or args.action in ("refresh", "create")
+        or (args.action in ("refresh", "create", "build") or face)
         and re.fullmatch(r"[0-9a-f]{40}", args.release),
-        "--release 仅用于 refresh 或 create 的完整提交号",
+        "--release 仅用于 refresh、create、build 或卡面复检的完整提交号",
     )
     check(
         (args.action == "pr") == (args.approved is not None), "发布必须给出 --approved 和完整提交"
@@ -1094,6 +1185,11 @@ def main():
         args.action == "run" or not (args.models or args.offline or args.no_open),
         "启动参数只能用于 run",
     )
+    if face:
+        return order(
+            args.id, "verifyFace", args.verify_face, engineer=True,
+            release=args.release, public_packages=args.public_packages,
+        )
     action, sha = next(
         (
             (cmd, val)
@@ -1103,6 +1199,9 @@ def main():
                 ("status", args.status),
                 ("auditReceipts", args.audit_receipts),
                 ("auditBaseline", args.audit_baseline),
+                ("auditRoute", args.audit_route),
+                ("auditTest", args.audit_test),
+                ("auditNative", args.audit_native),
                 ("auditFailures", args.audit_failures),
                 ("auditDrift", args.audit_drift),
                 ("planContinuation", args.plan_continuation),
@@ -1114,6 +1213,8 @@ def main():
                 ("platform", args.platform),
                 ("withdraw", args.withdraw),
                 ("compose", args.compose),
+                ("verifyHost", args.verify_host),
+                ("probeTest", args.probe_test),
                 ("composeNative", args.compose_native),
                 ("retryReserved", args.retry_reserved),
                 ("retryAfterWait", args.retry_after_wait),
@@ -1131,6 +1232,8 @@ def main():
             args.id, action, sha, media=args.action == "media", engineer=args.action == "engineer"
         )
     check(action == "preview", "订单参数只能用于 order、media 或 engineer")
+    if args.action == "build":
+        return build_baseline(args.id, args.release, args.public_packages)
     if args.action in ("connect", "connect-all", "connections"):
         return connections(args.id, enable=args.action != "connections")
     if args.action == "disconnect":

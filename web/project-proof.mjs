@@ -251,12 +251,21 @@ async function scanProof(profile,extended,imports){
   return {version:proofVersion(profile,files),files,skipped,...(documentIndex?{documentIndex}:{})}
 }
 
+// Name classification alone cannot admit a file. The original proof, path
+// checks and (for build inputs) content validation are still mandatory.
+function supplementName(profile,path){
+  return !profile.include.includes(path.split('/')[0])&&
+    (dependencies.has(path)||(!profile.documentIndex&&path==='docs/HANDOFF.md')||path==='tsconfig.json'||
+      (/^config\/[^/]+$/.test(path)&&routing(path.slice(7))))
+}
+export function possibleEvidenceName(profile,path){
+  return validPath(path)&&(supplementName(profile,path)||adapterFor(profile.id)?.buildFile?.(path)===true)
+}
+
 // Optional one-off owner audit, never a registration or a model grant. Exact
 // evidence names only. No enumeration of additional directories.
 export async function supplementaryEvidence(profile,proof,paths,inspect){
-  return extraEvidence(profile,proof,paths,inspect,path=>!profile.include.includes(path.split('/')[0])&&
-    (dependencies.has(path)||(!profile.documentIndex&&path==='docs/HANDOFF.md')||path==='tsconfig.json'||
-      (/^config\/[^/]+$/.test(path)&&routing(path.slice(7)))))
+  return extraEvidence(profile,proof,paths,inspect,path=>supplementName(profile,path))
 }
 
 // Build inputs are not a new include, writable grant or source of model context.
@@ -266,21 +275,82 @@ export async function buildEvidence(profile,proof,paths,inspect){
     !proof.files.some(row=>row.path===path),adapter?.validateBuildFile)
 }
 
+// Exact owner inputs for an offline composition. These are never added to the
+// inventory, model permissions, Git working copy or native/platform staging.
+export async function boundLocalImports(profile,proof,entries,options){
+  const adapter=adapterFor(profile.id)
+  check(adapter?.localImportPath&&adapter.validateLocalImport)
+  check(Array.isArray(entries)&&entries.length>=1&&entries.length<=12,'INPUT')
+  const seen=new Map(proof.files.map(r=>[canonical(r.path),r.path]))
+  const offline=options?.offlineBuild===true
+  const offlineSource=path=>offline&&adapter.offlineSourcePath?.(path)===true
+  const original=new Map(seen)
+  const context=offline?{offlineBuild:true,tableBudget:adapter.tableBudget?.(),provenType(target){
+    if(!validPath(target)||!target.endsWith('.ts')||target.endsWith('.d.ts')||
+       !inProofScope(profile,target)||original.get(canonical(target))!==target)return false
+    const stem=canonical(target.slice(0,-3))
+    if(seen.has(stem)||seen.has(stem+'/package.json'))return false
+    for(const ext of ['.ts','.d.ts','.tsx','.mts','.cts','.js','.jsx','.mjs','.cjs','.json','.node']){
+      if(ext!=='.ts'&&seen.has(stem+ext)||seen.has(stem+'/index'+ext))return false
+    }
+    return true
+  }}:undefined
+  const pins=new Map(),groups=new Set()
+  for(const row of entries){
+    check(row&&Object.getPrototypeOf(row)===Object.prototype&&Object.keys(row).sort().join(',')==='from,path,sha256','INPUT')
+    const {path,from,sha256}=row
+    check(validPath(path)&&validPath(from)&&inProofScope(profile,path)&&inProofScope(profile,from)&&
+      (adapter.localImportPath(path)===true||offlineSource(path))&&seen.get(canonical(from))===from&&!seen.has(canonical(path)))
+    check(typeof sha256==='string'&&/^[a-f0-9]{64}$/.test(sha256),'INPUT')
+    const group=adapter.localImportGroup?.(path)
+    if(group){check(!groups.has(group));groups.add(group)}
+    seen.set(canonical(path),path)
+    pins.set(path,sha256)
+  }
+  const inputs=new Map()
+  await extraEvidence(profile,proof,[...pins.keys()],rows=>{
+    for(const [name,data] of rows)inputs.set(name,data)
+  },path=>pins.has(path),async(path,bytes)=>{
+    check(sha(bytes)===pins.get(path),'CHANGED')
+    if(!adapter.localImportIssue)return adapter.validateLocalImport(path,bytes,entries)
+    if(offline){
+      const {committedInput}=await import('./git-policy.mjs')
+      await committedInput(profile.root,path,bytes)
+    }
+    const issue=offlineSource(path)?await adapter.offlineSourceIssue(path,bytes,context):
+      await adapter.localImportIssue(path,bytes,entries,context)
+    // Never put a file path, parser message or config value in the CLI receipt.
+    if(issue!==null){
+      const known=['PATH','SIZE','DATA_POLICY','TABLE_SYNTAX','TABLE_POLICY','IMPORT_SET','DECODER_POLICY','BINARY_WORKER','SOURCE_POLICY',
+        'DATA_ENCODING','DATA_SENSITIVE','DATA_RESERVED','DATA_URL','DATA_URL_QUERY','DATA_PATH','DATA_OPAQUE',
+        'DATA_EXECUTABLE','DATA_SYNTAX','DATA_STRUCTURE','DATA_DUPLICATE','DATA_LIMIT','TYPE_SCOPE','TYPE_PATH']
+      check(false,issue==='IMPORT_SET'?'LOCAL_IMPORT_SET':known.includes(issue)?'LOCAL_IMPORT_'+issue:'SCOPE')
+    }
+    return true
+  })
+  if(context?.tableBudget)check(context.tableBudget.verify(inputs,entries),'LOCAL_IMPORT_DATA_LIMIT')
+  return inputs
+}
+
 async function extraEvidence(profile,proof,paths,inspect,permits,validate){
   check(Array.isArray(paths)&&paths.length>=1&&paths.length<=12&&new Set(paths).size===paths.length,'INPUT')
   check(paths.every(path=>validPath(path)&&permits(path)),'SCOPE')
   const root=profile.root,original=await projectRoot(root,profile.identity)
   const rows=[],inputs=new Map()
   for(const path of [...paths].sort()){
-    const parent=join(root,...path.split('/').slice(0,-1))
-    const before=await directory(parent)
+    const parents=[]
+    let parent=root
+    for(const part of path.split('/').slice(0,-1)){
+      parent=join(parent,part)
+      parents.push([parent,await directory(parent)])
+    }
     const target=join(root,path),st=await lstat(target)
     check(st.size<=limit(path),'LIMIT')
     const bytes=await checkedBytes(target,st)
     if(validate)check(await validate(path,bytes),'SCOPE')
     const hash=sha(bytes)
     if(inspect)inputs.set(path,bytes)
-    check(stable(before,await directory(parent)),'CHANGED')
+    for(const [dir,st] of parents)check(stable(st,await directory(dir)),'CHANGED')
     rows.push({path,hash})
   }
   check(stable(original,await projectRoot(root,profile.identity)),'CHANGED')

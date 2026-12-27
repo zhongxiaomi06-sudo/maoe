@@ -6,7 +6,7 @@ import {join} from 'node:path'
 import {createHash} from 'node:crypto'
 import {deflateSync} from 'node:zlib'
 import {ensureProjectGit} from './git-policy.mjs'
-import {cloudProject} from './cloud-git.mjs'
+import {cloudProject,identityError} from './cloud-git.mjs'
 
 const account={login:'fixture-owner',id:123}
 const full='fixture-owner/maoe-alpha'
@@ -181,6 +181,20 @@ test('two simultaneous registrations cannot both pin one repository',async t=>{
   assert.equal(pins.filter(x=>x.status==='fulfilled').length,1)
 })
 
+test('028 transient identity transport can be rechecked once but an auth failure cannot be retried',async t=>{
+  for(const e of [{killed:true},{stderr:'dial tcp: i/o timeout'},{stderr:'server (HTTP 503)'}])
+    assert.equal(identityError(e),'CLOUD_UNAVAILABLE')
+  for(const e of [{stderr:'Bad credentials (HTTP 401)'},{stderr:'HTTP 403 timeout'},{stderr:'unknown'}])
+    assert.equal(identityError(e),'CLOUD_AUTH')
+  const {transport,run}=await fixture(t)
+  let checks=0
+  transport.who=async()=>{if(!checks++)throw failure('CLOUD_UNAVAILABLE');return account}
+  assert.equal((await run(init)).verified,true)
+  assert.equal(checks,2)
+  transport.who=async()=>{checks++;throw failure('CLOUD_AUTH')}
+  await assert.rejects(run(init),{code:'CLOUD_AUTH'})
+  assert.equal(checks,3)
+})
 test('repository and reference reads tolerate one transient failure but creation is never retried',async t=>{
   const {calls,transport,run}=await fixture(t)
   const {read,probe}=transport

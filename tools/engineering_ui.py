@@ -176,12 +176,26 @@ async def execute(page, step, evaluate, following):
     return "OK"
 
 
-async def inspect_view(browser, data, view, position):
+def observed(result, evidence):
+    # Store only a bounded failure classification, never text, PNGs or selectors.
+    if result["code"] in {"POLICY", "SCRIPT", "TEXT", "TARGET", "ACTION", "LOAD", "TIMEOUT"}:
+        evidence.update({key: result[key] for key in ("code", "view", "step")})
+    return result
+
+
+def interrupted(evidence):
+    if "code" in evidence:
+        return {key: evidence[key] for key in ("code", "view", "step")} | {"cleanupFailed": True}
+    return {"code": "DEPENDENCY", **({"stage": evidence["stage"]} if "stage" in evidence else {})}
+
+
+async def inspect_view(browser, data, view, position, evidence):
     width, height = VIEWPORTS[view]
     entry = data["ui"]["entry"]
     resources = {ORIGIN + quote(k): v for k, v in data["files"].items()}
     start = ORIGIN + quote(entry)
     response_headers = headers(resources[start])
+    evidence["stage"] = "CONTEXT"
     ctx = await browser.new_context(
         viewport={"width": width, "height": height},
         locale="zh-CN",
@@ -242,6 +256,7 @@ async def inspect_view(browser, data, view, position):
         await ctx.route("**/*", route_asset)
         await ctx.route_web_socket("**/*", no_socket)
         await ctx.add_init_script(script=GUARD)
+        evidence["stage"] = "PAGE"
         page = await ctx.new_page()
         ctx.on("page", deny)
         for event in ["download", "filechooser", "frameattached", "popup", "dialog"]:
@@ -276,20 +291,28 @@ async def inspect_view(browser, data, view, position):
             code = await violation() or code
             if code in {"OK", "TEXT"} and len(capture) <= 2 * 1024 * 1024:
                 png = base64.b64encode(capture).decode("ascii")
-        return {"code": code, "step": number, "view": view, "png": png, "changed": changed}
+        position["finished"] = True
+        return observed(
+            {"code": code, "step": number, "view": view, "png": png, "changed": changed},
+            evidence,
+        )
     except Exception:
         if not started:
-            return {"code": "DEPENDENCY"}
+            return interrupted(evidence)
         fallback = "LOAD" if not number else "ACTION"
-        return {"code": problem or fallback, "view": view, "step": number}
+        return observed({"code": problem or fallback, "view": view, "step": number}, evidence)
     finally:
+        if started:
+            evidence["stage"] = "CONTEXT_CLOSE"
         await asyncio.wait_for(ctx.close(), timeout=2)
 
 
-async def verify(data):
+async def verify(data, evidence):
+    evidence["stage"] = "DRIVER"
     from playwright.async_api import async_playwright
 
     async with async_playwright() as api:
+        evidence["stage"] = "LAUNCH"
         browser = await api.chromium.launch(
             channel="chrome",
             headless=True,
@@ -312,30 +335,39 @@ async def verify(data):
                 position = {"step": 0, "view": view}
                 try:
                     result = await asyncio.wait_for(
-                        inspect_view(browser, data, view, position), timeout=8
+                        inspect_view(browser, data, view, position, evidence), timeout=8
                     )
                 except TimeoutError:
-                    if not position.get("started"):
-                        return {"code": "DEPENDENCY"}
-                    return {"code": "TIMEOUT", "view": view, "step": position["step"]}
+                    if (
+                        "code" in evidence
+                        or not position.get("started")
+                        or position.get("finished")
+                    ):
+                        return interrupted(evidence)
+                    return observed(
+                        {"code": "TIMEOUT", "view": view, "step": position["step"]}, evidence
+                    )
                 if result["code"] != "OK":
                     return result
                 changes[view] = result.pop("changed")
             return {**result, "changes": changes}
         finally:
+            evidence["stage"] = "BROWSER_CLOSE"
             await asyncio.wait_for(browser.close(), timeout=2)
+            evidence["stage"] = "DRIVER_CLOSE"
 
 
 async def main():
     task = asyncio.current_task()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    evidence = {}
     try:
-        return await verify(json.loads(sys.stdin.buffer.read(7 * 1024 * 1024)))
+        return await verify(json.loads(sys.stdin.buffer.read(7 * 1024 * 1024)), evidence)
     except asyncio.CancelledError:
         return {"code": "CANCELLED", "step": 0, "view": "desktop"}
     except Exception:
         # Playwright exceptions may contain text, selectors, local paths and URLs.
-        return {"code": "DEPENDENCY"}
+        return interrupted(evidence)
 
 
 if __name__ == "__main__":

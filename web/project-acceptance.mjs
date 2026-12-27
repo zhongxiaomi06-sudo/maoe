@@ -104,7 +104,7 @@ export function acceptanceBlock(candidate,reason){
 
 // Owner CLI only. Never use archived native JSON, screenshots or facts sent
 // by a browser/model as authority. The two callers have already replayed tests.
-export async function nativeGate({owner,profile,approval,candidate,evidence,signal,verify}){
+export async function nativeGate({owner,profile,approval,candidate,evidence,signal,verify,beforeConsume}){
   const block=code=>acceptanceBlock(candidate.version,code)
   const service=adapterFor(profile.id)
   if(!service?.surfaces?.length||service.id!==evidence?.adapter||evidence.scope!=='project'||
@@ -128,6 +128,12 @@ export async function nativeGate({owner,profile,approval,candidate,evidence,sign
   catch(e){return block(e.code)}
   const {inspectDelivery}=await import('./project-audit.mjs')
   await guard()
+  const pending=proof=>({...block('WITNESS_PENDING'),scope:proof.scope,expires:proof.expires})
+  let waiting
+  try{waiting=await witness.preflight()}
+  catch(e){return block(signal?.aborted?'CANCELLED':e.code)}
+  signal?.throwIfAborted()
+  if(waiting)return pending(waiting)
   let native
   try{native=await inspectDelivery({owner,profile,candidate,signal})}
   catch(e){return block(e.code)}
@@ -138,9 +144,9 @@ export async function nativeGate({owner,profile,approval,candidate,evidence,sign
     native.observationOnly||!(native.ok&&native.verified||native.code==='MANIFEST_REQUIRED'))
     return block(native.code??'PROOF')
   let proof
-  try{proof=await witness(native.revisionHash,guard)}
+  try{proof=await witness(native.revisionHash,guard,beforeConsume)}
   catch(e){return block(signal?.aborted?'CANCELLED':e.code)}
-  if(proof.pending)return {...block('WITNESS_PENDING'),scope:proof.scope,expires:proof.expires}
+  if(proof.pending)return pending(proof)
   await guard()
   return {ok:true,canAccept:true,candidate:candidate.version,scope:proof.scope,
     build:true,interaction:true,platform:true,device:true,actions:proof.actions,receipt:proof.receipt,

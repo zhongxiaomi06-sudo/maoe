@@ -15,9 +15,11 @@ async function fixture(t,staging=false){
   const home=join(folder,'home'),tool=join(folder,'tool'),root=join(base,'project')
   for(const p of [home,root,...['native','web','tools','adapters/douyin'].map(dir=>join(tool,dir))])
     await mkdir(p,{recursive:true,mode:0o700})
-  const web=(await readdir(new URL('./',import.meta.url))).filter(p=>p.endsWith('.mjs')&&!p.endsWith('.test.mjs'))
+  const modules=async dir=>(await readdir(new URL('../'+dir+'/',import.meta.url),{withFileTypes:true}))
+    .filter(p=>p.isFile()&&p.name.endsWith('.mjs')&&!p.name.endsWith('.test.mjs'))
+    .map(p=>dir+'/'+p.name)
   for(const file of ['native/launch.mjs','native/index.mjs','tools/intake.mjs',
-    'adapters/douyin/acceptance.mjs','adapters/douyin/cli.mjs',...web.map(p=>'web/'+p)])
+    ...await modules('adapters/douyin'),...await modules('web')])
     await copyFile(new URL('../'+file,import.meta.url),join(tool,file))
   await writeFile(join(root,'source.js'),'export const value=1')
   const s=await stat(root),record={id,port,identity:s.dev+'-'+s.ino}
@@ -48,7 +50,8 @@ test('only the controller staging directory can import one matching project, the
   assert.equal(f.intake(['list']).status,1)
   for(const items of [[f.item,f.item],[{...f.item,id:'other'}],[{...f.item,references:['outside']}]])
     assert.equal(f.intake(['import'],f.env,items).status,1)
-  assert.equal(f.intake(['import'],f.env,[f.item]).status,0)
+  const imported=f.intake(['import'],f.env,[f.item])
+  assert.equal(imported.status,0,imported.stderr)
   assert.equal(f.intake(['import'],f.env,[f.item]).status,1)
   const binding=join(f.folder,'binding.json')
   const controller=fileURLToPath(new URL('..',import.meta.url)).replace(/\/$/,'')

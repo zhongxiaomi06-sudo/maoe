@@ -48,7 +48,26 @@ class OfflineUI(unittest.TestCase):
         self.assertEqual(result["ok"], ok, result)
         self.assertEqual(completed.returncode, 0 if ok else 2)
         if not ok:
-            self.assertEqual(result.keys(), {"ok", "accepted", "code"})
+            keys = {"ok", "accepted", "code"}
+            if "startedInput" in result:
+                self.assertIs(type(result["startedInput"]), bool)
+                keys.add("startedInput")
+            if isinstance(request, dict) and request.get("diagnose") and result["code"] == "SCRIPT":
+                keys.add("diagnostic")
+            if (
+                isinstance(request, dict)
+                and request.get("diagnose") is True
+                and not request.get("steps")
+                and result["code"] == "POLICY"
+            ):
+                keys.add("diagnostic")
+                self.assertEqual(result["diagnostic"].keys(), {"policy"})
+                self.assertEqual(
+                    result["diagnostic"]["policy"].keys(), {"phase", "reason", "resource", "scope"}
+                )
+                self.assertIs(result["startedInput"], False)
+                self.assertFalse(os.listdir(output or self.output))
+            self.assertEqual(result.keys(), keys)
             self.assertFalse(result["accepted"])
         return result
 
@@ -120,6 +139,208 @@ class OfflineUI(unittest.TestCase):
             self.use(invalid, ok=False)
         self.assertEqual(list(self.output.iterdir()), [])
 
+    def test_029_validate_claim_before_loading_files_or_browser(self):
+        gesture = dict(action="drag", x=90, y=60, midX=150, midY=120, toX=90, toY=180, ms=350)
+        claim = dict(
+            ready="#ready", metric="#metric", ms=8000, settleMs=15000, trend=["up", "down"]
+        )
+        plan = dict(dist="0" * 64, entry="index.html", steps=[gesture], claim=claim)
+
+        def validate(payload, ok=False):
+            result = subprocess.run(
+                [sys.executable, "-IB", str(RUNNER), "--validate-plan"],
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                cwd=self.home,
+                env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"},
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 0 if ok else 2)
+            self.assertEqual(
+                json.loads(result.stdout),
+                {"ok": True} if ok else {"ok": False, "code": "INPUT", "accepted": False},
+            )
+
+        validate(plan, True)
+        validate({**plan, "claim": {**claim, "metricIndex": 0, "gone": [".busy", "#flag"]}}, True)
+        for extra in (
+            {"diagnose": True},
+            {"wait": {"when": "after", "ms": 100}},
+            {"statsKey": "__ui_marker"},
+            {"steps": []},
+            {"steps": [gesture, gesture]},
+        ):
+            validate({**plan, **extra})
+        for extra in (
+            {"metric": "#x >> body"},
+            {"ready": "ui_marker()"},
+            {"ms": 8001},
+            {"ms": True},
+            {"settleMs": 15001},
+            {"trend": ["up"]},
+            {"effect": "#y"},
+            {"metricIndex": True},
+            {"metricIndex": 2},
+            {"gone": []},
+            {"gone": ["#busy", "#busy"]},
+            {"gone": ["a", "b", "c"]},
+            {"gone": [".a b"]},
+        ):
+            validate({**plan, "claim": {**claim, **extra}})
+        for extra in ({"midX": 375}, {"midY": False}, {"midX": 90, "midY": 60}):
+            validate({**plan, "steps": [{**gesture, **extra}]})
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_029_native_webgl1_fallback_is_explicit_and_observation_only(self):
+        self.index.write_text(
+            PHONE
+            + """<button>check</button><p hidden>result</p><canvas></canvas><script>
+            const canvas=document.querySelector('canvas')
+            const version=canvas.getContext('webgl2')?2:canvas.getContext('webgl')?1:0
+            document.querySelector('button').onclick=e=>{
+              if(version===1&&e.isTrusted)document.querySelector('p').hidden=false
+            }
+            </script>"""
+        )
+        plan = self.approval({"action": "tap", "selector": "button"})
+        claim = dict(ready="button", effect="p", ms=1100)
+        self.assertEqual(self.use({**plan, "graphics": "webgl1"}, ok=False)["code"], "INPUT")
+        bad = {**plan, "graphics": "unknown", "claim": claim}
+        self.assertEqual(self.use(bad, ok=False)["code"], "INPUT")
+        real = self.use({**plan, "graphics": "webgl1", "claim": claim})
+        self.verify(real, 1)
+        self.assertEqual(real["graphics"], "webgl1")
+        self.assertIs(real["observationOnly"], True)
+        self.assertTrue(real["claim"]["visibleAfter"])
+
+    def test_029_two_real_drags_measure_up_down_up_without_values(self):
+        self.index.write_text(
+            PHONE
+            + """<body style="touch-action:none">
+            <b id="reading">938472°C</b>
+            <script>
+            let rounds=0,corner=false
+            addEventListener('touchstart',()=>corner=false)
+            addEventListener('touchmove',e=>{
+              if(e.isTrusted&&e.touches[0].clientX>135)corner=true
+            })
+            addEventListener('touchend',e=>{
+              if(!e.isTrusted||!corner)return
+              reading.textContent='938476°C'
+              if(++rounds===1)setTimeout(()=>reading.textContent='938473°C',1100)
+            })
+            window.readClaim=()=>"OK"
+            </script>"""
+        )
+        step = dict(action="drag", x=80, y=90, midX=160, midY=170, toX=80, toY=250, ms=500)
+        request = self.approval(step, step)
+        trend = ["up", "down", "up"]
+        claim = dict(ready="#reading", metric="#reading", ms=2000, trend=trend, settleMs=3000)
+        result = self.use({**request, "claim": claim, "pacedDrag": True})
+        self.verify(result, 2)
+        self.assertEqual(result["claim"], {"ready": True, "trend": trend})
+        self.assertTrue(result["changed"])
+        self.assertNotIn("93847", json.dumps(result))
+        self.assertNotIn("diagnostic", result)
+
+    def test_029_canvas_gate_two_readings_and_long_idle(self):
+        self.index.write_text(
+            PHONE
+            + """<canvas></canvas><div id="loading">wait</div>
+            <div id="failed" hidden>blocked</div>
+            <div id="readings"><span>70683</span><span id="value">82715</span></div>
+            <script>
+            const output=document.querySelector('#value')
+            setTimeout(()=>document.querySelector('#loading').remove(),900)
+            addEventListener('touchend',e=>{
+              if(!e.isTrusted||document.querySelector('#loading'))throw Error('ui_marker')
+              output.textContent='82726'
+              setTimeout(()=>output.textContent='82717',11600)
+            })
+            </script>"""
+        )
+        step = dict(action="drag", x=120, y=20, midX=200, midY=55, toX=120, toY=90, ms=300)
+        claim = dict(
+            ready="canvas",
+            gone=["#loading", "#failed"],
+            metric="#readings",
+            metricIndex=1,
+            ms=3000,
+            trend=["up", "down"],
+            settleMs=15000,
+        )
+        result = self.use({**self.approval(step), "claim": claim})
+        self.verify(result, 1)
+        self.assertEqual(result["claim"], dict(ready=True, trend=["up", "down"]))
+        self.assertNotRegex(json.dumps(result["claim"]), r"70683|827|readings|loading|failed")
+
+    def test_029_failed_claim_distinguishes_no_input_from_attempted_input(self):
+        step = dict(action="tap", selector="button")
+        claim = dict(
+            ready="canvas",
+            gone=["#waiting"],
+            metric="b",
+            metricIndex=0,
+            ms=750,
+            trend=["up", "down"],
+            settleMs=900,
+        )
+        for content, expected, attempted in (
+            ('<canvas width="0" style="width:100px"></canvas><b>20/30</b>', "CLAIM_READY", False),
+            ('<canvas></canvas><div id="waiting">busy</div><b>20/30</b>', "CLAIM_READY", False),
+            ("<canvas></canvas><b>20 <span hidden>30</span></b>", "CLAIM_METRIC", False),
+            ("<canvas></canvas><b>20 30 40</b>", "CLAIM_METRIC", False),
+            ("<canvas></canvas><b>20 30</b><b>20 30</b>", "CLAIM_AMBIGUOUS", False),
+            ("<canvas></canvas><b>20 30</b>", "CLAIM_UP", True),
+        ):
+            self.index.write_text(PHONE + content + "<button>start</button>")
+            result = self.use({**self.approval(step), "claim": claim}, ok=False)
+            self.assertEqual(result["code"], expected)
+            self.assertIs(result["startedInput"], attempted)
+            self.assertEqual(os.listdir(self.output), [])
+
+    def test_029_metric_refuses_mixed_values_spikes_and_no_cooldown(self):
+        step = {"action": "tap", "selector": "button"}
+        claim = dict(ready="button", metric="b", ms=1100, trend=["up", "down"], settleMs=500)
+        for initial, code, expected in (
+            ("10 / 11", "", "CLAIM_METRIC"),
+            ("10", "b.textContent='12';setTimeout(()=>b.textContent='10',45)", "CLAIM_UP"),
+            ("10", "b.textContent='12'", "CLAIM_DOWN"),
+        ):
+            self.index.write_text(
+                PHONE
+                + f"""<b id="b">{initial}</b><button>press</button>
+            <script>window.readClaim=()=>"OK"
+            document.querySelector('button').onclick=()=>{{{code}}}</script>"""
+            )
+            response = self.use({**self.approval(step), "claim": claim}, ok=False)
+            self.assertEqual(response["code"], expected)
+            self.assertFalse(os.listdir(self.output))
+
+    def test_029_visible_effect_rejects_preexisting_and_requires_trusted_input(self):
+        step = {"action": "tap", "selector": "button"}
+        claim = dict(ready="button", effect="#result", ms=450)
+        for attr, handler, expected in (
+            ("", "", "CLAIM_PRESENT"),
+            ("hidden", "", "CLAIM_EFFECT"),
+            ("hidden", "result.hidden=false", None),
+        ):
+            self.index.write_text(
+                PHONE
+                + f"""<button>press</button><div id="result" {attr}>new</div>
+                <script>document.querySelector("button").onclick=()=>{{{handler}}}</script>"""
+            )
+            response = self.use({**self.approval(step), "claim": claim}, ok=not expected)
+            if expected:
+                self.assertEqual(response["code"], expected)
+                self.assertFalse(os.listdir(self.output))
+            else:
+                self.verify(response, 1)
+                self.assertEqual(
+                    response["claim"], dict(ready=True, absentBefore=True, visibleAfter=True)
+                )
+
     def test_real_inputs_with_relative_resources(self):
         (self.dist / "static").mkdir(mode=0o700)
         (self.dist / "static" / "theme.css").write_text(
@@ -185,6 +406,9 @@ class OfflineUI(unittest.TestCase):
         self.assertTrue(diag["webgl"] and diag["webgl2"])
         self.assertFalse(diag["limited"])
         self.assertEqual(diag["before"]["canvas"], "SIZED")
+        self.assertTrue(diag["before"]["selector"]["untrusted"])
+        for field in ("query", "callback", "node", "width", "height"):
+            self.assertEqual(diag["before"]["selector"][field], "UNKNOWN")
         self.assertIn("CANVAS_METHOD", diag["before"]["faults"])
         self.assertIn("IMAGE_FACTORY", diag["before"]["faults"])
         self.assertIn("ANIMATION_FRAME", diag["before"]["faults"])
@@ -198,6 +422,516 @@ class OfflineUI(unittest.TestCase):
             "HEIGHT_POSITIVE",
         ):
             self.assertIn(hint, diag["before"]["appHints"])
+
+    def test_029_callback_is_opt_in_and_never_marks_application_success(self):
+        self.index.write_text(
+            PHONE
+            + """<canvas></canvas><button>reload</button><script>
+            const probe=window.__maoeCanvasProbe
+            probe?.('QUERY',0,0,0)
+            probe?.('CALLBACK',2,2,1)
+            document.querySelector('button').onclick=()=>{
+              probe?.('QUERY',0,0,0);probe?.('CALLBACK',1,1,1)
+            }
+            </script>"""
+        )
+        result = self.use(
+            {**self.approval({"action": "tap", "selector": "button"}), "diagnose": True}
+        )
+        self.verify(result, 1)
+        self.assertFalse(result["changed"])
+        diag = result["diagnostic"]
+        self.assertEqual(diag["before"]["canvas"], "SIZED")
+        self.assertEqual(
+            diag["before"]["selector"],
+            dict(
+                untrusted=True,
+                query="OBSERVED",
+                callback="OBSERVED",
+                node="ABSENT",
+                width="NONPOSITIVE",
+                height="POSITIVE",
+            ),
+        )
+        self.assertEqual(diag["after"]["selector"]["node"], "PRESENT")
+        self.assertEqual(diag["after"]["contexts"]["webgl2"], [])
+
+    def test_029_script_captures_current_fault_class_without_retry_or_input(self):
+        self.index.write_text(
+            PHONE
+            + """<canvas></canvas><script>
+            const canvas=document.querySelector('canvas')
+            canvas.getContext('2d')
+            canvas.requestAnimationFrame=window.requestAnimationFrame.bind(window)
+            Object.defineProperty(canvas,'cancelAnimationFrame',{get(){throw new Error('bad')}})
+            __maoeCanvasProbe('QUERY',0,0,0)
+            __maoeCanvasProbe('CALLBACK',1,1,1)
+            try {canvas.createImage()} catch(e) {console.error('ui_marker: scene init', e)}
+            </script>"""
+        )
+        out = self.use({**self.approval(), "diagnose": True}, ok=False)
+        self.assertFalse(out["startedInput"])
+        self.assertEqual(out["code"], "SCRIPT")
+        diag = out["diagnostic"]
+        self.assertEqual(diag["firstScript"]["type"], "CONSOLE_ERROR")
+        self.assertEqual(diag["failure"]["contexts"]["2d"], ["OK"])
+        self.assertIn("IMAGE_FACTORY", diag["failure"]["faults"])
+        self.assertEqual(
+            diag["failure"]["methods"],
+            {"context": "PRESENT", "animation": "PRESENT", "cancel": "UNKNOWN", "image": "ABSENT"},
+        )
+        self.assertIn("INIT_LOG", diag["failure"]["appHints"])
+        self.assertNotIn("ui_marker", json.dumps(diag))
+        self.assertFalse(os.listdir(self.output))
+
+    # Keep the template, request and module in separate byte domains. The non-ASCII
+    # prefix makes a character offset wrong even when the shader itself is ASCII.
+    FRAGMENT = """// ui_marker
+precision highp float;
+out vec4 shade;
+void main() {
+    vec3 tone = vec2(1.0);
+    shade = vec4(tone, 1.0);
+}
+"""
+
+    def fragment_plan(self, body, *, runtime="source", prefix="#version 300 es\n// header\n"):
+        self.index.write_text(PHONE + '<canvas></canvas><script src="chunk.js"></script>')
+        before = "// 合成字节偏移\nconst source = `".encode()
+        raw = body.encode()
+        after = r"""`;
+        const gl = document.querySelector("canvas").getContext("webgl2")
+        const program = gl.createProgram()
+        function compile(kind, text) {
+            const shader = gl.createShader(kind)
+            gl.shaderSource(shader, text)
+            gl.compileShader(shader)
+            const ok = gl.getShaderParameter(shader, gl.COMPILE_STATUS)
+            const log = gl.getShaderInfoLog(shader)
+            gl.attachShader(program, shader)
+            return {ok, log}
+        }
+        const stage = compile(gl.VERTEX_SHADER,
+          "#version 300 es\nvoid main(){gl_Position=vec4(0.0,0.0,0.0,1.0);}")
+        const pixel = compile(gl.FRAGMENT_SHADER, PREFIX + RUNTIME)
+        gl.linkProgram(program)
+        const linked = gl.getProgramParameter(program, gl.LINK_STATUS)
+        if (!stage.ok || !pixel.ok || !linked)
+          console.error("ui_marker: ERROR: 0:1: not a driver location", pixel.log)
+        """
+        module = (
+            before
+            + raw
+            + after.replace("PREFIX", json.dumps(prefix)).replace("RUNTIME", runtime).encode()
+        )
+        (self.dist / "chunk.js").write_bytes(module)
+        return {
+            **self.approval(),
+            "diagnose": True,
+            "fragmentProbe": {
+                "module": hashlib.sha256(module).hexdigest(),
+                "start": len(before),
+                "end": len(before) + len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            },
+        }
+
+    def fragment_result(self, request, *, ok=False):
+        result = self.use(request, ok=ok)
+        if ok:
+            self.verify(result, 0)
+        else:
+            self.assertEqual(result["code"], "SCRIPT")
+            self.assertIs(result["startedInput"], False)
+            self.assertEqual(os.listdir(self.output), [])
+        encoded = json.dumps(result)
+        for private in (
+            "chunk.js",
+            "precision highp",
+            "vec3",
+            "tone",
+            "driver location",
+            "ERROR: 0:",
+            request["fragmentProbe"]["module"],
+            request["fragmentProbe"]["sha256"],
+        ):
+            self.assertNotIn(private, encoded)
+        item = result["diagnostic"]["fragment"]
+        self.assertEqual(set(item), {"match", "line", "kind", "link"})
+        self.assertIs(type(item["line"]), int)
+        return item
+
+    def test_029_material_failed_program_only(self):
+        request = self.fragment_plan(
+            self.FRAGMENT,
+            prefix="#version 300 es\n#define SHADER_TYPE PointsMaterial\n"
+            "#define USE_MAP\n#define USE_FOG\n#define SHADER_NAME ui_marker\n",
+        )
+        del request["fragmentProbe"]
+        request["materialProbe"] = True
+        result = self.use(request, ok=False)
+        self.assertEqual(result["code"], "SCRIPT")
+        self.assertFalse(result["startedInput"])
+        item = result["diagnostic"]["failure"]["material"]
+        self.assertEqual(item["match"], "ONE")
+        self.assertIn(item["kind"], ("CONVERSION", "DIMENSION"))
+        self.assertEqual(item["family"], "POINTS")
+        self.assertTrue(item["glsl300"])
+        self.assertEqual(item["features"], ["MAP", "FOG"])
+        self.assertEqual(item["statement"], "CONSTRUCTOR")
+        self.assertEqual(item["link"], "FAILED")
+        for private in ("ui_marker", "PointsMaterial", "tone", "ERROR: 0:", "shaderSource"):
+            self.assertNotIn(private, json.dumps(result))
+        for patch in (
+            {"steps": [{"action": "tap", "x": 1, "y": 1}]},
+            {"graphics": "webgl1"},
+            {"materialProbe": 1},
+            {"fragmentProbe": {}},
+            {"diagnose": False},
+        ):
+            self.assertEqual(self.use({**request, **patch}, ok=False)["code"], "INPUT")
+
+    def test_029_material_multiple_objects_deduplicated_without_source(self):
+        request = self.fragment_plan(
+            self.FRAGMENT.replace("vec2(1.0)", "mix(vec3(1.),vec2(2.),0.5)"),
+            prefix="#version 300 es\n#define SHADER_TYPE MeshBasicMaterial\n",
+        )
+        script = self.dist / "chunk.js"
+        script.write_text(
+            script.read_text().replace(
+                "gl.linkProgram(program)",
+                """
+            const other = gl.createShader(gl.FRAGMENT_SHADER)
+            gl.shaderSource(other,
+             '#version 300 es\\n#define SHADER_TYPE MeshBasicMaterial\\n'+source)
+            gl.compileShader(other)
+            gl.getShaderInfoLog(other)
+            gl.getShaderInfoLog(other)
+            gl.linkProgram(program)""",
+            )
+        )
+        request.update(self.approval())
+        del request["fragmentProbe"]
+        request["materialProbe"] = True
+        item = self.use(request, ok=False)["diagnostic"]["failure"]["material"]
+        self.assertEqual(item["match"], "MULTIPLE")
+        self.assertTrue(item["sameStatement"])
+        self.assertEqual([row["builtin"] for row in item["groups"]], ["MIX", "MIX"])
+        self.assertEqual([row["count"] for row in item["groups"]], [1, 1])
+        self.assertEqual([row["link"] for row in item["groups"]], ["FAILED", "UNKNOWN"])
+        decode = runpy.run_path(str(RUNNER))["material_groups"]
+        self.assertEqual(decode([1, 65, 0, 65, 0])["groups"][0]["count"], 2)
+        for invalid in ([1, 65], [0, 65, 2048], [2, 65, 0], [1, 65, True], [1] + [65, 0] * 17):
+            self.assertEqual(decode(invalid), {"match": "UNKNOWN"})
+
+    def test_029_material_overload_and_untrusted_marker(self):
+        request = self.fragment_plan(
+            self.FRAGMENT.replace("vec2(1.0)", "mix(vec3(1.),vec2(2.),0.5)"),
+            prefix="#version 300 es\n#define SHADER_NAME ui_marker\n",
+        )
+        del request["fragmentProbe"]
+        request["materialProbe"] = True
+        item = self.use(request, ok=False)["diagnostic"]["failure"]["material"]
+        self.assertEqual(item["family"], "UNKNOWN")
+        self.assertEqual(item["kind"], "OVERLOAD")
+        self.assertEqual(item["symbol"], "BLEND")
+        self.assertEqual(item["link"], "FAILED")
+        decode = runpy.run_path(str(RUNNER))["material_groups"]
+        for bad in (None, {}, "ui_marker", 1, 1 << 25, -1, True, 1 + 4 * 15):
+            self.assertEqual(decode(bad), {"match": "UNKNOWN"})
+        self.assertEqual(decode(2), {"match": "MULTIPLE"})
+
+    def test_029_fragment_real_driver_reports_template_line_only(self):
+        request = self.fragment_plan(self.FRAGMENT)
+        item = self.fragment_result(request)
+        self.assertEqual(item["match"], "ONE")
+        self.assertEqual(item["line"], 5)
+        # ANGLE may report the unequal dimensions before the conversion.
+        self.assertIn(item["kind"], ("DIMENSION", "CONVERSION", "TYPES"))
+        self.assertEqual(item["link"], "FAILED")
+
+    def test_029_fragment_valid_program_remains_observation_only(self):
+        request = self.fragment_plan(self.FRAGMENT.replace("vec2", "vec3"))
+        request["wait"] = {"when": "before", "ms": 100}
+        self.assertEqual(
+            self.fragment_result(request, ok=True),
+            dict(match="ONE", line=0, kind="UNKNOWN", link="OK"),
+        )
+
+    def test_029_fragment_changed_runtime_source_is_not_the_bound_template(self):
+        request = self.fragment_plan(
+            self.FRAGMENT, runtime="source.replace('ui_marker','different')"
+        )
+        self.assertEqual(
+            self.fragment_result(request),
+            dict(match="NONE", line=0, kind="UNKNOWN", link="UNKNOWN"),
+        )
+
+    def test_029_fragment_repeated_runtime_source_has_no_trusted_line(self):
+        request = self.fragment_plan(self.FRAGMENT, runtime="source + source")
+        self.assertEqual(
+            self.fragment_result(request),
+            dict(match="MULTIPLE", line=0, kind="UNKNOWN", link="UNKNOWN"),
+        )
+
+    def test_029_fragment_prefix_fault_does_not_point_into_template(self):
+        request = self.fragment_plan(
+            self.FRAGMENT.replace("vec2", "vec3"),
+            prefix="#version 300 es\nprecision highp float;\nvec3 other = vec2(1.0);\n",
+        )
+        self.assertEqual(
+            self.fragment_result(request), dict(match="ONE", line=0, kind="OUTSIDE", link="FAILED")
+        )
+
+    def test_029_fragment_rejects_unbound_bytes_and_duplicate_modules(self):
+        request = self.fragment_plan(self.FRAGMENT)
+        spec = request["fragmentProbe"]
+        for change, code in (
+            (dict(module="0" * 64), "FRAGMENT_MODULE"),
+            (dict(sha256="0" * 64), "FRAGMENT_BINDING"),
+            (dict(start=spec["start"] - 1), "FRAGMENT_BINDING"),
+            (dict(end=spec["end"] + 1), "FRAGMENT_BINDING"),
+            # Matching substring hash without the surrounding backticks.
+            (
+                dict(
+                    start=spec["start"] + 1,
+                    sha256=hashlib.sha256(self.FRAGMENT[1:].encode()).hexdigest(),
+                ),
+                "FRAGMENT_BINDING",
+            ),
+        ):
+            payload = {**request, "fragmentProbe": {**spec, **change}}
+            self.assertEqual(self.use(payload, ok=False)["code"], code)
+        module = (self.dist / "chunk.js").read_bytes()
+        other = self.dist / "copy.js"
+        for duplicate, code in (
+            (module, "FRAGMENT_MODULE"),
+            (b"// another bundle\n" + module, "FRAGMENT_AMBIGUOUS"),
+        ):
+            other.write_bytes(duplicate)
+            payload = {**request, **self.approval()}
+            self.assertEqual(self.use(payload, ok=False)["code"], code)
+        other.unlink()
+        duplicate = module + b"\nconst another=`" + self.FRAGMENT.encode() + b"`;"
+        (self.dist / "chunk.js").write_bytes(duplicate)
+        spec["module"] = hashlib.sha256(duplicate).hexdigest()
+        self.assertEqual(
+            self.use({**request, **self.approval()}, ok=False)["code"], "FRAGMENT_AMBIGUOUS"
+        )
+        (self.dist / "chunk.js").rename(self.dist / "chunk.json")
+        self.assertEqual(
+            self.use({**request, **self.approval()}, ok=False)["code"], "FRAGMENT_MODULE"
+        )
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_029_fragment_requires_literal_multiline_source(self):
+        for body in (
+            self.FRAGMENT.replace("\n", "\r\n"),
+            self.FRAGMENT.replace("\n", " "),
+            self.FRAGMENT.replace("void main", "void other"),
+            "#line 42\n" + self.FRAGMENT,
+            "// ${1}\n" + self.FRAGMENT,
+            "// \\n\n" + self.FRAGMENT,
+            "// `\n" + self.FRAGMENT,
+            "// \u2028\n" + self.FRAGMENT,
+        ):
+            request = self.fragment_plan(body)
+            self.assertEqual(self.use(request, ok=False)["code"], "FRAGMENT_BINDING")
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_029_fragment_plan_cannot_mix_input_or_arbitrary_sources(self):
+        request = self.fragment_plan(self.FRAGMENT)
+        spec = request["fragmentProbe"]
+        for extra in (
+            {"diagnose": False},
+            {"steps": [dict(action="tap", x=1, y=2)]},
+            {"graphics": "webgl1"},
+            {"pacedDrag": True},
+            {"extendedTouch": True},
+            {"statsKey": "__ui_marker"},
+            {"wait": {"when": "after", "ms": 10}},
+            {"wait": {"when": "before", "ms": 10, "selector": "canvas"}},
+            {"claim": {"ready": "canvas", "effect": "button", "ms": 50}},
+            {"fragmentProbe": None},
+        ):
+            self.assertEqual(self.use({**request, **extra}, ok=False)["code"], "INPUT")
+        for change in (
+            dict(module="chunk.js"),
+            dict(sha256="F" * 64),
+            dict(start=True),
+            dict(end=1.5),
+            dict(start=0),
+            dict(end=spec["start"] + 63),
+            dict(end=spec["start"] + 65537),
+            dict(source="ui_marker"),
+            dict(path="../chunk.js"),
+        ):
+            payload = {**request, "fragmentProbe": {**spec, **change}}
+            self.assertEqual(self.use(payload, ok=False)["code"], "INPUT")
+        del request["diagnose"]
+        self.assertEqual(self.use(request, ok=False)["code"], "INPUT")
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_029_driver_separates_macro_conflicts_from_source_excerpt(self):
+        tool = runpy.run_path(str(RUNNER))
+        classify = tool["error_group"]
+        self.assertEqual(
+            classify("shader: macro redefined\n#version 300 es\nprecision highp float;"),
+            "SHADER_MACRO",
+        )
+        self.assertEqual(classify("shader: #version 300 es\ntexture2D"), "SHADER")
+        self.assertEqual(classify("shader: invalid version"), "SHADER_VERSION")
+        for value in (-1, True, None, 65535, 65536, "ui_marker"):
+            self.assertEqual(set(tool["driver_groups"](value).values()), {"UNKNOWN"})
+        self.index.write_text(
+            PHONE
+            + r"""<canvas></canvas><script>
+            const gl=document.querySelector('canvas').getContext('webgl2')
+            const shader=gl.createShader(gl.FRAGMENT_SHADER)
+            gl.shaderSource(shader, "#version 300 es\n#define ui_marker 1.0\n"+
+               "#define ui_marker 1.0001\nprecision highp float;\n"+
+               "out vec4 color;\nvoid main(){color=vec4(ui_marker);}")
+            gl.compileShader(shader)
+            if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS) && gl.getShaderInfoLog(shader))
+              console.error("shader error #version 300 es")
+            </script>"""
+        )
+        result = self.use({**self.approval(), "diagnose": True}, ok=False)
+        self.assertEqual(result["code"], "SCRIPT")
+        self.assertFalse(result["startedInput"])
+        sample = result["diagnostic"]["failure"]
+        self.assertEqual(sample["program"]["compile"], "FAILED")
+        self.assertEqual(sample["consoleGroup"], "SHADER")
+        self.assertEqual(
+            sample["driver"],
+            dict(
+                vertex="UNKNOWN",
+                fragment="MACRO_REDEFINITION",
+                program="UNKNOWN",
+                unknown="UNKNOWN",
+            ),
+        )
+        self.assertNotIn("ui_marker", json.dumps(result))
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_029_failed_graphics_program_reports_only_bounded_categories(self):
+        classify = runpy.run_path(str(RUNNER))["error_group"]
+        for text, group in (
+            ("WebGLProgram shader error: undeclared identifier", "SHADER_IDENTIFIER"),
+            ("Three.WebGLTextures: texture load failed", "TEXTURE"),
+            ("WebGL context lost", "GPU_CONTEXT"),
+            ("BufferGeometry bad data", "GPU_BUFFER"),
+            ("Failed to load resource", "ASSET"),
+            ("ui_marker", "OTHER"),
+        ):
+            self.assertEqual(classify(text), group)
+        self.index.write_text(
+            PHONE
+            + """<canvas></canvas><script>
+            const gl=document.querySelector("canvas").getContext("webgl2")
+            const shader=gl.createShader(gl.VERTEX_SHADER)
+            gl.shaderSource(shader,"ui_marker")
+            gl.compileShader(shader)
+            const program=gl.createProgram()
+            gl.attachShader(program,shader)
+            gl.linkProgram(program)
+            if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS) &&
+               !gl.getProgramParameter(program,gl.LINK_STATUS))
+              console.error('WebGLProgram shader syntax error: ui_marker')
+            </script>"""
+        )
+        out = self.use({**self.approval(), "diagnose": True}, ok=False)
+        self.assertEqual(out["code"], "SCRIPT")
+        self.assertFalse(out["startedInput"])
+        sample = out["diagnostic"]["failure"]
+        self.assertEqual(set(sample["driver"].values()), {"UNKNOWN"})
+        self.assertEqual(sample["consoleGroup"], "SHADER_SYNTAX")
+        self.assertEqual(
+            sample["program"], {"compile": "FAILED", "link": "FAILED", "validate": "UNKNOWN"}
+        )
+        self.assertNotIn("ui_marker", json.dumps(sample))
+        self.assertFalse(os.listdir(self.output))
+
+    def test_029_csp_categories_are_closed_and_bounded(self):
+        tool = runpy.run_path(str(RUNNER))
+        classify = tool["csp_group"]
+        for message, expected in (
+            ("Connecting to 'https://hidden.invalid/img-src' violates connect-src", "CONNECT"),
+            ("Refused to connect to ui_marker", "CONNECT"),
+            ("Loading the image 'blob:ui_marker' violates img-src", "IMAGE"),
+            ("Refused to load the font 'ui_marker'", "FONT"),
+            ("Creating a worker from 'blob:ui_marker' violates worker-src", "WORKER"),
+            ("Refused to execute inline script because of script-src", "SCRIPT_INLINE"),
+            ("Executing inline event handler violates script-src-attr", "SCRIPT_INLINE"),
+            ("Evaluating a string as JavaScript violates script-src", "SCRIPT_EVAL"),
+            ("'unsafe-eval' is not an allowed source of script", "SCRIPT_EVAL"),
+            ("Refused to load the script 'ui_marker' because of script-src-elem", "SCRIPT"),
+            ("Applying inline style violates style-src", "OTHER"),
+            ("https://hidden.invalid/worker-src/ui_marker", "OTHER"),
+            ("x" * 4096 + "img-src", "OTHER"),
+            (None, "OTHER"),
+        ):
+            self.assertEqual(classify(message), expected)
+            self.assertIn(expected, tool["CSP_GROUPS"])
+
+    def test_029_first_csp_console_failure_preserves_stop_and_redaction(self):
+        # These are strings only. No actual request or script evaluation.
+        self.index.write_text(
+            PHONE
+            + """<script>
+            console.error("Refused to evaluate a string as JavaScript because 'unsafe-eval'"
+                + " is not an allowed source in the Content Security Policy ui_marker")
+            console.error("Refused to load the image https://hidden.invalid/ui_marker")
+            </script>"""
+        )
+        result = self.use({**self.approval(), "diagnose": True}, ok=False)
+        self.assertEqual(result["code"], "SCRIPT")
+        self.assertIs(result["startedInput"], False)
+        diagnostic = result["diagnostic"]
+        self.assertEqual(diagnostic["firstScript"]["type"], "CONSOLE_ERROR")
+        self.assertIn(diagnostic["firstScript"]["phase"], ("NAVIGATE", "READY"))
+        self.assertEqual(diagnostic["failure"]["consoleGroup"], "CSP")
+        self.assertEqual(diagnostic["failure"]["cspGroup"], "SCRIPT_EVAL")
+        for marker in ("ui_marker", "hidden.invalid", "unsafe-eval", "Refused to"):
+            self.assertNotIn(marker, json.dumps(result))
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_029_script_failure_remains_closed_and_never_reads_console_text(self):
+        self.index.write_text(
+            PHONE
+            + """<button>press</button><script>
+            document.querySelector('button').onclick=()=>{
+              __maoeCanvasProbe('QUERY',0,0,0)
+              __maoeCanvasProbe('CALLBACK',1,0,2)
+              console.error('ui_marker')
+              throw new TypeError('ui_marker')
+            }
+            </script>"""
+        )
+        request = {**self.approval({"action": "tap", "selector": "button"}), "diagnose": True}
+        result = self.use(request, ok=False)
+        self.assertEqual(result["code"], "SCRIPT")
+        self.assertIs(result["startedInput"], True)
+        diag = result["diagnostic"]
+        self.assertEqual(diag["firstScript"], {"phase": "INPUT_ACTION", "type": "CONSOLE_ERROR"})
+        self.assertEqual(diag["selector"]["width"], "UNKNOWN")
+        self.assertEqual(diag["selector"]["height"], "NONPOSITIVE")
+        self.assertEqual(os.listdir(self.output), [])
+        self.index.write_text(
+            PHONE
+            + """<script>
+            __maoeCanvasProbe('QUERY',0,0,0)
+            __maoeCanvasProbe('CALLBACK',true,42,'ui_marker')
+            throw new ReferenceError('ui_marker')
+            </script>"""
+        )
+        response = self.use({**self.approval(), "diagnose": True}, ok=False)
+        self.assertIs(response["startedInput"], False)
+        failure = response["diagnostic"]
+        self.assertEqual(failure["firstScript"]["type"], "REFERENCE_ERROR")
+        self.assertIn(failure["firstScript"]["phase"], ("NAVIGATE", "READY"))
+        self.assertEqual(failure["selector"]["node"], "UNKNOWN")
+        self.assertEqual(os.listdir(self.output), [])
 
     def test_trusted_touch_and_hold_with_midway_visibility(self):
         self.index.write_text(
@@ -565,18 +1299,87 @@ class OfflineUI(unittest.TestCase):
             self.assertEqual(self.use(request, ok=False)["code"], "WAIT_TIMEOUT")
             self.assertEqual(os.listdir(self.output), [])
 
+    def test_policy_report_has_only_the_first_closed_request_category(self):
+        for html, reason, resource, scope in (
+            ('<script src="ui_marker.js?hidden"></script>', "MISSING", "SCRIPT", "LOCAL"),
+            ('<img src="ui_marker.png">', "MISSING", "IMAGE", "LOCAL"),
+            ('<script>fetch("index.html").catch(()=>{})</script>', "HTML", "FETCH", "LOCAL"),
+            (
+                '<script>fetch("index.html",{method:"POST"}).catch(()=>{})</script>',
+                "METHOD",
+                "FETCH",
+                "LOCAL",
+            ),
+        ):
+            with self.subTest(reason=reason, resource=resource):
+                self.index.write_text(PHONE + html)
+                response = self.use({**self.approval(), "diagnose": True}, ok=False)
+                self.assertEqual(response["code"], "POLICY", response)
+                report = response["diagnostic"]["policy"]
+                self.assertEqual(
+                    (report["reason"], report["resource"], report["scope"]),
+                    (reason, resource, scope),
+                )
+                self.assertIn(report["phase"], ("NAVIGATE", "READY"))
+                for marker in ("hidden", "://", "index.html", "__maoe", "ui_marker"):
+                    self.assertNotIn(marker, json.dumps(response))
+
+    def test_policy_report_guarded_actions_are_refused_without_input_or_frames(self):
+        for script, reason in (
+            ('open("ui_marker")', "POPUP"),
+            ('new Worker("ui_marker.js")', "WORKER"),
+            ('new WebSocket("wss://hidden.invalid/ui_marker")', "SOCKET"),
+            ('alert("ui_marker")', "DIALOG"),
+            ('location.href="/ui_marker"', "NAVIGATION"),
+            (
+                'const a=document.createElement("a");a.download="ui_marker";a.href="index.html";'
+                "document.body.append(a);a.click()",
+                "DOWNLOAD",
+            ),
+            ('dispatchEvent(new Event("securitypolicyviolation"))', "GUARD"),
+        ):
+            with self.subTest(reason=reason):
+                self.index.write_text(PHONE + "<body><script>try{" + script + "}catch{}</script>")
+                response = self.use({**self.approval(), "diagnose": True}, ok=False)
+                self.assertEqual(response["code"], "POLICY", response)
+                report = response["diagnostic"]["policy"]
+                self.assertEqual(report["reason"], reason)
+                self.assertNotIn("hidden", json.dumps(response))
+
+    def test_policy_report_only_when_explicit_with_zero_steps(self):
+        self.index.write_text(PHONE + '<script src="ui_marker.js"></script>')
+        for request in (
+            self.approval(),
+            {**self.approval({"action": "tap", "selector": "#ui_marker"}), "diagnose": True},
+        ):
+            response = self.use(request, ok=False)
+            self.assertEqual(response["code"], "POLICY", response)
+            self.assertFalse(response["startedInput"])
+            self.assertNotIn("diagnostic", response)
+            self.assertFalse(os.listdir(self.output))
+
     def test_diagnostic_does_not_overrule_browser_policy(self):
         self.index.write_text(PHONE + '<script>fetch("https://blocked.invalid/ui_marker")</script>')
         request = self.approval()
         self.use({**request, "diagnose": "true"}, ok=False)
-        self.use({**request, "diagnose": True}, ok=False)
+        out = self.use({**request, "diagnose": True}, ok=False)
+        self.assertEqual(out["code"], "POLICY", out)
+        report = out["diagnostic"]["policy"]
+        self.assertEqual(report["scope"], "EXTERNAL")
+        self.assertIn(report["reason"], ("EXTERNAL", "CSP"))
+        self.assertIn(report["resource"], ("FETCH", "CONNECT"))
+        self.assertNotIn("blocked.invalid", json.dumps(out))
         self.assertEqual(os.listdir(self.output), [])
 
     def test_same_document_history_and_ineffective_input(self):
         self.index.write_text(
             PHONE
             + """<p id="inert">display only</p>
-          <script>history.replaceState({}, "", "/pages/current")</script>"""
+          <script>
+          if("__maoeCanvasProbe" in window || "__maoeSelectorMask" in window)
+            throw Error("ui_marker")
+          history.replaceState({}, "", "/pages/current")
+          </script>"""
         )
         request = self.approval({"action": "tap", "selector": "#inert"})
         result = self.use({**request, "wait": {"when": "before", "ms": 250}})
@@ -600,6 +1403,153 @@ class OfflineUI(unittest.TestCase):
                 self.index.write_text(PHONE + content)
                 self.use(self.approval(), ok=False)
                 self.assertEqual(os.listdir(self.output), [])
+
+    def trace_steps_plan(self):
+        # The middle frame stays green across the second touch. On the last
+        # real touch the newly visible badge replaces a visually identical
+        # one. This separates adjacent-frame change from end-to-end change.
+        self.index.write_text(
+            PHONE
+            + """<style>
+            body {margin:0; background:white}
+            #tap {width:200px; height:120px; background:navy; touch-action:manipulation;
+                  user-select:none; -webkit-tap-highlight-color:transparent}
+            .badge {width:100px; height:32px; background:orange}
+            </style>
+            <div id="tap"></div><div class="badge" id="initial"></div>
+            <div class="badge" id="effect" hidden></div>
+            <script>
+            const target=document.querySelector('#tap')
+            let count=0
+            target.addEventListener('pointerdown',event=>{
+              if(!event.isTrusted||event.pointerType!=='touch')return
+              count++
+              if(count===1)target.style.background='green'
+              if(count===3){
+                target.style.background='navy'
+                document.querySelector('#initial').hidden=true
+                document.querySelector('#effect').hidden=false
+              }
+            })
+            </script>"""
+        )
+        tap = {"action": "tap", "selector": "#tap"}
+        return {
+            **self.approval(tap, tap, tap),
+            "claim": {"ready": "#tap", "effect": "#effect", "ms": 1200, "gone": ["#busy"]},
+            "traceSteps": True,
+        }
+
+    def test_029_trace_steps_three_real_taps_bind_each_frame_and_compare_neighbors(self):
+        result = self.use(self.trace_steps_plan())
+        self.assertIs(result["accepted"], False)
+        self.assertTrue(result["loaded"] and result["stable"])
+        self.assertEqual(result["actions"], 3)
+        self.assertEqual(
+            result["claim"], {"ready": True, "absentBefore": True, "visibleAfter": True}
+        )
+        names = ["before.png", "step-1.png", "step-2.png", "after.png"]
+        self.assertEqual(result["screenshots"], [str(self.output / name) for name in names])
+        self.assertCountEqual(os.listdir(self.output), names)
+        hashes = []
+        for name in names:
+            path = self.output / name
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            data = path.read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(struct.unpack(">II", data[16:24]), (375, 812))
+            hashes.append(hashlib.sha256(data).hexdigest())
+        self.assertNotEqual(hashes[0], hashes[1])
+        self.assertEqual(hashes[1], hashes[2])
+        self.assertEqual(hashes[0], hashes[3])
+        self.assertIs(result["changed"], False)
+        self.assertEqual(result["beforeSha256"], hashes[0])
+        self.assertEqual(len(result["trace"]), 3)
+        for step, row in enumerate(result["trace"], 1):
+            self.assertEqual(row.keys(), {"step", "trusted", "changed", "sha256"})
+            self.assertIs(type(row["step"]), int)
+            self.assertEqual(row["step"], step)
+            self.assertIs(row["trusted"], True)
+            self.assertIs(row["changed"], hashes[step] != hashes[step - 1])
+            self.assertEqual(row["sha256"], hashes[step])
+
+    def test_029_trace_steps_failure_midway_or_after_last_tap_discards_all_frames(self):
+        plan = self.trace_steps_plan()
+        tap = plan["steps"][0]
+        missing = {"action": "tap", "selector": "#ui_marker"}
+        for change, code in (
+            ({"steps": [tap, missing, tap]}, "INPUT_ACTION_TIMEOUT"),
+            ({"claim": {**plan["claim"], "effect": "#ui_marker"}}, "CLAIM_EFFECT"),
+        ):
+            with self.subTest(code=code):
+                result = self.use({**plan, **change}, ok=False)
+                self.assertEqual(result["code"], code)
+                self.assertIs(result["startedInput"], True)
+                for key in ("screenshots", "trace", "beforeSha256"):
+                    self.assertNotIn(key, result)
+                self.assertEqual(os.listdir(self.output), [])
+
+    def test_029_trace_steps_off_preserves_two_frame_receipt(self):
+        plan = self.trace_steps_plan()
+        del plan["traceSteps"]
+        result = self.use(plan)
+        self.verify(result, 3)
+        self.assertCountEqual(os.listdir(self.output), ["before.png", "after.png"])
+        self.assertNotIn("trace", result)
+        self.assertNotIn("beforeSha256", result)
+
+    def test_029_trace_steps_plan_is_closed_to_two_to_six_taps_and_plain_effect(self):
+        tool = runpy.run_path(str(RUNNER))
+        tap = {"action": "tap", "x": 40, "y": 50}
+        claim = {"ready": "#tap", "effect": "#effect", "ms": 1000}
+        plan = {
+            "dist": "0" * 64,
+            "entry": "index.html",
+            "steps": [tap, tap],
+            "claim": claim,
+            "traceSteps": True,
+        }
+
+        def validate(request):
+            return tool["plan"](json.dumps(request).encode())
+
+        validate(plan)
+        validate({**plan, "steps": [tap] * 6, "claim": {**claim, "gone": ["#busy", "#error"]}})
+        metric = {
+            "ready": "#tap",
+            "metric": "#value",
+            "trend": ["up", "down", "up"],
+            "ms": 1000,
+            "settleMs": 1200,
+        }
+        for change in (
+            {"traceSteps": False},
+            {"traceSteps": 1},
+            {"traceSteps": "true"},
+            {"steps": []},
+            {"steps": [tap]},
+            {"steps": [tap] * 7},
+            {"steps": [tap, {"action": "click", "selector": "button"}]},
+            {"steps": [tap, {"action": "hold", "x": 20, "y": 50, "ms": 400}]},
+            {"steps": [tap, {"action": "drag", "x": 20, "y": 50, "toX": 80, "toY": 70, "ms": 400}]},
+            {"claim": metric},
+            {"claim": {**claim, "metric": "#value"}},
+            {"diagnose": True},
+            {"wait": {"when": "before", "ms": 20}},
+            {"graphics": "webgl1"},
+            {"statsKey": "__ui_marker"},
+            {"pacedDrag": True},
+            {"extendedTouch": True},
+            {"trace": []},
+        ):
+            with (
+                self.subTest(change=change),
+                self.assertRaisesRegex(tool["RefusedError"], "^INPUT$"),
+            ):
+                validate({**plan, **change})
+        with self.assertRaisesRegex(tool["RefusedError"], "^INPUT$"):
+            validate({key: value for key, value in plan.items() if key != "claim"})
 
 
 if __name__ == "__main__":

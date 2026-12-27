@@ -7,7 +7,8 @@ import {randomUUID} from 'node:crypto'
 import {copyFile, lstat, mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {dirname, extname, join} from 'node:path'
-import {allowed, readSource} from './project-files.mjs'
+import {allowed, clean, readSource} from './project-files.mjs'
+import {shaderDecimals} from './local-syntax.mjs'
 import {checkCSS} from './project-css.mjs'
 import {SANDBOX,NODE,TYPESCRIPT,PROFILE} from './project-semantic.mjs'
 import {sanitizeText} from './research-sources.mjs'
@@ -20,12 +21,12 @@ const PYTHON_PROFILE = PROFILE + `
 
 // TypeScript stripping needs Node's built-in WASM parser. Compile the result
 // as a module without linking, importing or evaluating any user code.
-const TS_PARSE = `import {stripTypeScriptTypes} from 'node:module'
+const TS_CHECK = `import {stripTypeScriptTypes} from 'node:module'
 import {readFileSync} from 'node:fs'
 import {SourceTextModule} from 'node:vm'
 const js=stripTypeScriptTypes(readFileSync(process.argv[1],'utf8'),{mode:'strip'})
-new SourceTextModule(js)
-process.stdout.write(js)`
+new SourceTextModule(js)`
+const TS_PARSE = TS_CHECK+'\nprocess.stdout.write(js)'
 
 // Only the parser above needs WASM. The test process keeps --jitless and
 // receives stripped modules by pipe, never via command-line arguments.
@@ -46,10 +47,12 @@ const TS_LOADER = 'data:text/javascript;base64,'+Buffer.from(`
 // tsconfig, plugins, compiler host, resolution, emit or evaluation.
 const JSX_PARSE = `const ts=require('./parser.cjs')
 if(ts.version!=='5.9.3')process.exit(2)
+const shaderDecimals=(${shaderDecimals.toString()})
 const inputs=JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8'))
-for(const [i,[kind,text]] of inputs.entries()){
+for(const [i,[kind,text,decimals]] of inputs.entries()){
   const file=ts.createSourceFile('input.'+kind.toLowerCase(),text,ts.ScriptTarget.Latest,false,ts.ScriptKind[kind])
   const first=file.parseDiagnostics[0]
+  if(!first&&decimals&&!shaderDecimals(ts,file,decimals))process.exit(2)
   if(!first)continue
   const at=file.getLineAndCharacterOfPosition(first.start??0)
   process.stdout.write([i,at.line+1,at.character+1,first.code].join(' '))
@@ -80,12 +83,12 @@ function diagnostic(text, work) {
 // The maintenance path uses actual node:test events. A log line mentioning
 // ERR_ASSERTION or an Error with that code is not an AssertionError. This
 // fixed reporter runs inside the same sandbox without any extra file access.
-async function* checkReporter(events, prefix, collectNames, control, anonymous) {
+async function* checkReporter(events, prefix, collectNames, control, anonymous, entered) {
   const {AssertionError} = await import('node:assert')
   const {inspect} = await import('node:util')
   const show = value => inspect(value, {customInspect: false, depth: 2, maxArrayLength: 6,
     maxStringLength: 160, breakLength: Infinity}).slice(0, 240)
-  let tests = 0, failed = 0, assertions = 0, valid = true, plan, summary
+  let tests = 0, failed = 0, assertions = 0, valid = true, covered = true, plan, summary
   const messages = [], names = [], failures = [], issues = []
   for await (const {type, data} of events) {
     if (type === 'test:plan' && data.nesting === 0) plan = data.count
@@ -117,6 +120,7 @@ async function* checkReporter(events, prefix, collectNames, control, anonymous) 
     if (anonymous) {
       // Test declaration line, not a stack frame. No actual/expected values,
       // user message, console transcript or failing test name in this mode.
+      if (assertion && entered && !entered(error)) covered = false
       if (assertion && failures.length < 64) failures.push([tests,data.line,cause.operator])
       continue
     }
@@ -135,14 +139,33 @@ async function* checkReporter(events, prefix, collectNames, control, anonymous) 
   const complete = valid && tallied
   yield '\n'+prefix+JSON.stringify({complete, tests, failed, assertions, messages, names,
     ...(collectNames && !control && (failed || !complete) ? {issues,tallied} : {}),
-    ...(anonymous?{failures}:{})})+'\n'
+    ...(anonymous?{failures}:{}),...(entered?{covered}:{})})+'\n'
 }
+
+// The instrumented wrapper and reporter share this module in the same
+// isolated process. TestContext.error is the actual test:fail error object.
+// Match by identity even for concurrent tests, identical names or lines.
+// The set is bounded by the suite limit and calls never write to stdout.
+const redCoverage = 'data:text/javascript;base64,'+Buffer.from(`
+  import {getTestContext} from 'node:test'
+  const calls = new Set()
+  export function enter() {
+    const t = getTestContext()
+    if (t && !t.error && calls.size < 64) calls.add(t)
+  }
+  export function entered(error) {
+    for (const t of calls) if (t.error === error) return true
+    return false
+  }
+`).toString('base64')
 
 // Frame the summary separately from ordinary test output. This prevents a
 // printed sample transcript being parsed as a result, not a security boundary.
-function reporter(prefix, collectNames, control, anonymous) {
-  const source = 'export default events=>('+checkReporter.toString()+')(events,'+
-    JSON.stringify(prefix)+','+(collectNames===true)+','+JSON.stringify(control)+','+(anonymous===true)+')'
+function reporter(prefix, collectNames, control, anonymous, red) {
+  const source = (red ? 'import {entered} from "'+redCoverage+'";' : '') +
+    'export default events=>('+checkReporter.toString()+')(events,'+
+    JSON.stringify(prefix)+','+(collectNames===true)+','+JSON.stringify(control)+','+(anonymous===true)+
+    (red?',entered':'')+')'
   return 'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
 }
 
@@ -268,7 +291,8 @@ function classified(out, err, work, code, prefix, collectNames, probe) {
             !Number.isSafeInteger(line)||line<1||line>160*1024)return problem('测试结果无效')
         failures.push({index,line,type:operators.has(operator)?operator:'assertion'})
       }
-      return {ok:false,classification:'assertion',output:'断言未通过',count:report.tests,failures}
+      return {ok:false,classification:'assertion',output:'断言未通过',count:report.tests,failures,
+        ...(probe.red?{covered:report.covered===true}:{})}
     }
     if (!probe?.anonymous && code === 1 && report.failed > 0 && report.assertions > 0 && details) {
       return {ok: false, classification: 'assertion', output: hint,...observed()}
@@ -280,7 +304,7 @@ function classified(out, err, work, code, prefix, collectNames, probe) {
 // Kill even a test with a blocked event loop or a handler for SIGTERM.
 // No fork is permitted in the sandbox. Wait for process exit before cleanup.
 function isolated(work, kind, path, signal, classify = false, collectNames = false, probe, stripped) {
-  const py = kind === 'Python', ts = kind === 'TypeScript', test = kind === 'test'
+  const py = kind === 'Python', ts = kind === 'TypeScript' || kind === 'ts-syntax', test = kind === 'test'
   const program = py ? PYTHON : NODE
   const file = './' + path
   const prefix = test && classify ? 'MAOE_TEST_RESULT_'+randomUUID()+' ' : null
@@ -291,10 +315,10 @@ function isolated(work, kind, path, signal, classify = false, collectNames = fal
     '--permission', '--allow-fs-read=' + work, '--no-addons', '--no-global-search-paths',
     '--disable-sigusr1', '--disable-proto=throw', '--disallow-code-generation-from-strings',
     '--max-old-space-size=96', '--disable-wasm-trap-handler', '--no-warnings',
-    ...ts ? ['--input-type=module', '--experimental-vm-modules', '--eval', TS_PARSE]
+    ...ts ? ['--input-type=module', '--experimental-vm-modules', '--eval', kind==='ts-syntax'?TS_CHECK:TS_PARSE]
       : jsx ? ['--jitless', '--input-type=commonjs', '--eval', JSX_PARSE]
       : ['--jitless', ...(stripped ? ['--import='+TS_LOADER] : []), ...(preload ? ['--import='+preload] : []),
-          test ? '--test-reporter='+(prefix ? reporter(prefix,collectNames,probe?.control && probe.token,probe?.anonymous) : 'tap') : '--check'],
+          test ? '--test-reporter='+(prefix ? reporter(prefix,collectNames,probe?.control && probe.token,probe?.anonymous,probe?.red) : 'tap') : '--check'],
     '--', file,
   ]
   if (signal.aborted) return Promise.resolve(unavailable())
@@ -425,7 +449,63 @@ export async function scanSyntax(files,signal){
   finally{if(parser)await rm(parser,{recursive:true,force:true})}
 }
 
-export async function runChecks(dir, paths, signal, {classify = false, collectNames = false, targets, anonymous = false, bodyLine} = {}) {
+// Only composition supplies this already bound in-memory snapshot. No path
+// lookup, execution, raw diagnostics, or eligibility for model context.
+export async function checkAssemblySyntax(files,paths,signal){
+  const result=(ok,code)=>({ok,code,syntaxOnly:true})
+  try{
+    if(signal?.aborted||!Array.isArray(paths)||!paths.length||paths.length>64)return result(false,'INPUT')
+    const selected=new Map(),utf8=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
+    for(const path of paths){
+      if(!allowed(path)||path.normalize()!==path||!/\.(?:[cm]?js|m?ts|jsx|tsx)$/.test(path)||
+        /(?:^|[./_-])(?:tests?|specs?|__tests__)(?:[./_-]|$)|\.d\.m?ts$/i.test(path))return result(false,'SCOPE')
+      const bytes=Map.prototype.get.call(files,path)
+      if(!Buffer.isBuffer(bytes)||bytes.length>160*1024)return result(false,'SCOPE')
+      const text=utf8.decode(bytes)
+      if(clean(text)){
+        selected.set(path,{text})
+        continue
+      }
+      if(!/\.(?:m?ts|tsx)$/.test(path))return result(false,'PRIVACY')
+      const decimals=[]
+      // Mask only for the second privacy scan. Every masked position must
+      // subsequently be proven by the AST of the unmodified source.
+      const scan=text.replace(/(?<![\w.$])(?:\d{1,8})?\.1[3-9]\d{9}(?:[eE][+-]?\d{1,3})?[fF]?(?![\w.])/g,
+        (value,index)=>{
+          decimals.push(index)
+          return value.replace(/\.\d{11}/,'.00000000000')
+        })
+      if(!decimals.length||!clean(scan))return result(false,'PRIVACY')
+      selected.set(path,{text,decimals})
+    }
+    if(selected.size!==paths.length)return result(false,'INPUT')
+    const checked=await stagedChecks(undefined,[...selected.keys()],signal,{},selected)
+    return checked.ok&&!checked.hostInterrupted&&!signal?.aborted?result(true,'OK'):result(false,'SYNTAX')
+  }catch{return result(false,'INPUT')}
+}
+
+export async function runChecks(dir,paths,signal,options){
+  return stagedChecks(dir,paths,signal,options)
+}
+
+// A single unmodified suite execution for a separately permitted diagnostic.
+// Return no acceptance evidence, including when no assertion failed.
+export async function observeSuiteOnce(dir,paths,signal,targets){
+  const raw=await stagedChecks(dir,paths,signal,{classify:true,collectNames:true,anonymous:true,targets},undefined,true)
+  if(raw.classification==='observation')return raw
+  if(raw.hostInterrupted)return unavailable()
+  // Never expose stdout, paths, test names, exception text or values.
+  const d=raw.diagnostic
+  const issue=raw.classification==='evidence'?'BASELINE_EVIDENCE':
+    d?.stderr?'PROBE_STDERR':d?.kind==='NO_REPORT'?'PROBE_NO_REPORT':
+    d?.loaded===false?'PROBE_NOT_LOADED':
+    ['INCOMPLETE','MIXED','RUNTIME','TEST_SYNTAX','TARGET_SYNTAX'].includes(d?.kind)?
+      'PROBE_'+d.kind:'BASELINE_RUNTIME'
+  return {ok:false,issue}
+}
+
+async function stagedChecks(dir, paths, signal, {classify = false, collectNames = false, targets, anonymous = false, bodyLine, requireRedCall=false} = {}, assembly, once=false) {
+  if(requireRedCall&&(!anonymous||bodyLine!==2||!collectNames||!classify))return problem('红测需要独立片段')
   if(bodyLine!==undefined&&(!anonymous||!Number.isSafeInteger(bodyLine)||bodyLine<2))
     return problem('片段检查需要已核验的单个函数体')
   if (anonymous && (!Array.isArray(targets)||targets.length!==1||typeof targets[0]!=='string'||
@@ -461,7 +541,7 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
     const assets = [], syntax = [], tests = [], components=[]
     for (const path of paths) {
       if (stop.aborted) return unavailable()
-      const text = await readSource(dir, path)
+      const {text,decimals} = assembly ? assembly.get(path) : {text:await readSource(dir,path)}
       const kind = types.get(extname(path))
       if (kind === 'JSON') {
         try { JSON.parse(text) } catch { return problem(path + ' 的 JSON 无法解析') }
@@ -476,9 +556,9 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
       }
       if (kind === 'asset') assets.push(path)
       else syntax.push(path)
-      if (kind === 'TSX' || kind === 'JSX') {
-        components.push({path,kind,text})
-        continue
+      if (kind === 'TSX' || kind === 'JSX' || decimals) {
+        components.push({path,kind:kind==='TypeScript'?'TS':kind,text,decimals})
+        if(kind!=='TypeScript')continue
       }
       if (path.endsWith('.test.mjs')) {
         if (!text.includes('node:test')) return problem(path + ' 未使用 node:test')
@@ -496,7 +576,7 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
           !(await lstat(TYPESCRIPT)).isFile()) return unavailable('缺少受限运行环境 TypeScript，未检查 JSX/TSX')
       parser = await realpath(await mkdtemp(join(tmpdir(), 'maoe-tsx-')))
       await copyFile(TYPESCRIPT,join(parser,'parser.cjs'))
-      const data=JSON.stringify(components.map(({kind,text})=>[kind,text]))
+      const data=JSON.stringify(components.map(({kind,text,decimals})=>[kind,text,decimals]))
       await writeFile(join(parser,'inputs.json'),data,{flag:'wx',mode:0o400})
       const result=await isolated(parser,'components','inputs.json',stop)
       if (!result.ok) {
@@ -509,7 +589,7 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
     for (const path of syntax) {
       const kind = types.get(extname(path))
       if (['JSON','CSS','TSX','JSX'].includes(kind)) continue
-      const result = await isolated(work, kind, path, stop)
+      const result = await isolated(work, assembly&&kind==='TypeScript'?'ts-syntax':kind, path, stop)
       if (result.hostInterrupted) return result
       if (!result.ok) return {...problem(path + ' ' + kind + ' 语法检查未通过。' + result.output),
         diagnostic:{kind:path.endsWith('.test.mjs')?'TEST_SYNTAX':'TARGET_SYNTAX'}}
@@ -520,6 +600,8 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
     const failures = [], names = [], controls = [], locations=[]
     let failureInfo
     const modules = targets?.filter(moduleTarget)
+    if(once&&(tests.length!==1||typed.length!==1||typed[0][0]!==modules?.[0]||paths.length!==2))
+      return problem('仅支持单个受限模块和单份测试')
     const loaded = new Set()
     if (targets && !modules.length && !(paths.some(p=>p.endsWith('.html')) &&
         targets.some(p=>/\.(?:css|html)$/.test(p)))) {
@@ -529,8 +611,29 @@ export async function runChecks(dir, paths, signal, {classify = false, collectNa
       const observe = modules?.length ? {targets:modules, ids:modules.map(()=>randomUUID()),anonymous} : undefined
       const result = await isolated(work, 'test', path, stop, classify, collectNames, observe, stripped)
       if (result.hostInterrupted || result.classification === 'evidence') return result
+      if(once){
+        if(result.ok)return {ok:false,classification:'observation',count:result.count,failed:0}
+        if(result.classification==='assertion')return {ok:false,classification:'observation',
+          count:result.count,failed:result.failures.length}
+        return {ok:false,diagnostic:result.diagnostic}
+      }
       if (result.classification === 'assertion') {
         if (anonymous) {
+          if(requireRedCall){
+            // Repeat the same suite. Each failing case must itself have
+            // entered the body, independently of top-level or sibling calls.
+            const deny={ok:false,classification:'evidence',output:'未复现已调用片段的相同断言失败'}
+            if(typed.length!==1||typed[0][0]!==modules[0]||tests.length!==1)return deny
+            const [file,js]=typed[0],lines=js.split('\n'),mark='$enter'+randomUUID().replaceAll('-','')
+            if(lines.length<3)return deny
+            lines.splice(1,0,mark+'();')
+            lines.push('import {enter as '+mark+'} from "'+redCoverage+'";')
+            const probe={targets:modules,ids:[randomUUID()],anonymous:true,red:true}
+            const marked=await isolated(work,'test',path,stop,true,true,probe,JSON.stringify([[file,lines.join('\n')]]))
+            if(stop.aborted||marked.hostInterrupted)return unavailable()
+            if(!marked.covered||marked.count!==result.count||
+              JSON.stringify(marked.failures)!==JSON.stringify(result.failures))return deny
+          }
           for (const item of result.failures)locations.push({suite:suite+1,...item})
           total+=result.count
           continue

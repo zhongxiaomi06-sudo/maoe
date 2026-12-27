@@ -23,6 +23,7 @@ const read=async path=>JSON.parse(await readFile(path,'utf8'))
 const save=(path,obj)=>writeFile(path,json(obj),{mode:0o600})
 const source='export const increment=n=>n+1\n'
 const route='config/card-routing.json'
+const platformCheck='upgrade\nstatus\nverify\nstatus\n'
 
 function simulation(mode,metadata,manifest){
   const args=process.argv.slice(2)
@@ -34,6 +35,7 @@ function simulation(mode,metadata,manifest){
     {...metadata,remoteRevision:'A',loggedIn:true,sandboxOnline:true,unsynced:{changed:[],deleted:[]},pendingCommit:false,conflicts:[]}:
     {...metadata,remoteRevision:'A',status:'completed',full:true,exitCode:0,manifest,stdout:'PRIVATE PASSED'}
   const body={ok:true,command:'card-'+command,data}
+  if(mode==='new-revision'&&command!=='upgrade')data.remoteRevision='B'
   if(command==='verify'){
     if(mode==='no-file-proof')delete data.manifest
     if(mode==='wrong-version')data.remoteRevision='B'
@@ -153,6 +155,33 @@ test('outer negative exit, timeout, observation, conflicting version and manifes
   }
 })
 
+test('a stop accepted at the point of consumption preserves the signed answer',async t=>{
+  const f=await setup(t)
+  await f.enroll()
+  const first=await f.gate()
+  await new Promise(resolve=>setTimeout(resolve,10))
+  await f.signProof(first.scope)
+  const stopped=await f.gate({beforeConsume:async()=>{throw Object.assign(Error(),{code:'CANCELLED'})}})
+  assert.equal(stopped.code,'CANCELLED')
+  assert.equal((await readdir(f.store)).some(x=>x.endsWith('.used')),false)
+  assert.equal((await f.gate()).ok,true)
+  assert.equal((await f.gate()).code,'REPLAYED')
+})
+
+test('audit distinguishes partial and local-only candidates even without a verifier',async t=>{
+  const f=await setup(t)
+  const {nativeReadiness}=await import('./native-readiness.mjs')
+  const receipt={...f.evidence,partialReplay:true}
+  const a=await nativeReadiness({...f,approval,receipt,paired:true})
+  assert.deepEqual(a.blockers,['PAIRED_BODY','PARTIAL_REPLAY','VERIFIER_REQUIRED'])
+  assert.equal(a.next,'REPLAN_FULL_MODULE')
+  const b=await nativeReadiness({...f,approval,receipt:{...receipt,offlineProof:true,localOnly:true}})
+  assert.deepEqual(b.blockers,['LOCAL_IMPORTS','OFFLINE_PROOF','PARTIAL_REPLAY','VERIFIER_REQUIRED'])
+  assert.equal(b.next,'REPLAN_NATIVE_INPUTS')
+  assert.equal(b.proofConsumed,false)
+  assert.equal(await f.calls(),'')
+})
+
 test('two fresh checks consume a signed on-device proof once, with and without CLI file rows',async t=>{
   for(const mode of ['ok','no-file-proof']){
     const f=await setup(t)
@@ -160,15 +189,84 @@ test('two fresh checks consume a signed on-device proof once, with and without C
     await f.install(mode)
     const first=await f.gate()
     assert.equal(first.code,'WITNESS_PENDING',json(first))
+    assert.equal(await f.calls(),platformCheck)
+    assert.deepEqual(await f.gate(),first)
+    assert.equal(await f.calls(),platformCheck)
     await f.signProof(first.scope)
     const ready=await f.gate()
     assert.equal(ready.ok,true,json(ready))
     assert.equal(ready.actions,2)
     assert.equal(ready.manifest,mode==='ok'?'platform_and_device':'device_readback')
-    assert.equal(await f.calls(),'upgrade\nstatus\nverify\nstatus\n'.repeat(2))
+    assert.equal(await f.calls(),platformCheck.repeat(2))
     assert.doesNotMatch(json(ready),/PRIVATE|src|conv_/)
     assert.equal((await f.gate()).code,'REPLAYED')
+    assert.equal(await f.calls(),platformCheck.repeat(2))
   }
+})
+
+test('local witness checks refuse orphaned, expired and invalid proofs without calling the platform',async t=>{
+  const f=await setup(t)
+  await f.enroll()
+  const first=await f.gate()
+  assert.equal(first.code,'WITNESS_PENDING')
+  const request=join(f.store,first.scope+'.request.json')
+  const challenge=await read(request)
+  const refused=async code=>{
+    const result=await f.gate()
+    assert.equal(result.code,code,json(result))
+    assert.equal(result.canAccept,false)
+    assert.equal(await f.calls(),platformCheck)
+    assert.equal((await readdir(f.store)).some(s=>s.endsWith('.used')),false)
+  }
+  await f.signProof(first.scope,undefined,true)
+  await refused('SIGNATURE')
+  for(const [code,modify] of [
+    ['READBACK',p=>p.readback.manifest=sha('another manifest')],
+    ['DEVICE_REQUIRED',p=>p.device='sim'],
+    ['INTERACTION_REQUIRED',p=>p.steps.pop()],
+    ['INTERACTION_FAILED',p=>p.steps[0].result='rejected'],
+    ['NATIVE_BUILD',p=>p.build.typeCheck='skipped']
+  ]){
+    await f.signProof(first.scope,modify)
+    await refused(code)
+  }
+  // Even an internally consistent signed answer has to match the local candidate.
+  const other=sha('other')
+  await save(request,{...challenge,binding:sha(json([revision,other,f.candidate.manifest.length]))})
+  await f.signProof(first.scope,p=>p.readback.manifest=other)
+  await refused('READBACK')
+  await rm(request)
+  await refused('CHALLENGE')
+  const expires=Date.now()-1
+  await save(request,{...challenge,issued:expires-45*60*1000,expires})
+  await refused('EXPIRED')
+  assert.deepEqual(await read(request),{...challenge,issued:expires-45*60*1000,expires})
+})
+
+test('a valid proof still needs a fresh platform result and cannot change during it',async t=>{
+  const f=await setup(t)
+  await f.enroll()
+  const first=await f.gate()
+  await f.signProof(first.scope)
+  await f.install('extra-file')
+  assert.equal((await f.gate()).code,'MANIFEST_MISMATCH')
+  assert.equal(await f.calls(),platformCheck.repeat(2))
+  await f.install('new-revision')
+  assert.equal((await f.gate()).code,'CHALLENGE')
+  assert.equal(await f.calls(),platformCheck.repeat(3))
+  await f.install()
+  let swapped=false
+  const result=await f.gate({verify:async()=>{
+    if(!swapped&&(await f.calls())===platformCheck.repeat(4)){
+      await f.signProof(first.scope,p=>p.device='physical-android')
+      swapped=true
+    }
+  }})
+  assert.equal(swapped,true)
+  assert.equal(result.code,'CHALLENGE')
+  assert.equal((await readdir(f.store)).some(s=>s.endsWith('.used')),false)
+  assert.equal((await f.gate()).ok,true)
+  assert.equal(await f.calls(),platformCheck.repeat(5))
 })
 
 test('fresh signature alone cannot authorize a different candidate, missing surface, old run, failed assertion or simulated device',async t=>{

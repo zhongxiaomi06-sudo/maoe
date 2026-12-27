@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
-import {mkdir, readdir, readFile, readlink, stat, writeFile} from 'node:fs/promises'
+import {existsSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {link, mkdir, mkdtemp, realpath, rm, symlink, readdir, readFile, readlink, stat, writeFile} from 'node:fs/promises'
 import {join} from 'node:path'
 import test from 'node:test'
-import {callKimi, probeKimi, STUDIO_TEST_ORDER} from './kimi.mjs'
+import {accountHome} from './account-link.mjs'
+import {callKimi, kimiStatus, probeKimi, STUDIO_TEST_ORDER} from './kimi.mjs'
 
 const model = 'kimi-code/k3.1-pro'
 const prompt = '--auto $(id) ; "不许读取文件"'
@@ -14,7 +17,7 @@ const answer = lines(
   {role: 'meta', type: 'session.resume_hint', content: 'private session id'},
 )
 
-// Intercept every invocation. Tests never launch the CLI or read a login.
+// Model tests intercept every invocation. They never call a provider or read a login.
 function stub(t, respond) {
   return t.mock.method(childProcess, 'execFile', (file, args, options, cb) => {
     assert.equal(file, '/opt/homebrew/bin/kimi')
@@ -32,28 +35,151 @@ async function journal(home, ...events) {
   await writeFile(join(main, 'wire.jsonl'), lines(...events))
 }
 
-test('probe requires an audited CLI before checking the managed OAuth provider and pinned alias', async t => {
-  let version='2.8.1',providers=0
-  let line = 'managed:kimi-code  type=kimi  models=3  source=oauth\n\nDefault model: ' + model + '\n'
-  stub(t, (args,{cwd,env}) => {
-    if (args[0]==='-V') {
-      assert.equal(cwd,env.KIMI_CODE_HOME)
-      return version+'\n'
+async function profile(t) {
+  const home = await realpath(await mkdtemp(join(tmpdir(),'maoe-probe-')))
+  const previous = process.env.HOME
+  t.after(async () => {
+    if (previous === undefined) delete process.env.HOME
+    else process.env.HOME = previous
+    await rm(home, {recursive:true, force:true})
+  })
+  process.env.HOME = home
+  assert.equal(accountHome(),home)
+  const dir = join(home,'.kimi-code')
+  await mkdir(dir)
+  return join(dir,'config.toml')
+}
+
+function simulateProbe(t, respond) {
+  return t.mock.method(childProcess,'execFile',(file,args,{cwd,env,timeout,maxBuffer},done) => {
+    assert.equal(file,'/usr/bin/sandbox-exec')
+    assert.deepEqual(args.slice(0,5),['-D','WORK='+cwd,'-D','CONFIG='+join(env.KIMI_CODE_HOME,'config.toml'),'-p'])
+    assert.match(args[5],/\(deny default\)/)
+    assert.doesNotMatch(args[5],/allow (network|file-write)|credentials/)
+    assert.equal(args[6],'/opt/homebrew/bin/kimi')
+    assert.ok(timeout>0 && maxBuffer>0 && env.HOME===cwd)
+    assert.equal(env.KIMI_CODE_MODEL_CATALOG_REFRESH_ON_START,'0')
+    assert.ok(!env.KIMI_API_KEY && !env.KIMI_MODEL_NAME && !env.NODE_OPTIONS)
+    const argv = args.slice(7)
+    if (argv[0]==='-V') assert.equal(cwd,env.KIMI_CODE_HOME)
+    else {
+      assert.deepEqual(argv,['provider','list'])
+      assert.equal(env.KIMI_CODE_HOME,join(process.env.HOME,'.kimi-code'))
     }
+    Promise.resolve().then(()=>respond(argv)).then(
+      out=>done(null,out,''), error=>done(error,'',error.message))
+    return {stdin:{end(){}}}
+  })
+}
+
+test('probe requires an audited CLI before checking the managed OAuth provider and pinned alias', async t => {
+  const file = await profile(t)
+  await writeFile(file,'synthetic')
+  let version='2.8.1', providers=0
+  const record = 'managed:kimi-code  type=kimi  models=3  source=oauth\n'
+  const original = record + '\nDefault model: ' + model + '\n'
+  let line = original
+  simulateProbe(t, args => {
+    if (args[0]==='-V') return version+'\n'
     providers++
-    assert.deepEqual(args, ['provider', 'list'])
+    if (line===null) throw Error('PRIVATE')
     return line
   })
   assert.deepEqual(await probeKimi(), {ready: true, model, via: 'Kimi Code CLI · OAuth'})
   version='2.11.1'
+  assert.equal((await kimiStatus()).code,'CLI_UNSUPPORTED')
   assert.equal((await probeKimi()).ready,false)
   assert.equal(providers,1)
   version='2.11.0'
+  line = original.replaceAll('\n','\r\n')
   assert.equal((await probeKimi()).ready,true)
-  const original = line
-  for (const [from, to] of [['oauth', 'inline'], ['managed:', 'custom:'], ['k3.1-pro', 'other']]) {
-    line = original.replace(from, to)
-    assert.equal((await probeKimi()).ready, false)
+  for (const [sample,code] of [
+    ['No providers configured.\n','PROVIDER_ABSENT'],
+    [original.replace('oauth','inline'),'OAUTH_MISMATCH'],
+    [original.replace('oauth','apiJson(PRIVATE)'),'OAUTH_MISMATCH'],
+    [original.replace('type=kimi','type=openai'),'OAUTH_MISMATCH'],
+    [original.replace('managed:','PRIVATE:'),'MANAGED_ABSENT'],
+    [original.replace('models=3','models=0'),'MODELS_ABSENT'],
+    [record,'DEFAULT_MODEL_MISMATCH'],
+    [original.replace('k3.1-pro','PRIVATE'),'DEFAULT_MODEL_MISMATCH'],
+    [record + original,'LIST_FORMAT'],
+    [original + 'Default model: PRIVATE\n','LIST_FORMAT'],
+    ['PRIVATE\n'+original,'LIST_FORMAT'],
+    ['','LIST_FORMAT'], [null,'LIST_FAILED'],
+  ]) {
+    line = sample
+    const status = await kimiStatus()
+    assert.equal(status.code,code)
+    assert.doesNotMatch(JSON.stringify(status),/PRIVATE|maoe-probe-/)
+    assert.equal((await probeKimi()).ready,false)
+  }
+  line = original.replace('k3.1-pro','k3')
+  assert.deepEqual(await kimiStatus(), {version, code:'DEFAULT_MODEL_MISMATCH',managedType:'kimi',
+    managedOAuth:true, managedSource:'oauth', otherKimiOAuth:false, defaultModel:'kimi-code/k3'})
+  assert.equal((await probeKimi()).ready,false)
+  line = record.replace('managed:','PRIVATE:') + line.replace('oauth','inline')
+  assert.deepEqual(await kimiStatus(), {version,code:'OAUTH_MISMATCH',managedType:'kimi',
+    managedOAuth:false, managedSource:'inline', otherKimiOAuth:true, defaultModel:'kimi-code/k3'})
+  assert.equal((await probeKimi()).ready,false)
+})
+
+test('probe never initializes an absent profile or follows links, refuses changed configuration', async t => {
+  const file = await profile(t)
+  let lists = 0
+  simulateProbe(t, async args => {
+    if (args[0]==='-V') return '2.11.0'
+    lists++
+    await writeFile(file,'changed')
+    return 'managed:kimi-code  type=kimi  models=1  source=oauth\n\nDefault model: '+model+'\n'
+  })
+  assert.equal((await kimiStatus()).code,'CONFIG_ABSENT')
+  assert.deepEqual(await readdir(join(process.env.HOME,'.kimi-code')),[])
+  await symlink('missing',file)
+  assert.equal((await kimiStatus()).code,'CONFIG_UNSAFE')
+  await rm(file)
+  await writeFile(file,'test')
+  await link(file,file+'.duplicate')
+  assert.equal((await kimiStatus()).code,'CONFIG_UNSAFE')
+  assert.equal(lists,0)
+  await rm(file+'.duplicate')
+  assert.equal((await kimiStatus()).code,'CONFIG_CHANGED')
+  assert.equal(lists,1)
+})
+
+// Only the version and plain provider commands reach the installed CLI. The
+// synthetic account has no login, credentials, projects or external access.
+test('real sandboxed CLI distinguishes managed OAuth and inline even without credentials', {
+  skip:process.platform!=='darwin' || !existsSync('/usr/bin/sandbox-exec') || !existsSync('/opt/homebrew/bin/kimi')
+}, async t => {
+  const file = await profile(t)
+  const dir = join(process.env.HOME,'.kimi-code')
+  const aliases = ['k3','k3.1-pro'].map(id => `
+[models."kimi-code/${id}"]
+provider = "managed:kimi-code"
+model = "${id}"
+max_context_size = 32768
+`).join('')
+  for (const [alias,oauth,code] of [
+    ['k3',true,'DEFAULT_MODEL_MISMATCH'],
+    ['k3',false,'OAUTH_MISMATCH'],
+    ['k3.1-pro',true,'CONFIGURED'],
+  ]) {
+    const sample = `default_model = "kimi-code/${alias}"
+[providers."managed:kimi-code"]
+type = "kimi"
+base_url = "https://api.kimi.com/coding/v1"
+api_key = ""
+${oauth ? 'oauth = { storage = "file", key = "oauth/kimi-code" }' : ''}
+${aliases}`
+    await writeFile(file,sample)
+    const result = await kimiStatus()
+    assert.equal(result.code,code)
+    assert.equal(result.defaultModel,'kimi-code/'+alias)
+    assert.equal(result.managedOAuth,oauth)
+    assert.equal(result.managedSource,oauth ? 'oauth' : 'inline')
+    assert.equal(result.otherKimiOAuth,false)
+    assert.deepEqual(await readdir(dir),['config.toml'])
+    assert.equal(await readFile(file,'utf8'),sample)
   }
 })
 
