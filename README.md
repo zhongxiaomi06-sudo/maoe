@@ -4,7 +4,9 @@
 
 [安装与并行工作流](docs/parallel.md) · [接入项目](docs/项目接入与隔离.md) · [协作与授权](docs/projects.md) · [模型与语音](docs/speech.md) · [验证范围](specs/018-unified-maoe/validation.md)
 
-> **027 素材引用与静态验收** · [工程接手](HANDOFF.md) · [多项目升级、路由和安全续作](specs/026-engine-readiness/quickstart.md) · [素材核验记录](specs/027-asset-references/validation.md) · [文档索引](docs/document-index.md) · [登记迁移](docs/registry-migration.md) · [可见性迁移](docs/visibility-migration.md)。安装代码不自动扩大登记或恢复工单。
+> **029 宿主验证与受控恢复** · [工程接手与版本核对](HANDOFF.md) · [原版先验](specs/028-baseline-gate/quickstart.md) · [构建、诊断与重新规划](specs/029-host-recovery/quickstart.md) · [任务与未验项](specs/029-host-recovery/tasks.md)
+>
+> [多项目升级、路由和安全续作](specs/026-engine-readiness/quickstart.md) · [素材核验记录](specs/027-asset-references/validation.md) · [文档索引](docs/document-index.md) · [登记迁移](docs/registry-migration.md) · [可见性迁移](docs/visibility-migration.md)。安装代码不自动扩大登记或恢复工单。
 
 ## 本机启动
 
