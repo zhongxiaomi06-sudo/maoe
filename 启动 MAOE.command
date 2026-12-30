@@ -6,4 +6,7 @@ if [[ ! -x "$PWD/native/runtime/node_modules/node-bin-darwin-arm64/bin/node" || 
   print -u2 '请按 docs/native.md 安装本机运行依赖。'
   exit 1
 fi
+if (( $# == 0 )) || [[ "$1" == --desktop || "$1" == --status ]]; then
+  exec /usr/bin/env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" /usr/bin/python3 -IB native/desktop.py "$@"
+fi
 exec /usr/bin/env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" node native/launch.mjs "$@"

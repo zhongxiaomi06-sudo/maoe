@@ -1,0 +1,279 @@
+// Staged projects only. Copy just the approved files, never run in the
+// project itself. No shell, package scripts, dependency install or environment
+// inheritance. The OS policy is the boundary; Node permissions are additional.
+import {spawn} from 'node:child_process'
+import {randomUUID} from 'node:crypto'
+import {lstat, mkdir, mkdtemp, realpath, rm, writeFile} from 'node:fs/promises'
+import {tmpdir} from 'node:os'
+import {dirname, extname, join} from 'node:path'
+import {fileURLToPath} from 'node:url'
+import {allowed, readSource} from './project-files.mjs'
+import {sanitizeText} from './research-sources.mjs'
+
+const SANDBOX = '/usr/bin/sandbox-exec'
+const NODE = fileURLToPath(new URL('../native/runtime/node_modules/node-bin-darwin-arm64/bin/node', import.meta.url))
+const PYTHON_ROOT = '/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework'
+const PYTHON = PYTHON_ROOT + '/Versions/3.9/Resources/Python.app/Contents/MacOS/Python'
+const PROFILE = `(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow process-exec (literal (param "PROGRAM")))
+(allow file-read* (literal (param "PROGRAM")) (subpath (param "WORK"))
+  (subpath "/System/Library") (subpath "/usr/lib") (literal "/dev/null") (literal "/dev/urandom"))
+(allow file-read-metadata file-test-existence (path-ancestors (param "WORK")))
+(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "kern.os")
+  (sysctl-name "kern.version" "kern.hostname" "kern.maxfilesperproc" "kern.boottime"))`
+const PYTHON_PROFILE = PROFILE + `
+(allow file-read* file-map-executable (subpath "${PYTHON_ROOT}"))
+(allow file-read-metadata file-test-existence (path-ancestors (param "PROGRAM")))`
+
+// TypeScript stripping needs Node's built-in WASM parser. Compile the result
+// as a module without linking, importing or evaluating any user code.
+const TS_PARSE = `import {stripTypeScriptTypes} from 'node:module'
+import {readFileSync} from 'node:fs'
+import {SourceTextModule} from 'node:vm'
+new SourceTextModule(stripTypeScriptTypes(readFileSync(process.argv[1],'utf8'),{mode:'strip'}))`
+const PY_PARSE = "import sys; compile(open(sys.argv[1], encoding='utf-8-sig').read(), sys.argv[1], 'exec', dont_inherit=True)"
+const types = new Map([
+  ['.json', 'JSON'], ['.js', 'JavaScript'], ['.mjs', 'JavaScript'], ['.cjs', 'JavaScript'],
+  ['.ts', 'TypeScript'], ['.mts', 'TypeScript'], ['.py', 'Python'],
+  ['.html', 'asset'], ['.css', 'asset'], ['.md', 'asset'],
+])
+const MAX_OUTPUT = 48 * 1024
+const problem = output => ({ok: false, output})
+
+function diagnostic(text, work) {
+  const safe = sanitizeText(text.replaceAll(work + '/', '').replaceAll(NODE, 'node'))
+  return safe.split('\n').filter(line =>
+    /^(not ok\b|\s*(?:error|location|code|expected|actual|operator):|[\w.]*(?:Error|Exception)(?: \[\w+\])?:|[^\s]+:\d+$)/i.test(line))
+    .slice(0, 9).join('\n').slice(0, 800)
+}
+
+// The maintenance path uses actual node:test events. A log line mentioning
+// ERR_ASSERTION or an Error with that code is not an AssertionError. This
+// fixed reporter runs inside the same sandbox without any extra file access.
+async function* checkReporter(events, prefix, collectNames) {
+  const {AssertionError} = await import('node:assert')
+  const {inspect} = await import('node:util')
+  const show = value => inspect(value, {customInspect: false, depth: 2, maxArrayLength: 6,
+    maxStringLength: 160, breakLength: Infinity}).slice(0, 240)
+  let tests = 0, failed = 0, assertions = 0, valid = true, plan, summary
+  const messages = [], names = []
+  for await (const {type, data} of events) {
+    if (type === 'test:plan' && data.nesting === 0) plan = data.count
+    if (type === 'test:summary') summary = data
+    if (type !== 'test:fail' && type !== 'test:pass') continue
+    const leaf = data.details.type === 'test'
+    if (leaf) tests++
+    if (leaf && collectNames && type === 'test:pass') {
+      if (names.length < 64 && data.name.length <= 512) names.push(data.name)
+      else valid = false
+    }
+    if (data.skip || data.todo) valid = false
+    if (type !== 'test:fail') continue
+    if (leaf) failed++
+    const error = data.details.error, cause = error?.cause
+    if (error?.failureType === 'subtestsFailed') continue
+    const assertion = leaf && error?.failureType === 'testCodeFailure' &&
+      cause instanceof AssertionError && cause.code === 'ERR_ASSERTION'
+    if (assertion) assertions++
+    else valid = false
+    if (messages.length < 3) {
+      const name = String(data.name).slice(0, 160)
+      const details = assertion ? '\nexpected: '+show(cause.expected)+'\nactual: '+show(cause.actual)+
+        '\noperator: '+show(cause.operator) : ''
+      messages.push('not ok '+data.testNumber+' - '+name+' ('+data.line+':'+data.column+')\n'+
+        String(error?.message || 'unknown error').slice(0, 280)+details)
+    }
+  }
+  const counts = summary?.counts
+  const complete = valid && tests > 0 && plan > 0 && counts?.topLevel === plan &&
+    counts.tests === tests && counts.failed === failed && counts.passed + failed === tests &&
+    !counts.cancelled && !counts.skipped && !counts.todo && summary.success === (failed === 0)
+  yield '\n'+prefix+JSON.stringify({complete, tests, failed, assertions, messages, names})+'\n'
+}
+
+// Frame the summary separately from ordinary test output. This prevents a
+// printed sample transcript being parsed as a result, not a security boundary.
+function reporter(prefix, collectNames) {
+  const source = 'export default events=>('+checkReporter.toString()+')(events,'+
+    JSON.stringify(prefix)+','+(collectNames===true)+')'
+  return 'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
+}
+
+function classified(out, err, work, code, prefix, collectNames) {
+  const reports = out.split('\n').filter(line => line.startsWith(prefix))
+  let report
+  if (reports.length === 1) {
+    try { report = JSON.parse(reports[0].slice(prefix.length)) } catch { /* incomplete */ }
+  }
+  const details = Array.isArray(report?.messages) && report.messages.every(m => typeof m === 'string') ?
+    report.messages.join('\n') : ''
+  const hint = sanitizeText(details.replaceAll(work+'/', '').replaceAll(NODE, 'node')).slice(0, 1800) ||
+    diagnostic(err, work)
+  if (report?.complete === true && Number.isSafeInteger(report.tests) && report.tests > 0 && !err.trim() &&
+      Number.isSafeInteger(report.failed) && report.failed <= report.tests &&
+      Number.isSafeInteger(report.assertions) && report.assertions <= report.failed) {
+    if (code === 0 && report.failed === 0) {
+      if (!collectNames) return {ok:true, count:report.tests}
+      if (!Array.isArray(report.names) || report.names.length !== report.tests ||
+          report.names.length > 64 || !report.names.every(name => typeof name === 'string' &&
+          name.length <= 512 && !/[\r\n]/.test(name) && sanitizeText(name) === name)) {
+        return problem('测试名称未通过检查')
+      }
+      return {ok:true, count:report.tests, names:report.names}
+    }
+    if (code === 1 && report.failed > 0 && report.assertions > 0 && details) {
+      return {ok: false, classification: 'assertion', output: hint}
+    }
+  }
+  return problem('未取得完整有效的 node:test 结果。'+hint)
+}
+
+// Kill even a test with a blocked event loop or a handler for SIGTERM.
+// No fork is permitted in the sandbox. Wait for process exit before cleanup.
+function isolated(work, kind, path, signal, classify = false, collectNames = false) {
+  const py = kind === 'Python', ts = kind === 'TypeScript', test = kind === 'test'
+  const program = py ? PYTHON : NODE
+  const file = './' + path
+  const prefix = test && classify ? 'MAOE_TEST_RESULT_'+randomUUID()+' ' : null
+  const args = py ? ['-I', '-B', '-S', '-c', PY_PARSE, file] : [
+    '--permission', '--allow-fs-read=' + work, '--no-addons', '--no-global-search-paths',
+    '--disable-sigusr1', '--disable-proto=throw', '--disallow-code-generation-from-strings',
+    '--max-old-space-size=96', '--disable-wasm-trap-handler', '--no-warnings',
+    ...ts ? ['--input-type=module', '--experimental-vm-modules', '--eval', TS_PARSE]
+      : ['--jitless', test ? '--test-reporter='+(prefix ? reporter(prefix,collectNames) : 'tap') : '--check'],
+    '--', file,
+  ]
+  if (signal.aborted) return Promise.resolve(problem('检查已取消或超时'))
+  return new Promise(resolve => {
+    const child = spawn(SANDBOX, [
+      '-D', 'PROGRAM=' + program, '-D', 'WORK=' + work, '-p', py ? PYTHON_PROFILE : PROFILE,
+      program, ...args,
+    ], {cwd: work, env: {HOME: work, TMPDIR: work, LANG: 'C', NO_COLOR: '1'},
+      stdio: ['ignore', 'pipe', 'pipe'], shell: false})
+    let bytes = 0, reason = ''
+    const stdout = [], stderr = []
+    const stop = message => {
+      if (reason) return
+      reason = message
+      child.kill('SIGKILL')
+    }
+    const cancel = () => stop('检查已取消或超时')
+    const timer = setTimeout(cancel, 4000)
+    signal.addEventListener('abort', cancel, {once: true})
+    for (const [stream, chunks] of [[child.stdout, stdout], [child.stderr, stderr]]) {
+      stream.on('data', chunk => {
+        if ((bytes += chunk.length) > MAX_OUTPUT) stop('输出超过 48 KiB，已停止')
+        else chunks.push(chunk)
+      })
+    }
+    child.on('error', () => stop('无法启动受限检查'))
+    child.once('close', (code, endedBy) => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', cancel)
+      if (reason) return resolve(problem(reason))
+      const out = Buffer.concat(stdout).toString('utf8')
+      const err = Buffer.concat(stderr).toString('utf8')
+      if (prefix && !endedBy) return resolve(classified(out, err, work, code, prefix, collectNames))
+      if (code !== 0 || endedBy) {
+        const hint = diagnostic(err + '\n' + out, work)
+        return resolve(problem('隔离检查失败' + (hint ? '\n' + hint : '，请检查运行环境或依赖')))
+      }
+      if (!test) return resolve({ok: true})
+      // Invoke each test module directly. Node's --test discovery would count
+      // an empty .test.mjs as one passing test that only loads the file.
+      const tally = key => {
+        const rows = [...out.matchAll(new RegExp('^# ' + key + ' ([0-9]+)$', 'gm'))]
+        return rows.length === 1 ? Number(rows[0][1]) : null
+      }
+      const n = tally('tests')
+      const plan = /^1\.\.([1-9][0-9]*)$/m.exec(out)
+      if (!/^TAP version 13$/m.test(out) || !plan || !/^# duration_ms [0-9.]+$/m.test(out) ||
+          !n || tally('pass') !== n || /^not ok /m.test(out) ||
+          !['fail', 'cancelled', 'skipped', 'todo'].every(k => tally(k) === 0)) {
+        return resolve(problem('未取得完整通过的 node:test 用例，空文件、跳过与待办均不通过'))
+      }
+      resolve({ok: true, count: n})
+    })
+  })
+}
+
+export async function runChecks(dir, paths, signal, {classify = false, collectNames = false} = {}) {
+  if (collectNames && !classify) return problem('收集测试名称需要结构化检查')
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+    return problem('当前平台无法提供受限检查，只支持安装了 sandbox-exec 的 Apple 芯片 Mac')
+  }
+  if (!Array.isArray(paths) || !paths.length || paths.length > 16 ||
+      !paths.every(p => allowed(p) && types.has(extname(p))) ||
+      new Set(paths.map(p => p.normalize().toLowerCase())).size !== paths.length) {
+    return problem('需要 1 至 16 个已批准、互不重复且可识别的相对文件路径')
+  }
+  const deadline = AbortSignal.timeout(16000)
+  const stop = signal ? AbortSignal.any([signal, deadline]) : deadline
+  let work
+  try {
+    if (stop.aborted) return problem('检查已取消')
+    const programs = [SANDBOX, NODE]
+    if (paths.some(p => p.endsWith('.py'))) programs.push(PYTHON)
+    for (const program of programs) {
+      const st = await lstat(program).catch(() => null)
+      if (!st?.isFile() || !(st.mode & 0o111)) {
+        return problem('缺少受限运行环境 ' + (program === PYTHON ? 'Python 3.9 Command Line Tools' :
+          program === NODE ? 'MAOE Node 26' : 'sandbox-exec') + '，未运行')
+      }
+    }
+    work = await realpath(await mkdtemp(join(tmpdir(), 'maoe-check-')))
+    const assets = [], syntax = [], tests = []
+    for (const path of paths) {
+      if (stop.aborted) return problem('检查已取消或超时')
+      const text = await readSource(dir, path)
+      const kind = types.get(extname(path))
+      if (kind === 'JSON') {
+        try { JSON.parse(text) } catch { return problem(path + ' 的 JSON 无法解析') }
+      }
+      if (kind === 'asset') assets.push(path)
+      else syntax.push(path)
+      if (path.endsWith('.test.mjs')) {
+        if (!text.includes('node:test')) return problem(path + ' 未使用 node:test')
+        tests.push(path)
+      }
+      const target = join(work, path)
+      await mkdir(dirname(target), {recursive: true, mode: 0o700})
+      await writeFile(target, text, {flag: 'wx', mode: 0o400})
+    }
+    if (classify && !tests.length) return problem('维护检查要求至少一个获批的 .test.mjs 测试文件')
+    for (const path of syntax) {
+      const kind = types.get(extname(path))
+      if (kind === 'JSON') continue
+      const result = await isolated(work, kind, path, stop)
+      if (!result.ok) return problem(path + ' ' + kind + ' 语法检查未通过。' + result.output)
+    }
+    let total = 0
+    const failures = [], names = []
+    for (const path of tests) {
+      const result = await isolated(work, 'test', path, stop, classify, collectNames)
+      if (result.classification === 'assertion') {
+        failures.push(path+' '+result.output)
+        continue
+      }
+      if (!result.ok) return problem(path + ' ' + result.output)
+      if (collectNames) names.push(...result.names)
+      total += result.count
+    }
+    if (stop.aborted) return problem('检查已取消或超时')
+    if (failures.length) return {ok:false, classification:'assertion', output:failures.join('\n').slice(0, 2000)}
+    const output = [
+      syntax.length ? '语法与解析检查通过 ' + syntax.length + ' 个文件。' : '',
+      syntax.some(p => types.get(extname(p)) === 'TypeScript') ? 'TypeScript 仅检查可擦除语法，不检查类型。' : '',
+      assets.length ? '仅作为材料读取，未验收内容或外观的文件有 ' + assets.join('、') + '。' : '',
+      total ? 'node:test 共 ' + total + ' 项通过，运行了 ' + tests.length + ' 个测试文件。'
+        : '本阶段没有运行 node:test，不能据此确认功能通过。',
+    ].filter(Boolean).join('\n')
+    return {ok: Boolean(syntax.length), output: output.slice(0, 1500), ...(collectNames ? {names} : {})}
+  } catch {
+    return problem('检查未完成，请核对副本路径、文件权限和隔离运行环境')
+  } finally {
+    if (work) await rm(work, {recursive: true, force: true})
+  }
+}
