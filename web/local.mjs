@@ -1,6 +1,7 @@
 // Only a verified, cloud-disabled local Ollama is eligible for these project tasks.
 import http from 'node:http';
 
+export const LOCAL_PORT = 11985;
 const MODEL = 'qwen2.5:7b';
 const DIGEST = '845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e';
 const INSTRUCTIONS = {
@@ -57,7 +58,7 @@ function requestBody(messages, task) {
 function localJSON(path, signal, body) {
   return new Promise((resolve, reject) => {
     const req = http.request({
-      host: '127.0.0.1', port: 11984, path, agent: false, signal,
+      host: '127.0.0.1', port: LOCAL_PORT, path, agent: false, signal,
       method: body ? 'POST' : 'GET',
       headers: body ? { 'Content-Type': 'application/json' } : {},
     }, res => {

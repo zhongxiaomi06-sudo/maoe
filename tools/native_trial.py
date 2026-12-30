@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -88,22 +89,41 @@ def trial(session, url, mode):
     assert run["status"] == "complete"
 
 
-def main(mode):
+def voice_overlay(delivery_dir):
+    """Only the fixed MAOE launcher's managed provider, never a caller-supplied profile."""
+    home = Path.home() / ".maoe-independent/profile"
+    if delivery_dir is None:
+        raise ValueError("private voice job required")
+    for place in (home, Path(delivery_dir)):
+        if (
+            not place.is_dir()
+            or place.resolve() != place
+            or place.stat().st_uid != os.getuid()
+            or place.stat().st_mode & 0o077
+        ):
+            raise ValueError("private voice job required")
+    return {"id": "credentials", "config": {"dshHome": str(home), "watch": False}}
+
+
+@contextmanager
+def live_host(*, delivery_dir=None, voice_profile=False):
     node = shutil.which("node")
-    dsh = Path(
-        os.environ.get("DSH_BIN", ROOT / "native/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js")
-    ).resolve(strict=True)
+    packaged = ROOT / "native/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js"
+    dsh = Path(packaged if voice_profile else os.environ.get("DSH_BIN", packaged)).resolve(
+        strict=True
+    )
     with TemporaryDirectory(prefix="maoe-trial-") as temp:
         patch = Path(temp) / "overlay.yml"
-        patch.write_text(
-            json.dumps([{"insert": [{"id": "maoe", "name": str(ROOT / "native/index.mjs")}]}])
-        )
+        overlay = [{"insert": [{"id": "maoe", "name": str(ROOT / "native/index.mjs")}]}]
+        if voice_profile:
+            overlay.append(voice_overlay(delivery_dir))
+        patch.write_text(json.dumps(overlay))
         env = dict(
             PATH=str(Path(node).parent) + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
             HOME=str(Path.home()),
             TMPDIR=temp,
             DSH_HOME=temp + "/.dsh",
-            MAOE_DELIVERY_DIR=temp + "/records",
+            MAOE_DELIVERY_DIR=str(delivery_dir) if delivery_dir else temp + "/records",
             MAOE_DSH_BIN=str(dsh),
             MAOE_ARK_PROFILE="1",
             DSH_TELEMETRY_DISABLED="1",
@@ -118,9 +138,7 @@ def main(mode):
             start_new_session=True,
         )
         try:
-            url = launch_address(child)
-            with sync_playwright() as client:
-                trial(client.request.new_context(), url, mode)
+            yield launch_address(child)
         finally:
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGTERM)
@@ -129,6 +147,11 @@ def main(mode):
                 except subprocess.TimeoutExpired:
                     os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
+
+
+def main(mode, *, run_trial=trial, delivery_dir=None):
+    with live_host(delivery_dir=delivery_dir) as url, sync_playwright() as client:
+        run_trial(client.request.new_context(), url, mode)
 
 
 if __name__ == "__main__":

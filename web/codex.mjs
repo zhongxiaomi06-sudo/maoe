@@ -1,10 +1,15 @@
-// Codex CLI JSONL (0.162.1). Use its ChatGPT login, never an API client or shared thread.
+// Codex CLI JSONL. Use its ChatGPT login, never an API client or shared thread.
 import childProcess from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 
-const MODEL = 'gpt-6.1-terra';
+const MODEL = 'gpt-6.3-astra';
+// The standalone installation can predate the model catalog shipped with ChatGPT.
+// Select one client before probing. Never retry with another client or model.
+const DESKTOP = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+const CLI = process.platform === 'darwin' && existsSync(DESKTOP) ? DESKTOP : 'codex';
 const DISABLED = [
   'shell_tool', 'unified_exec', 'shell_snapshot', 'code_mode', 'code_mode_host',
   'apps', 'plugins', 'remote_plugin', 'hooks', 'browser_use', 'in_app_browser',
@@ -13,7 +18,7 @@ const DISABLED = [
   'standalone_web_search', 'unbounded_connection_retries',
 ];
 const SETTINGS = [
-  'model_provider="openai"', 'model_reasoning_effort="low"', 'approval_policy="never"',
+  'model_provider="openai"', 'approval_policy="never"',
   'web_search="disabled"', 'agents.enabled=false', 'tools.update_plan.enabled=false',
   'tools.experimental_request_user_input.enabled=false',
   'project_doc_max_bytes=0', 'skills.bundled.enabled=false', 'cloud.skills.enabled=false',
@@ -47,7 +52,7 @@ function count(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
-function transcript() {
+function transcript(deep) {
   let stage = 'thread.started';
   let text;
   let result;
@@ -73,7 +78,7 @@ function transcript() {
       if (item?.type !== 'agent_message') throw failure('TOOL_DENIED');
       if (event.type !== 'item.completed') return;
       if (typeof item.text !== 'string' || !item.text.trim()) throw failure('PROTOCOL');
-      if (Buffer.byteLength(item.text) > 8192) throw failure('LIMIT');
+      if (Buffer.byteLength(item.text) > (deep ? 64 * 1024 : 8192)) throw failure('LIMIT');
       text = item.text.trim();
       return;
     }
@@ -112,14 +117,14 @@ function systemProxy() {
   return {};
 }
 // A separate process group lets cancellation also stop the native child of the npm launcher.
-function run(base, args, prompt, signal) {
+function run(base, args, prompt, signal, deep) {
   if (signal.aborted) throw failure('TIMEOUT');
   return new Promise((resolve, reject) => {
-    const child = childProcess.spawn('codex', args, {
+    const child = childProcess.spawn(CLI, args, {
       cwd:join(base,'work'), shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...systemProxy(), HOME:join(base,'home'), CODEX_HOME:join(base,'profile'), PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin' },
     });
-    const log = prompt ? transcript() : null;
+    const log = prompt ? transcript(deep) : null;
     let stdout = '';
     let stderr = '';
     let bytes = 0;
@@ -183,7 +188,7 @@ function run(base, args, prompt, signal) {
   });
 }
 
-async function isolated({ prompt, model, signal } = {}) {
+async function isolated({ prompt, model, signal, deep } = {}) {
   if (signal?.aborted) throw failure('TIMEOUT');
   let cwd;
   try {
@@ -195,7 +200,11 @@ async function isolated({ prompt, model, signal } = {}) {
     const deadline = ms => signal
       ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
     await run(cwd, ['login', 'status'], undefined, deadline(5000));
-    if (prompt) return await run(cwd, [...ARGS, '--model', model, '-'], prompt, deadline(60_000));
+    if (prompt) {
+      const effort = deep ? 'high' : 'low';
+      const args = [...ARGS, '-c', `model_reasoning_effort="${effort}"`, '--model', model, '-'];
+      return await run(cwd, args, prompt, deadline(deep ? 540_000 : 60_000), deep);
+    }
   } finally {
     if (cwd) await rm(cwd, { recursive: true, force: true });
   }
@@ -203,17 +212,18 @@ async function isolated({ prompt, model, signal } = {}) {
 
 export async function probeCodex() {
   const ready = await isolated().then(() => true, () => false);
-  return { ready, model: MODEL, via: 'Codex CLI · ChatGPT' };
+  return { ready, model: MODEL, via: CLI === DESKTOP ? 'Codex CLI · ChatGPT 桌面版' : 'Codex CLI · ChatGPT' };
 }
 
-export async function callCodex({ prompt, model = MODEL, signal } = {}) {
+export async function callCodex({ prompt, model = MODEL, signal, deep = false } = {}) {
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.includes('\0') ||
       typeof model !== 'string' || !/^gpt-[a-z0-9][a-z0-9.-]{0,63}$/.test(model)) {
     throw failure('PROTOCOL');
   }
-  if (Buffer.byteLength(prompt) > 24_576) throw failure('LIMIT');
+  if (typeof deep !== 'boolean') throw failure('PROTOCOL');
+  if (Buffer.byteLength(prompt) > (deep ? 48 * 1024 : 24_576)) throw failure('LIMIT');
   try {
-    return await isolated({ prompt, model, signal });
+    return await isolated({ prompt, model, signal, deep });
   } catch (error) {
     const known = ['AUTH', 'TIMEOUT', 'UNAVAILABLE', 'PROTOCOL', 'TOOL_DENIED', 'LIMIT', 'NETWORK'];
     throw failure(known.includes(error?.code) ? error.code : 'UNAVAILABLE');

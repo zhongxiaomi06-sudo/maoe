@@ -6,6 +6,15 @@ import {deliberate,validateInput,maxCalls} from './council.mjs'
 const MAX_BYTES = 64 * 1024
 const chatTasks = new Set(['discuss', 'draft', 'plan', 'edit', 'review'])
 export const assets = new Map([
+  ['/projects.html', 'text/html'],
+  ['/projects.js', 'text/javascript'],
+  ['/projects.css', 'text/css'],
+  ['/speech.html','text/html'],
+  ['/speech.js','text/javascript'],
+  ['/speech.css','text/css'],
+  ['/research.html','text/html'],
+  ['/research.js','text/javascript'],
+  ['/research.css','text/css'],
   ['/index.html', 'text/html'],
   ['/meeting-proof.json','application/json; charset=utf-8'],
   ['/meeting.js', 'text/javascript'],
@@ -73,9 +82,10 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
       return fail(403, '仅允许本机同源访问')
     }
 
-    if (path === '/api/delivery') {
-      if(!gate.delivery)return fail(503,'OFFLINE')
-      if(req.method!=='POST'||from!==origin.origin||req.headers['x-maoe-request']!=='delivery')return fail(403,'ORIGIN')
+    if (path === '/api/delivery' || path === '/api/research' || path === '/api/projects' || path === '/api/cards' || path === '/api/intake' || path === '/api/speech' || path === '/api/media') {
+      const service=path.slice(5)
+      if(!gate[service])return fail(503,'OFFLINE')
+      if(req.method!=='POST'||from!==origin.origin||req.headers['x-maoe-request']!==service)return fail(403,'ORIGIN')
       if(req.headers['content-type']!=='application/json')return fail(415,'INPUT')
       const chunks=[]
       let size=0,value
@@ -83,16 +93,25 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
       try{
         for await(const chunk of req.iterator({destroyOnReturn:false})){
           size+=chunk.length
-          if(size>32000)return fail(413,'INPUT')
+          if(size>(service==='media'?2_801_024:32000))return fail(413,'INPUT')
           chunks.push(chunk)
         }
         value=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)))
       }catch{return fail(400,'INPUT')}
       finally{req.setTimeout(0)}
       try{
-        return send(res,200,await gate.delivery.request(value))
+        if(service==='speech'){
+          if(!value||typeof value!=='object'||Array.isArray(value)||Object.hasOwn(value,'sign'))return fail(400,'INPUT')
+          value.sign=req.headers['x-maoe-voice-sign']
+        }
+        return send(res,200,await gate[service].request(value))
       }catch(err){
-        const code=['BUSY','STALE','CHANGED','INPUT','SENSITIVE','MISSING','OFFLINE','ROUTES','DEPENDENCY'].includes(err?.code)?err.code:'STORAGE'
+        if(service==='intake'){
+          const code=['INPUT','STALE','CHANGED','PARKED','SENSITIVE','BUSY','SCOPE'].includes(err?.code)?err.code:'UNAVAILABLE'
+          return fail(['STALE','BUSY'].includes(code)?409:400,code)
+        }
+        const code=['BUSY','STALE','CHANGED','INPUT','SENSITIVE','MISSING','OFFLINE','ROUTES','DEPENDENCY',
+          'CLOSED','UNBOUND','CLI','ADAPTER','INVENTORY','APPROVAL','MISSING_KEY','AUTH','QUOTA','PENDING','UNCERTAIN','PROTOCOL','RATE_LIMIT','NETWORK','TIMEOUT','UNAVAILABLE'].includes(err?.code)?err.code:'STORAGE'
         return fail(['BUSY','STALE'].includes(code)?409:400,code)
       }
     }
@@ -109,7 +128,7 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
       if(req.headers['content-type']!=='application/json') return fail(415,'需要 JSON')
       const id=req.headers['x-maoe-ticket']
       if(!(tickets.get(id)>Date.now())||!tickets.delete(id))return fail(409,'确认已过期，请重新预览')
-      if(active||gate.delivery?.busy())return fail(429,'已有会审或交付进行中')
+      if(active||gate.cards?.writing()||gate.projects?.busy()||gate.delivery?.busy()||gate.research?.busy())return fail(429,'已有会审或交付进行中')
       if(!engine.profiles.every(p=>p.ready))return fail(503,'三方入口未就绪，本次未发出')
       let input
       req.setTimeout(10000,()=>req.destroy())
@@ -124,7 +143,7 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
         if(!validateInput(input))throw Error()
       }catch{return fail(400,'请提供原文和审阅要求')}
       finally{req.setTimeout(0)}
-      if(active||gate.delivery?.busy())return fail(429,'已有会审或交付进行中')
+      if(active||gate.cards?.writing()||gate.projects?.busy()||gate.delivery?.busy()||gate.research?.busy())return fail(429,'已有会审或交付进行中')
       active=gate.council=true
       const ac=new AbortController()
       res.on('close',()=>ac.abort())
@@ -172,12 +191,24 @@ export function createHandler(status, origin, directory, infer, engine, gate={},
     }
     if (req.method !== 'GET') return fail(405, '仅支持 GET 请求')
     if (path === '/api/status') return send(res, 200, status)
+    if (path === '/api/billing' && gate.billing && req.headers['x-maoe-request']==='billing'){
+      try{return send(res,200,await gate.billing())}catch{return fail(503,'UNAVAILABLE')}
+    }
     const file = path === '/' ? '/index.html' : path
     if (!assets.has(file)) return fail(404, '页面不存在')
     try {
       const handle = await open(new URL(file.slice(1), directory), constants.O_RDONLY | constants.O_NOFOLLOW)
       try {
-        return send(res, 200, await handle.readFile(), assets.get(file))
+        const body=await handle.readFile()
+        if(path==='/research.html'||path==='/speech.html'){
+          // The official owner-only DSH panel is the sole embedding origin.
+          res.writeHead(200,{...headers,'Content-Type':'text/html; charset=utf-8',
+            'X-Frame-Options':'SAMEORIGIN',
+            'Content-Security-Policy':headers['Content-Security-Policy'].replace("frame-ancestors 'none'","frame-ancestors 'self'")+
+              (path==='/speech.html'?'; media-src blob:':'')})
+          return res.end(body)
+        }
+        return send(res, 200, body, assets.get(file))
       } finally {
         await handle.close()
       }

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>研究与讨论 · MAOE</title>
+<link rel="icon" href="logo.svg"><link rel="stylesheet" href="research.css">
+<script src="research.js" defer></script>
+</head>
+<body>
+<header><a id="home" href="/" target="_top"><img src="logo.svg" width="29" height="28" alt="">MAOE</a>
+<span>研究与讨论</span><div class="grow"></div>
+<button id="history">历史讨论</button><button id="new">＋ 新讨论</button></header>
+<main id="reader"><section id="content" aria-label="讨论内容"></section></main>
+<footer id="desk">
+<form id="composer">
+<div id="quote" hidden></div>
+<textarea id="message" rows="2" maxlength="10000" required aria-label="输入需求或追问" placeholder="粘贴原始需求，仓库和审查文档的完整路径各占一行"></textarea>
+<div class="controls"><select id="person" aria-label="回应者"><option value="all">三方分别回应</option><option value="deepseek">DeepSeek</option><option value="kimi">Kimi</option><option value="codex">Codex</option></select><small id="cost"></small><span class="grow"></span><button id="submit" type="submit" class="primary">查找材料</button></div>
+</form>
+<div id="notice" role="status"></div>
+</footer>
+<dialog id="drawer" aria-labelledby="heading"><div class="dialogTop"><h2 id="heading"></h2><span class="grow"></span><button id="close" aria-label="关闭">×</button></div><div id="panel"></div></dialog>
+<noscript>请启用 JavaScript 打开研究讨论。</noscript>
+</body></html>

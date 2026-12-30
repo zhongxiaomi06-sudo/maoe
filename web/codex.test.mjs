@@ -53,7 +53,7 @@ test('probe is status only and requires ChatGPT, with no API-key fallback', asyn
   const fake = stub(t);
   const probe = await probeCodex();
   assert.equal(probe.ready, true);
-  assert.equal(probe.model, 'gpt-6.1-terra');
+  assert.equal(probe.model, 'gpt-6.3-astra');
   assert.ok(probe.via.includes('Codex'));
   fake.status = 'Logged in using an API key - private';
   assert.equal((await probeCodex()).ready, false);
@@ -68,7 +68,10 @@ test('empty disposable cwd, bounded execution, no inherited tokens, text and usa
   });
   assert.equal(fake.calls.length, 2);
   const { cmd, args, options, stdin, files } = fake.calls.at(-1);
-  assert.equal(cmd, 'codex');
+  const desktop = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+  assert.equal(cmd, process.platform === 'darwin' && existsSync(desktop) ? desktop : 'codex');
+  assert.equal(fake.calls[0].cmd, cmd);
+  assert.equal(args[args.indexOf('--model') + 1], 'gpt-6.3-astra');
   assert.deepEqual(files, []);
   assert.equal(existsSync(options.cwd), false);
   assert.equal(options.shell, false);
@@ -88,6 +91,26 @@ test('empty disposable cwd, bounded execution, no inherited tokens, text and usa
   for (const key of ['apps', 'plugins', 'hooks', 'shell_tool', 'multi_agent', 'memories', 'view_image']) {
     assert.equal(args[args.indexOf(key) - 1], '--disable', key);
   }
+});
+
+test('deep research asks the isolated client for high effort, preserving strict input and output limits', async t => {
+  const fake = stub(t);
+  const prompt = '读'.repeat(16384);
+  const response = '答'.repeat(6000);
+  fake.result = events(thread, start, item('agent_message', response), complete);
+  await assert.rejects(callCodex({prompt, deep: 'high'}), {code: 'PROTOCOL'});
+  await assert.rejects(callCodex({prompt: prompt + 'x', deep: true}), {code: 'LIMIT'});
+  assert.equal(fake.calls.length, 0);
+  const result = await callCodex({prompt, deep: true});
+  assert.equal(result.text, response);
+  assert.equal(result.model, null);
+  const {args, stdin} = fake.calls.at(-1);
+  assert.equal(stdin, prompt);
+  assert.ok(args.includes('model_reasoning_effort="high"'));
+  assert.ok(!args.includes('model_reasoning_effort="low"'));
+  assert.ok(args.includes('web_search="disabled"') && args.includes('read-only'));
+  fake.result = events(thread, start, item('agent_message', '答'.repeat(22000)), complete);
+  await assert.rejects(callCodex({prompt, deep: true}), {code: 'LIMIT'});
 });
 
 test('bound diagnostics too, stop reconnects, never include diagnostics in errors', async t => {

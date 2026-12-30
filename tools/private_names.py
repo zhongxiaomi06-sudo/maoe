@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 def contains_private_name(text):
-    path = Path(__file__).resolve().parents[1] / ".maoe/private-names.txt"
+    path = Path.home() / ".maoe-independent/private-names.txt"
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:

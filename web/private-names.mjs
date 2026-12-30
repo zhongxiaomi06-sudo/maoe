@@ -1,9 +1,11 @@
+import {homedir} from 'node:os'
+import {join} from 'node:path'
 // Server only. Never include this local list in Web assets or model prompts.
 import {readFileSync} from 'node:fs'
 
 function loadNames(){
   try{
-    return readFileSync(new URL('../.maoe/private-names.txt',import.meta.url),'utf8')
+    return readFileSync(join(homedir(),'.maoe-independent','private-names.txt'),'utf8')
       .split(/\r?\n/).map(v=>v.trim()).filter(Boolean).sort((a,b)=>b.length-a.length)
   }catch(error){
     if(error.code==='ENOENT')return []
