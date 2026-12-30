@@ -116,6 +116,7 @@ export const face=Object.freeze({
     return Buffer.isBuffer(b)&&row.before!==row.after&&sha(b)===row.after
   },
   project:projectFace,source:root=>join(root,'opencard'),manifest:faceManifest,
+  auditImports:async input=>(await import('./face-dependencies.mjs')).auditImports(input),
   prepare:async(...args)=>(await import('./locked-packages.mjs')).preparePackages(...args),
   compile:async input=>(await import('./build.mjs')).buildFace(input)
 })
