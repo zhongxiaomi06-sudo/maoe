@@ -11,10 +11,10 @@ import { pathToFileURL } from 'node:url'
 
 const HOST = '127.0.0.1'
 export async function startServer({
-  port = 4827, dshBin = legacyBin,
+  port = 4858, dshBin = legacyBin,
   paid = process.env.MAOE_COUNCIL === '1', fixture,
   directory = new URL('./', import.meta.url), infer = localChat,
-  deliveryDir = paid && !fixture && port===4827 ? join(homedir(),'.maoe-deliveries') : null,
+  deliveryDir = paid && !fixture && port===4858 ? join(homedir(),'.maoe-independent','replay') : null,
 } = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('端口无效')
   const harness = await loadHarness(dshBin).catch(() => null)
@@ -81,7 +81,7 @@ export async function startServer({
 if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
   try {
     const preview = await startServer({
-      port: Number(process.env.PORT ?? 4827), dshBin: legacyBin,
+      port: Number(process.env.PORT ?? 4858), dshBin: legacyBin,
       deliveryDir: process.env.MAOE_DELIVERY_DIR || undefined,
     })
     console.log('MAOE ' + preview.status.host + ' ' + preview.status.version + ' ' + preview.url)

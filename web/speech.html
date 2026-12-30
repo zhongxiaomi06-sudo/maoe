@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>配音台 · MAOE</title>
+<link rel="icon" href="logo.svg">
+<link rel="stylesheet" href="speech.css">
+<script src="speech.js" defer></script>
+</head>
+<body>
+<header>
+  <a href="./" aria-label="返回 MAOE 项目空间"><img src="logo.svg" width="30" height="29" alt="">MAOE</a>
+  <span>LipVoice</span>
+  <button type="button" id="account" aria-controls="access" aria-expanded="false">正在检查连接</button>
+</header>
+<main>
+  <div id="access" hidden>
+    <label for="sign">临时签名</label>
+    <input id="sign" type="password" maxlength="256" autocomplete="off" spellcheck="false" placeholder="可留空，使用 Harness 已配置的签名">
+    <button type="button" id="connect" hidden>验证并保存到本机</button>
+    <small>默认只用一次，发送后清空。选择保存会先查询音色验证，再写入本机 Harness 凭据文件。请勿在台词里填写签名。</small>
+    <span id="accessStatus" role="status"></span>
+  </div>
+  <h1>配音台</h1>
+  <div class="workspace">
+    <section class="script" aria-label="台词编辑与试听">
+      <div class="row">
+        <label for="content">台词</label>
+        <small id="count">0 / 5,000</small>
+      </div>
+      <textarea id="content" maxlength="5000" placeholder="写下想听到的第一句话…" spellcheck="false"></textarea>
+      <section class="output" aria-label="录音">
+        <div class="row">
+          <h2 id="take">试听</h2>
+          <a id="download" hidden>下载录音</a>
+        </div>
+        <div id="empty">
+          <svg viewBox="0 0 42 28" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 12v4m6-9v14m6-18v22m6-15v8m6-12v16m6-13v10m6-7v4"/>
+          </svg>
+          录音就绪后，在这里试听和下载
+        </div>
+        <audio id="audio" controls preload="metadata" hidden></audio>
+        <div id="listening" hidden>
+          <div class="listenRow">
+            <button id="listen" type="button" aria-describedby="listenNote" aria-controls="listenResult" disabled>用方舟听审</button>
+            <small id="listenNote"></small>
+          </div>
+          <p id="listenResult" role="status"></p>
+        </div>
+      </section>
+    </section>
+    <section class="controls" aria-label="配音设置">
+      <fieldset id="settings" disabled>
+        <label for="model">语音模型</label>
+        <select id="model"></select>
+        <div hidden id="directionField">
+          <label for="direction">演绎提示（可选）</label>
+          <input id="direction" autocomplete="off" maxlength="100" placeholder="例如压低声音，句尾稍作停顿">
+        </div>
+        <div hidden id="accentField">
+          <label for="accent">方言或口音</label>
+          <select id="accent"></select>
+        </div>
+        <div hidden id="languageField">
+          <label for="lang">语言</label>
+          <select id="lang">
+            <option value="ZH">中文</option><option value="EN">英语</option><option value="JA">日语</option>
+            <option value="AR">阿拉伯语</option><option value="ES">西班牙语</option>
+          </select>
+        </div>
+        <div class="row">
+          <label for="speaker">音色</label>
+          <button id="speakers" aria-expanded="false" aria-controls="library">我的音色</button>
+        </div>
+        <input id="speaker" placeholder="输入音色 ID 或从我的音色中选择" maxlength="256" autocomplete="off" spellcheck="false">
+        <small id="selected" hidden></small>
+        <div id="library" hidden>
+          <div id="list"></div>
+          <div class="row">
+            <button id="prev">上一页</button><small id="page"></small><button id="next">下一页</button>
+          </div>
+        </div>
+        <div class="row">
+          <label for="speed">语速</label>
+          <output id="rate" for="speed">1.00 ×</output>
+        </div>
+        <input type="range" id="speed" min="0.5" max="1.5" step="0.05" value="1">
+      </fieldset>
+      <div class="billing">
+        <p id="estimate" aria-live="polite">先检查已有录音和预计用量。</p>
+        <div id="approval" hidden>
+          <label for="limit">本次可用会员字符上限</label>
+          <input id="limit" type="number" min="0" step="1" value="0" inputmode="numeric" autocomplete="off">
+          <small>请核对会员剩余额度后填写。填 0 只取已有录音。</small>
+        </div>
+        <button id="action" disabled>检查用量</button>
+        <p id="message" role="status"></p>
+      </div>
+    </section>
+  </div>
+  <noscript>请启用 JavaScript 使用配音台。</noscript>
+</main>
+</body>
+</html>

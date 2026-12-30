@@ -1,0 +1,45 @@
+function storyPanel(p,epoch){
+  const box=el('section'),out=el('div'),msg=el('p'),run=el('button','检测故事结构','primary')
+  msg.setAttribute('role','status')
+  box.append(el('h3','故事结构'),el('p','仅做静态覆盖检查，不证明运行结果或视觉体验，不调用模型。'),run,msg,out)
+  run.addEventListener('click',async()=>{
+    if(run.disabled||epoch!==serial||selected()!==p.id)return
+    run.disabled=true
+    out.replaceChildren()
+    msg.textContent='正在检测…'
+    try{
+      const r=await request({id:p.id,action:'story',version:p.version})
+      if(epoch!==serial||selected()!==p.id)return
+      if(r.id!==p.id||r.version!==p.version)throw Error('回执版本不匹配，请刷新项目后重试。')
+      msg.textContent='检测完成 · 指纹 '+r.fingerprint
+      const a=r.audit,s=a.stats
+      out.append(el('p','文本 '+s.texts+' · 匹配 '+s.matched+' · 章节 '+s.chapters+' · 逻辑图／素材 '+s.assets+' · 已用 '+s.used+' · 背景 '+s.backgrounds))
+      for(const story of a.stories){
+        const d=el('details'),chs=[...story.chapters].sort((x,y)=>x.number-y.number)
+        d.append(el('summary','故事 '+story.id+' · '+chs.length+' 章'))
+        for(const c of chs){
+          const card=el('div',undefined,'note'),issues=c.issues||[]
+          card.append(el('b','第 '+c.number+' 章 · '+({main:'主线',branch:'分支',ending:'结局',extra:'番外'}[c.type]||c.type)))
+          card.append(el('p','覆盖键：'+(c.keys||[]).join('、')+'\n逻辑图／素材：'+(c.assets||[]).join('、')+'\n位置：第 '+c.line+' 行 · 问题 '+issues.length+' 项'))
+          if(issues.length){const ul=el('ul');for(const x of issues)ul.append(el('li',String(x)));card.append(ul,el('p','修复提示：按上述行号定位源文件，核对覆盖键、章节衔接及逻辑图引用，修改后重新检测。'))}
+          d.append(card)
+        }
+        out.append(d)
+      }
+      if(a.findings.length){
+        const d=el('details'),ul=el('ul')
+        d.append(el('summary','汇总问题 '+a.findings.length+' 项'))
+        for(const f of a.findings)ul.append(el('li',f.priority+' · '+f.code+' · '+f.source+' 第 '+f.line+' 行'))
+        d.append(ul,el('p','修复提示：按优先级和来源行号逐项修正，保留指纹以便追溯复测。'))
+        out.append(d)
+      }
+      const files=el('details'),ul=el('ul')
+      files.append(el('summary','检测文件 '+r.files.length+' 份（可追溯哈希）'))
+      for(const f of r.files)ul.append(el('li',f.path+' · '+f.sha256))
+      files.append(ul)
+      out.append(files)
+    }catch(e){if(epoch===serial&&selected()===p.id)msg.textContent=e.message}
+    finally{if(epoch===serial&&selected()===p.id)run.disabled=false}
+  })
+  return box
+}

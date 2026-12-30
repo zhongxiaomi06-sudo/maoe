@@ -39,7 +39,7 @@ def launch_address(process):
 
 
 @contextmanager
-def host(local=False):
+def host(local=False, *, research_snapshot=None):
     node = shutil.which("node")
     binary = Path(
         os.environ.get("DSH_BIN", ROOT / "native/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js")
@@ -62,6 +62,13 @@ def host(local=False):
         overlay[1]["config"] = {"provider": "maoe-local", "model": "qwen2.5:7b"}
     with TemporaryDirectory(prefix="maoe-native-") as folder:
         home = Path(folder).resolve()
+        if research_snapshot is not None:
+            directory = home / ".maoe-deliveries"
+            directory.mkdir(mode=0o700)
+            (directory / "research").mkdir(mode=0o700)
+            (directory / "research/maoe_research.json").write_text(
+                json.dumps(research_snapshot, ensure_ascii=False)
+            )
         patch = home / "test.yml"
         patch.write_text(json.dumps(overlay, ensure_ascii=False))
         env = {

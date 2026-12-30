@@ -41,7 +41,7 @@ const input = createInterface({ input: process.stdin })
 let server
 try {
   server = await startServer({ port: 0, paid: true, fixture, deliveryDir })
-  if (server.status.host !== 'dsh' || !server.status.delivery || server.url.port === '4827') {
+  if (server.status.host !== 'dsh' || !server.status.delivery || server.url.port === '4858') {
     throw Error('Expected isolated DSH delivery server')
   }
   console.log(JSON.stringify({ url: server.url.origin }))
