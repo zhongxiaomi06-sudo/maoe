@@ -60,6 +60,8 @@ function renderNav(){
   $('#nav').innerHTML=`<div class="brand"><img src="logo.svg" alt="">MAOE${tool('side','panel-left','收起项目栏')}</div>
     <div class="navMain">
     ${status.native?'<a href="/" class="navitem" style="text-decoration:none">← 返回 DeepSeek Harness</a>':''}
+    ${status.research?'<a href="research.html" class="navitem" style="text-decoration:none">'+I('network',17)+' 研究与讨论</a>':''}
+    ${status.speech?'<a href="speech.html" class="navitem" style="text-decoration:none">'+I('mic',17)+' 独立配音</a>':''}
     ${btn('new','新建项目','plus','new',18)}
     ${btn('search','搜索<kbd>⌘ K</kbd>','search','navitem search',18)}
     <div class="label">当前项目</div>

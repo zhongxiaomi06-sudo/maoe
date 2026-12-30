@@ -14,9 +14,9 @@ const official = {
   baseURL: 'https://api.deepseek.com', key: 'DEEPSEEK_API_KEY',
 }
 
-export async function readKey(parse, ref) {
+export async function readKey(parse, ref, activeMAOE = false) {
   // Match DSH's owner-only file policy. Do not fall back to shell or project variables.
-  const path = join(homedir(), '.dsh', '.credentials.yaml')
+  const path = join(homedir(), activeMAOE === true ? '.maoe-dsh' : '.dsh', '.credentials.yaml')
   try {
     const handle = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     try {

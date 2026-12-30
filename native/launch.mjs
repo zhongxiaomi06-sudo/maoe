@@ -119,7 +119,7 @@ async function run(){
       return res.json()
     }
     const status=await request('status')
-    if(!status.native||!status.delivery||!status.council||status.version!=='0.3.0-rc.4')throw Error('host')
+    if(!status.native||!status.delivery||!status.council||!status.research||status.version!=='0.3.0-rc.4')throw Error('host')
     console.log('Verified signed launch, owner and MAOE plugin',status)
     if(status.local){
       const reply=await request('chat',{method:'POST',body:JSON.stringify({
@@ -129,7 +129,7 @@ async function run(){
     }
     return
   }
-  console.log('已启动 http://127.0.0.1:4827/  ·  点击左侧 MAOE · 自动交付。保留此窗口，按 Control + C 停止。')
+  console.log('已启动 http://127.0.0.1:4827/  ·  点击聊天输入框旁的「协作」选择模式。保留此窗口，按 Control + C 停止。')
   const [code]=await exited
   if(!closing&&code!==0)process.exitCode=1
 }
