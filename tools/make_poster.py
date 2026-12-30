@@ -164,41 +164,68 @@ def build() -> None:
     draw = ImageDraw.Draw(img)
     _draw_grid(draw, PX_W, PX_H)
 
+    # ============== 顶部铭牌：队名 + 作品名 ==============
+    plate_h = 220
+    draw.rectangle([0, 0, PX_W, plate_h], fill=(4, 8, 22))
+    # 左竖色条
+    draw.rectangle([0, 0, 28, plate_h], fill=ACCENT)
+
+    label_font = _find_font(48)
+    name_font = _find_font(96, bold=True)
+    # 左侧：队名
+    draw.text((90, 38), "TEAM 队名", font=label_font, fill=TEXT_DIM)
+    draw.text((90, 96), "Workflow", font=name_font, fill=TEXT)
+    # 右侧：作品名
+    right_anchor = PX_W - 90
+    work_title = "MAOE"
+    work_bbox = name_font.getbbox(work_title)
+    work_w = work_bbox[2] - work_bbox[0]
+    draw.text((right_anchor - work_w, 96), work_title, font=name_font, fill=ACCENT_2)
+    label = "PROJECT 作品名"
+    label_bbox = label_font.getbbox(label)
+    draw.text((right_anchor - (label_bbox[2] - label_bbox[0]), 38), label, font=label_font,
+              fill=TEXT_DIM)
+    # 底部细分隔
+    draw.rectangle([0, plate_h - 6, PX_W, plate_h], fill=ACCENT)
+
     # ============== Header ==============
     title_font = _find_font(220, bold=True)
     sub_font = _find_font(96)
     badge_font = _find_font(64)
     h1 = "MAOE"
-    draw.text((140, 120), h1, font=title_font, fill=TEXT)
+    draw.text((140, 120 + plate_h + 80), h1, font=title_font, fill=TEXT)
 
     # accent block beside title
-    draw.rectangle([140 + 700, 120 + 40, 140 + 700 + 24, 120 + 240], fill=ACCENT)
+    draw.rectangle(
+        [140 + 700, 120 + plate_h + 80 + 40, 140 + 700 + 24, 120 + plate_h + 80 + 280],
+        fill=ACCENT,
+    )
 
     draw.text(
-        (140, 380),
+        (140, 380 + plate_h + 80),
         "Multi-Agent Dynamic Orchestration Engine",
         font=sub_font,
         fill=ACCENT,
     )
     draw.text(
-        (140, 510),
+        (140, 510 + plate_h + 80),
         "Skill 原生工作流编译 · 三档候选 Pareto 调度 · 决策可追溯",
         font=_find_font(64),
         fill=TEXT_DIM,
     )
     draw.text(
-        (140, 620),
+        (140, 620 + plate_h + 80),
         "海聚英才 OPC 专项赛 · 极客组参赛项目",
         font=badge_font,
         fill=ACCENT_2,
     )
 
     # 主分割
-    draw.rectangle([140, 740, PX_W - 140, 752], fill=ACCENT)
+    draw.rectangle([140, 740 + plate_h + 80, PX_W - 140, 752 + plate_h + 80], fill=ACCENT)
 
     # ============== Section 1: 核心问题 ==============
     sec_font = _find_font(96, bold=True)
-    y = 820
+    y = 820 + plate_h + 80
     y = _section_title(draw, 140, y, "我们要解决的问题", sec_font)
     body_font = _find_font(54)
     y = _draw_paragraph(
