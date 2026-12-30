@@ -353,7 +353,9 @@ async def verify(data, evidence):
             return {**result, "changes": changes}
         finally:
             evidence["stage"] = "BROWSER_CLOSE"
-            await asyncio.wait_for(browser.close(), timeout=2)
+            # Chromium may still be draining the final screenshot on a busy host.
+            # The outer deadline and failure on an unconfirmed exit still apply.
+            await asyncio.wait_for(browser.close(), timeout=40)
             evidence["stage"] = "DRIVER_CLOSE"
 
 

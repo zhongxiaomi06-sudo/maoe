@@ -12,7 +12,7 @@ const preview = {action:'preview',input:{project:'demo',goal:'合成任务'}}
 const history = {action:'history'}
 test('owner-only recovery and local composition cannot be invoked by web clients',async()=>{
   const service=engineeringService({execute:async()=>assert.fail('owner action reached executor')})
-  for(const action of ['verifyFace','verifyHost','composeNative','probeTest','auditNative'])
+  for(const action of ['verifyFace','verifyHost','composeNative','probeTest','auditNative','auditEngineering'])
     await assert.rejects(service.request(order(action)),{code:'INPUT'})
   for(const action of ['retryReserved','retryAfterWait','retryFailedRepair','retryReviewedRepair','retryTruncated','retryTruncatedAfterWait','compose','planContinuation','continueOnce','auditReceipts','auditBaseline','auditFailures','auditDrift'])await assert.rejects(service.request(order(action)),{code:'INPUT'})
 })

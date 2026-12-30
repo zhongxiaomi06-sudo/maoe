@@ -78,6 +78,13 @@ test('a path matching an evidence name still requires a new approval and byte va
   assert.equal(r.stages[0],'VERIFY_EVIDENCE_INPUTS')
 })
 
+test('engineering-only plan puts incomplete index first and excludes platform and device',async()=>{
+  const r=await fixture({opts:{engineeringOnly:true,receipt:{partial:true}}})
+  assert.deepEqual(r.stages,['VERIFY_INDEX_COVERAGE','TEST_WHOLE_MODULE','VERIFY_BOTH_SURFACES'])
+  const full=await fixture({opts:{engineeringOnly:true,receipt:{partial:false}}})
+  assert.deepEqual(full.stages,['TEST_WHOLE_MODULE','VERIFY_BOTH_SURFACES'])
+})
+
 test('unresolved assets stay unresolved absent a matching offline proof and positive catalog evidence',async()=>{
   const extra={'src/config/SECRET.json':'{}'},inspection={ok:false,code:'ASSET_UNRESOLVED'}
   let calls=0

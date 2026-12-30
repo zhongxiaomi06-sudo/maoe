@@ -84,11 +84,12 @@ const reasons={
 // must stop instead of using another subscription call to repair the page.
 const failure=code=>({ok:false,report:reasons[code],
   ...(['DEPENDENCY','RUNNER','TIMEOUT'].includes(code)?{code:'UI_ENVIRONMENT'}:{})})
+export const uiHostStage=stage=>['DRIVER','LAUNCH','CONTEXT','PAGE','CONTEXT_CLOSE','BROWSER_CLOSE','DRIVER_CLOSE'].includes(stage)
 function decode(bytes,actions){
   const n=actions.length
   const {code,view,step,png,changes,cleanupFailed,stage}=JSON.parse(bytes)
   check(cleanupFailed===undefined||cleanupFailed===true)
-  if(code==='DEPENDENCY'&&['DRIVER','LAUNCH','CONTEXT','PAGE','CONTEXT_CLOSE','BROWSER_CLOSE','DRIVER_CLOSE'].includes(stage)){
+  if(code==='DEPENDENCY'&&uiHostStage(stage)){
     const result=failure(code)
     return {...result,stage,report:result.report+'（'+stage+'）'}
   }
@@ -142,8 +143,9 @@ function run(python,home,input,actions,signal){
       kill=setTimeout(()=>{if(child.pid)try{process.kill(-child.pid,'SIGKILL')}catch{}},2000)
     }
     const abort=()=>stop('CANCELLED')
-    // Chrome startup, two viewport deadlines, then context and browser cleanup.
-    const timeout=setTimeout(()=>stop('TIMEOUT'),42000)
+    // Keep both existing interaction deadlines. Reserve separate teardown time
+    // for the host. Cancellation and the enclosing order's deadline still win.
+    const timeout=setTimeout(()=>stop('TIMEOUT'),78000)
     signal?.addEventListener('abort',abort,{once:true})
     child.stdout.on('data',chunk=>{
       bytes+=chunk.length

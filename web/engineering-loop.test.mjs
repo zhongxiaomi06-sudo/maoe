@@ -1,7 +1,7 @@
 // All project, account, Git and model inputs are disposable test doubles. The
 // sandbox, Chromium, local Git, ZIP, patch and integrity checks are real.
 import assert from 'node:assert/strict'
-import {execFileSync,spawnSync} from 'node:child_process'
+import childProcess,{execFileSync,spawnSync} from 'node:child_process'
 import {createHash,generateKeyPairSync} from 'node:crypto'
 import {existsSync} from 'node:fs'
 import {cp,mkdir,mkdtemp,readFile,readdir,realpath,rm,stat,writeFile} from 'node:fs/promises'
@@ -293,6 +293,17 @@ test('029 auditNative checks a project locally without a challenge, platform, re
   const f=await nativeOrder('acceptNative')
   const fixture={...f.fixture,remote:async()=>assert.fail('unexpected remote')}
   const inspect=input=>engineer({action:'auditNative',approval:f.approval,input},fixture)
+  const local=input=>engineer({action:'auditEngineering',approval:f.approval,input},fixture)
+  const engineering=await local({project:true})
+  assert.equal(engineering.status,'checked')
+  assert.equal(engineering.stage,'ENGINEERING_CHECKS')
+  assert.equal(engineering.next,'VERIFY_BOTH_SURFACES')
+  assert.deepEqual(engineering.laterRequires,['PLATFORM_PROOF','DEVICE_PROOF'])
+  assert.equal(engineering.verifierChecked,false)
+  assert.equal(engineering.verifierPinned,undefined)
+  for(const k of ['accepted','authorized','canAccept','platform','device','testsExecuted','proofConsumed'])
+    assert.equal(engineering[k],false)
+  await assert.rejects(local({project:true,native:true}),{code:'INPUT'})
   const plan=await inspect({project:true})
   assert.equal(plan.scope,'project')
   assert.equal(plan.status,'checked')
@@ -305,12 +316,14 @@ test('029 auditNative checks a project locally without a challenge, platform, re
   const marker=JSON.stringify({pid:process.pid,action:'acceptNative',approval:f.approval})
   await writeFile(f.active,marker,{mode:0o600})
   assert.equal((await inspect({project:true})).status,'busy')
+  assert.equal((await local({project:true})).status,'busy')
   assert.equal(await readFile(f.active,'utf8'),marker)
   await rm(f.active)
   await f.unchanged()
   const archive=join(f.dir,'release','source.zip'),bytes=await readFile(archive)
   await writeFile(archive,Buffer.alloc(bytes.length))
   await assert.rejects(inspect({project:true}),{code:'CHANGED'})
+  await assert.rejects(local({project:true}),{code:'CHANGED'})
   assert.deepEqual(await readFile(archive),Buffer.alloc(bytes.length))
   await writeFile(archive,bytes)
   await f.unchanged()
@@ -354,6 +367,18 @@ test('029 verifyFace replays only the accepted card tree without a dispatch or a
   const home=join(f.home,'.maoe-independent')
   const prior=await readdir(home,{recursive:true})
   const auditResult=await audit({composition})
+  const local=input=>engineer({action:'auditEngineering',approval,input},
+    {...f.fixture,remote:async()=>assert.fail('unexpected remote check')})
+  const engineering=await local({composition})
+  assert.equal(engineering.scope,'composition')
+  assert.equal(engineering.stage,'ENGINEERING_CHECKS')
+  assert.equal(engineering.status,'checked')
+  assert.deepEqual(engineering.blockers,[])
+  assert.equal(engineering.verifierChecked,false)
+  assert.equal(engineering.authorized,false)
+  assert.equal(engineering.accepted,false)
+  await assert.rejects(local({composition:{...composition,native:true}}),{code:'INPUT'})
+  await assert.rejects(local({composition:{...composition,confirm:'5'.repeat(64)}}),{code:'APPROVAL'})
   assert.equal(auditResult.status,'blocked')
   assert.equal(auditResult.readOnly,true)
   assert.equal(auditResult.authorized,false)
@@ -1114,6 +1139,469 @@ test('离线交互失败与异模型否决分别返工，验收核对交付仓�
   assert.equal((await a.send('run',approval)).status,'needs_review')
   assert.equal((await a.send('accept',approval)).status,'accepted')
   assert.equal((await a.send('status',approval)).status,'accepted')
+  assert.equal(a.calls.length,6)
+  await a.unchanged()
+})
+
+const desktopId='card_30010001_ext',desktopDir='src/desktop/'
+const game=desktopDir+'game.js',html=desktopDir+'index.html',css=desktopDir+'style.css'
+const frozen=desktopDir+'maoe.test.mjs'
+const gameLogic="function step(n){return n+1}\nif(typeof module!=='undefined')module.exports={step}\n"
+const gameTest="import test from 'node:test'\nimport assert from 'node:assert/strict'\n"+
+  "import game from './game.js'\ntest('one point',()=>assert.equal(game.step(2),3))\n"
+const desktopSpec={desktop:true,files:[game],ui:undefined,goal:'Provide step(n) returning n+1. Score one point per play.'}
+const desktopUI={entry:html,steps:[{action:'click',selector:'#play'},{action:'text',selector:'#score',value:'1'}]}
+const desktopPage={...desktopSpec,files:[game,html,css],ui:desktopUI}
+const desktopOrder=(a,approval)=>join(a.home,'.maoe-independent','engineering',approval)
+async function desktopHandoff(a,approval){
+  const {desktopPatch}=await import('../tools/helmet-binding.mjs')
+  const dir=desktopOrder(a,approval)
+  const meta=JSON.parse(await readFile(join(dir,'preview.json'),'utf8'))
+  return desktopPatch(dir,a.binding,approval,meta.stamp.git,meta.stamp.binding.version)
+}
+
+test('030 desktop merges keep frozen tests, path limits and UTF-8 budgets',requiresSandbox,async()=>{
+  const {mergeFiles}=await import('./engineering-contract.mjs')
+  const current={[frozen]:gameTest}
+  const source={[game]:'棋 '.repeat(12000),[html]:'<div></div>',[css]:'body{color:black}'}
+  assert.equal(Buffer.byteLength(source[game]),48000)
+  assert.deepEqual(mergeFiles(current,source,desktopPage),{...current,...source})
+  for(const extra of [{[game]:source[game]+' '},{[frozen]:'rewrite'},{'src/app.js':'extra'}])
+    assert.throws(()=>mergeFiles(current,{...source,...extra},desktopPage),{code:'SCOPE'})
+  assert.throws(()=>mergeFiles(current,{[game]:gameLogic},desktopPage),{code:'NO_CHANGE'})
+  assert.throws(()=>mergeFiles(current,{...source,[html]:'<p>x</p>'.repeat(3000)},desktopPage),{code:'LIMIT'})
+})
+
+test('030 desktop preview is isolated from card paths, existing inputs and old approvals',requiresSandbox,async()=>{
+  const a=await setup(undefined,{id:desktopId})
+  const {approval}=await a.preview(desktopPage)
+  assert.equal((await a.preview(desktopPage)).approval,approval)
+  assert.notEqual((await a.preview({...desktopPage,files:[html,game]})).approval,approval)
+  const {desktop,...ordinary}=desktopPage
+  await assert.rejects(a.preview(ordinary),{code:'INPUT'})
+  const js=await a.preview(desktopSpec)
+  assert.equal(js.desktop,true)
+  assert.deepEqual(js.tests,[frozen])
+  assert.notEqual(js.approval,(await a.preview({files:[game],ui:undefined})).approval)
+  for(const patch of [
+    {desktop:false},{desktop:1},{desktop:'true'},{sourceMode:'scoped'},{acceptance:'project'},
+    {local:['src/unrelated.mjs']},{context:['src/unrelated.mjs']},{red:{}},
+    {files:[html]},{files:[game,css],ui:undefined},{ui:undefined},{files:[game]},
+    {files:[game,'src/main.js']},{files:[game,game]},{files:[game,desktopDir+'../game.js']},
+    {files:[game,frozen]},{files:[game,desktopDir+'other.html']},
+    {ui:{entry:html,steps:desktopUI.steps.slice(1)}},{ui:{entry:html,steps:desktopUI.steps.toReversed()}}
+  ])await assert.rejects(a.preview({...desktopPage,...patch}),{code:'INPUT'})
+  assert.equal(a.calls.length,0)
+  await a.unchanged()
+  await mkdir(join(a.root,desktopDir))
+  for(const path of [html,css,frozen,game]){
+    await writeFile(join(a.root,path),'existing')
+    await assert.rejects(a.preview(desktopPage),{code:'SCOPE'})
+    await rm(join(a.root,path))
+  }
+})
+
+test('030 desktop constant material needs a verified test, review and acceptance before projection',requiresSandbox,async()=>{
+  const doc={field:{layers:[['linear',90,[[0,'#12345600'],[100,'#98765420']]]]}}
+  const body='function paint(){return '+JSON.stringify(doc)+';}module.exports={paint};'
+  const suite="import test from 'node:test'\nimport assert from 'node:assert/strict'\n"+
+    "import surface from './game.js'\n"+
+    "test('ascending stops',()=>{const [a,b]=surface.paint().field.layers[0][2];assert.ok(a[0]<b[0])})\n"
+  const a=await setup(({phase})=>phase==='TEST'?{content:suite}:phase==='IMPLEMENT'?
+    {files:{[game]:body}}:{approved:true,reason:'Stops ordered'},{id:desktopId})
+  const {approval}=await a.preview({...desktopSpec,goal:'Return a constant literal paint() palette for one surface.',
+    implementationEffort:'low',subscriptions:{kimi:2,codex:3},maxRepairs:1})
+  const result=await a.send('run',approval)
+  assert.equal(result.status,'needs_review',result.code)
+  assert.deepEqual(a.calls.map(c=>c.phase),['TEST','IMPLEMENT','REVIEW'])
+  await assert.rejects(desktopHandoff(a,approval),{code:'UNACCEPTED'})
+  assert.equal((await a.send('accept',approval)).status,'accepted')
+  assert.deepEqual((await desktopHandoff(a,approval)).files,{'game.js':body})
+  await a.unchanged()
+})
+
+test('030 desktop game.js alone keeps the test frozen and delivers only a patch',requiresSandbox,async()=>{
+  const a=await setup(({phase})=>phase==='TEST'?{content:gameTest}:phase==='IMPLEMENT'?
+    {files:{[game]:gameLogic}}:{approved:true,reason:'Reviewed'},{id:desktopId})
+  const {approval}=await a.preview(desktopSpec)
+  assert.equal((await a.send('auditRoute',approval)).route.possible,true)
+  assert.equal(a.calls.length,0)
+  const result=await a.send('run',approval)
+  assert.equal(result.status,'needs_review',JSON.stringify(result))
+  assert.deepEqual(a.calls.map(c=>c.phase),['TEST','IMPLEMENT','REVIEW'])
+  assert.notEqual(a.calls[0].model,a.calls[1].model)
+  assert.notEqual(a.calls[1].model,a.calls[2].model)
+  const data=a.calls.map(c=>JSON.parse(c.prompt.split('\n').at(-1)))
+  assert.deepEqual(data[0].files,{})
+  assert.deepEqual(data[1].files,{[frozen]:gameTest})
+  assert.equal(result.evidence.scope,'patch')
+  assert.equal(result.assembled,undefined)
+  const repo=join(result.folder,result.bundle.repository)
+  assert.equal(await readFile(join(repo,game),'utf8'),gameLogic)
+  assert.equal(await readFile(join(repo,frozen),'utf8'),gameTest)
+  await assert.rejects(desktopHandoff(a,approval),{code:'UNACCEPTED'})
+  const receipt=join(desktopOrder(a,approval),'test-1.txt')
+  const original=await readFile(receipt)
+  await writeFile(receipt,JSON.stringify({content:gameTest+'// changed'}))
+  await assert.rejects(a.send('accept',approval),{code:'RECHECK'})
+  await writeFile(receipt,original)
+  assert.equal((await a.send('accept',approval)).status,'accepted')
+  assert.deepEqual((await desktopHandoff(a,approval)).files,{'game.js':gameLogic})
+  for(const operation of ['compose','platform','verifyHost','verifyFace','acceptNative','composeNative','replay'])
+    await assert.rejects(a.send(operation,approval),{code:'SCOPE'})
+  assert.equal(a.calls.length,3)
+  await a.unchanged()
+})
+
+for(const firstFailed of [false,true])test('030 desktop revision after '+(firstFailed?'REPAIR_LIMIT':'NO_ROUTE')+' verifies the original veto and never reissues the test',requiresSandbox,async()=>{
+  const a=await setup(({phase,attempt})=>phase==='TEST'?{content:gameTest}:phase==='IMPLEMENT'?
+    {files:{[game]:(firstFailed&&attempt===1?gameLogic.replace('n+1','n-1'):gameLogic)+'//'+attempt}}:
+    {approved:attempt>1,reason:attempt===1?'correct boundary':'done'},{id:desktopId})
+  const {approval}=await a.preview({...desktopSpec,implementationEffort:'low',subscriptions:{kimi:2,codex:2},maxRepairs:1})
+  const parent=await a.send('run',approval)
+  assert.equal(parent.code,firstFailed?'REPAIR_LIMIT':'NO_ROUTE',JSON.stringify(parent))
+  const old=desktopOrder(a,approval),file=join(old,'state.json')
+  const initial=await readFile(file)
+  const revise=(revisionOf,extra={})=>engineer({action:'preview',input:{project:desktopId,revisionOf,...extra}},a.fixture)
+  const size=a.calls.length
+  await assert.rejects(revise(approval,{goal:'other'}),{code:'SCOPE'})
+  await assert.rejects(a.preview({...desktopSpec,priorRevision:null}),{code:'SCOPE'})
+  const {approval:child}=await revise(approval)
+  assert.notEqual(child,approval)
+  assert.equal((await revise(approval)).approval,child)
+  const audit=await a.send('auditRoute',child)
+  assert.deepEqual(audit.route.sequence,[['implement','kimi'],['review','codex']])
+  assert.equal(audit.coverage.inheritedTests,true)
+  const batch=join(old,'..','desktop-030-'+sha(desktopId)+'.json')
+  a.fixture.profiles={codex:{ready:false}}
+  await assert.rejects(a.send('run',child),{code:'NO_ROUTE'})
+  assert.equal(existsSync(batch),false)
+  assert.equal(existsSync(join(desktopOrder(a,child),'state.json')),false)
+  delete a.fixture.profiles
+  const meta=JSON.parse(await readFile(join(desktopOrder(a,child),'preview.json')))
+  await writeFile(batch,JSON.stringify({approval:child,proof:meta.spec.priorRevision.proof}),{mode:0o600})
+  assert.deepEqual((await a.send('auditRoute',child)).route,{possible:false,reason:'ALREADY_STARTED'})
+  await rm(batch)
+  await writeFile(batch,JSON.stringify({approval:'1'.repeat(64),proof:'2'.repeat(64)}),{mode:0o600})
+  await assert.rejects(revise(approval),{code:'CHANGED'})
+  await assert.rejects(a.send('run',child),{code:'CHANGED'})
+  await rm(batch)
+  const veto=join(old,firstFailed?'review-6.txt':'review-4.txt')
+  const original=await readFile(veto)
+  await writeFile(veto,JSON.stringify({approved:false,reason:'substitution'}))
+  await assert.rejects(revise(approval))
+  await assert.rejects(a.send('run',child))
+  await writeFile(veto,original)
+  assert.equal(a.calls.length,size)
+  const updated=await a.send('run',child)
+  assert.equal(updated.status,'needs_review',JSON.stringify(updated))
+  assert.deepEqual(a.calls.slice(size).map(c=>c.phase),['IMPLEMENT','REVIEW'])
+  const payload=JSON.parse(a.calls[size].prompt.split('\n').at(-1))
+  assert.deepEqual(payload.feedback,['correct boundary'])
+  assert.equal(JSON.parse(a.calls[size+1].prompt.split('\n').at(-1)).objection,'correct boundary')
+  assert.ok(!a.calls[size+1].prompt.includes(approval))
+  assert.deepEqual(payload.files,{[frozen]:gameTest,[game]:gameLogic+'//'+(firstFailed?2:1)})
+  assert.equal((await a.send('accept',child)).status,'accepted')
+  assert.deepEqual((await desktopHandoff(a,child)).files,{'game.js':gameLogic+'//'+(firstFailed?3:2)})
+  await writeFile(veto,'invalid')
+  await assert.rejects(desktopHandoff(a,child))
+  await writeFile(veto,original)
+  await assert.rejects(revise(child))
+  const code=join(desktopOrder(a,child),'implement-1.txt')
+  const bytes=await readFile(code)
+  await writeFile(code,JSON.stringify({files:{[game]:gameLogic+'// real but replaced'}}))
+  await assert.rejects(desktopHandoff(a,child),{code:'RECHECK'})
+  await writeFile(code,bytes)
+  await a.send('run',child).catch(e=>assert.equal(e.code,'STALE'))
+  assert.equal(a.calls.length,size+2)
+  assert.deepEqual(await readFile(file),initial)
+  await a.unchanged()
+})
+
+test('030 desktop page v2 only expands Kimi implementation output on fresh sealed pages',requiresSandbox,async()=>{
+  const {DESKTOP_PAGE_OUTPUT}=await import('./kimi.mjs')
+  const selected=[]
+  const refusal='function start(){let next=0;const mountToken=++next;return mountToken===next}'
+  const a=await setup(({phase})=>phase==='TEST'?{content:gameTest}:
+    {files:{[game]:gameLogic+refusal,[html]:'<button>play</button>',[css]:'button{color:navy}'}},{id:desktopId})
+  const fake=a.fixture.driver
+  a.fixture.driver=args=>{selected.push(args[DESKTOP_PAGE_OUTPUT]);return fake(args)}
+  const config={...desktopPage,implementationEffort:'low',subscriptions:{kimi:2,codex:3},maxRepairs:1}
+  const first=await a.preview(config)
+  assert.equal(first.desktopOutput,'page-v2')
+  await assert.rejects(a.preview({...config,desktopOutput:'page-v2'}),{code:'SCOPE'})
+  const folder=desktopOrder(a,first.approval)
+  const {stamp,spec}=JSON.parse(await readFile(join(folder,'preview.json')))
+  assert.equal((await a.send('run',first.approval)).code,'SCOPE')
+  assert.deepEqual(selected,[undefined,true])
+  assert.match(a.calls[1].prompt,/mountId/)
+  const raw=await readFile(join(folder,'state.json'))
+  const result=await a.send('auditReceipts',first.approval)
+  assert.deepEqual(result.scopeIssue,{issue:'SOURCE_POLICY',identifierSites:['COMPARISON','INCREMENT']})
+  assert.deepEqual([result.readOnly,result.authorized,result.executed,result.accepted],[true,false,false,false])
+  assert.doesNotMatch(JSON.stringify(result),/mountToken|one point|next|\.js/)
+  assert.deepEqual(await readFile(join(folder,'state.json')),raw)
+  assert.equal((await a.preview(config)).approval,first.approval)
+  await writeFile(join(folder,'test-1.txt'),'changed')
+  assert.deepEqual((await a.send('auditReceipts',first.approval)).scopeIssue,{issue:'UNPROVEN'})
+  // A pre-v2 page keeps its old preview, request hash and response cap.
+  await rm(folder,{recursive:true})
+  spec.desktopOutput='write-only-v1'
+  const key=sha(JSON.stringify({stamp,spec})),old=desktopOrder(a,key)
+  await mkdir(old,{mode:0o700})
+  await writeFile(join(old,'preview.json'),JSON.stringify({stamp,spec,approval:key,at:1}),{mode:0o600})
+  assert.equal((await a.preview(config)).approval,key)
+  assert.equal((await a.send('run',key)).code,'SCOPE')
+  assert.deepEqual(selected,[undefined,true,undefined,undefined])
+  assert.doesNotMatch(a.calls[3].prompt,/mountId/)
+  assert.deepEqual((await a.send('auditReceipts',key)).scopeIssue,result.scopeIssue)
+  await a.unchanged()
+})
+
+test('030 desktop script v2 pinpoints a missing closer on repair only and refuses unchanged bytes',requiresSandbox,async()=>{
+  const source='// }\nfunction f(){return {a:{b:1};}'
+  const a=await setup(({phase})=>phase==='TEST'?{content:gameTest}:{files:{[game]:source}},{id:desktopId})
+  const config={...desktopSpec,implementationEffort:'low',subscriptions:{kimi:2,codex:2},maxRepairs:1}
+  const first=await a.preview(config)
+  assert.equal(first.desktopOutput,'write-only-v2')
+  const run=await a.send('run',first.approval)
+  assert.equal(run.code,'NO_CHANGE')
+  assert.equal(run.steps[2].diagnostic.kind,'TARGET_SYNTAX')
+  assert.deepEqual(a.calls.map(c=>c.phase),['TEST','IMPLEMENT','IMPLEMENT'])
+  const [one,two]=a.calls.slice(1).map(c=>JSON.parse(c.prompt.split('\n').at(-1)))
+  assert.equal(one.feedback,undefined)
+  assert.equal(two.files[game],source)
+  assert.equal(two.files[frozen],gameTest)
+  assert.deepEqual(two.feedback,['实现文件未通过语法检查',
+    '第 2 行第 29 列出现语法错误。第 2 行第 21 列的左花括号在此处缺少右花括号。请检查闭合位置，勿原样重交。'])
+  assert.equal((await a.preview(config)).approval,first.approval)
+  await a.unchanged()
+})
+
+test('030 desktop script v2 confirms EOF but never guesses from an unterminated expression',requiresSandbox,async()=>{
+  for(const [broken,expected] of [
+    ['function f(){return /}/.test("}");\n','第 2 行第 1 列出现语法错误。第 1 行第 13 列的左花括号在此处缺少右花括号。请检查闭合位置，勿原样重交。'],
+    ['function f(){return 1 + ;}','第 1 行第 25 列出现语法错误。'],
+  ]){
+    const a=await setup(({phase})=>phase==='TEST'?{content:gameTest}:{files:{[game]:broken}},{id:desktopId})
+    const {approval}=await a.preview({...desktopSpec,maxRepairs:1})
+    assert.equal((await a.send('run',approval)).code,'NO_CHANGE')
+    assert.deepEqual(JSON.parse(a.calls[2].prompt.split('\n').at(-1)).feedback,
+      ['实现文件未通过语法检查',expected])
+    await a.unchanged()
+  }
+})
+
+test('030 desktop script v1 linked allocation and directory both prevent reissue',requiresSandbox,async()=>{
+  const broken='function f(){return {a:{b:1};}'
+  const a=await setup(({phase})=>phase==='TEST'?{content:gameTest}:{files:{[game]:broken}},{id:desktopId})
+  const config={...desktopSpec,maxRepairs:1}
+  const first=await a.preview(config)
+  const path=desktopOrder(a,first.approval)
+  const {stamp,spec}=JSON.parse(await readFile(join(path,'preview.json')))
+  assert.equal(spec.desktopOutput,'write-only-v2')
+  spec.desktopOutput='write-only-v1'
+  const key=sha(JSON.stringify({stamp,spec})),old=desktopOrder(a,key)
+  const marker=desktopOrder(a,'linked-'+key+'.json')
+  await rm(path,{recursive:true})
+  await writeFile(marker,'{}',{mode:0o600})
+  assert.equal((await a.preview(config)).approval,key)
+  await rm(marker)
+  assert.equal((await a.preview(config)).approval,key)
+  assert.equal((await a.send('run',key)).code,'NO_CHANGE')
+  assert.equal(JSON.parse(await readFile(join(old,'preview.json'))).spec.desktopOutput,'write-only-v1')
+  assert.match(a.calls[2].prompt,/只允许返回 write/)
+  assert.doesNotMatch(a.calls[2].prompt,/右花括号|勿原样重交/)
+  assert.equal((await a.preview(config)).approval,key)
+  await a.unchanged()
+})
+
+test('030 desktop revision pins new boundaries and preserves old preview keys and prompts',requiresSandbox,async()=>{
+  const a=await setup(({phase})=>phase==='TEST'?{content:gameTest}:phase==='IMPLEMENT'?
+    {files:{[game]:gameLogic}}:{approved:false,reason:'edge case'},{id:desktopId})
+  const config={...desktopSpec,implementationEffort:'low',subscriptions:{kimi:2,codex:2},maxRepairs:1}
+  const first=await a.preview(config)
+  assert.equal(first.desktopOutput,'write-only-v2')
+  await assert.rejects(a.preview({...config,desktopOutput:first.desktopOutput}),{code:'SCOPE'})
+  const path=desktopOrder(a,first.approval)
+  const {stamp,spec}=JSON.parse(await readFile(join(path,'preview.json')))
+  delete spec.desktopOutput
+  const key=sha(JSON.stringify({stamp,spec})),old=desktopOrder(a,key)
+  await rm(path,{recursive:true})
+  await mkdir(old,{mode:0o700})
+  await writeFile(join(old,'preview.json'),JSON.stringify({stamp,spec,approval:key,at:1}),{mode:0o600})
+  assert.equal((await a.preview(config)).approval,key)
+  assert.equal((await a.send('run',key)).code,'NO_ROUTE')
+  assert.doesNotMatch(a.calls[1].prompt,/只允许返回 write/)
+  const preview=await engineer({action:'preview',input:{project:desktopId,revisionOf:key}},a.fixture)
+  assert.equal(preview.desktopOutput,undefined)
+  assert.equal((await a.preview(config)).approval,key)
+  assert.equal(a.calls.length,3)
+  await a.unchanged()
+})
+
+for(const kind of ['FROZEN_TEST','COUNTER_PATTERN'])test('030 desktop revision scope audit '+kind+' verifies the inherited proof without replay',requiresSandbox,async()=>{
+  const alias='function frame(){let generation=0; generation++; const token = generation; return token !== generation}'
+  const extra=kind==='FROZEN_TEST'?{[game]:gameLogic+'//new',[frozen]:gameTest}:{[game]:gameLogic+alias}
+  const a=await setup(({phase,attempt})=>phase==='TEST'?{content:gameTest}:phase==='IMPLEMENT'?
+    {files:attempt===1?{[game]:gameLogic}:extra}:{approved:false,reason:'check focus'},{id:desktopId})
+  const {approval}=await a.preview({...desktopSpec,implementationEffort:'low',subscriptions:{kimi:2,codex:2},maxRepairs:1})
+  assert.equal((await a.send('run',approval)).code,'NO_ROUTE')
+  const {approval:child}=await engineer({action:'preview',input:{project:desktopId,revisionOf:approval}},a.fixture)
+  const outcome=await a.send('run',child)
+  assert.equal(outcome.code,'SCOPE')
+  assert.match(a.calls.at(-1).prompt,/只允许返回 write/)
+  const folder=desktopOrder(a,child),state=join(folder,'state.json'),raw=await readFile(state)
+  const list=await readdir(folder)
+  const result=await a.send('auditReceipts',child)
+  assert.deepEqual(result.scopeIssue,{issue:kind})
+  assert.deepEqual([result.readOnly,result.authorized,result.executed,result.accepted],[true,false,false,false])
+  assert.equal(result.calls[0].meter,'VERIFIED')
+  assert.doesNotMatch(JSON.stringify(result),/check focus|desktop|\.js|generation|one point/)
+  assert.deepEqual(await readFile(state),raw)
+  assert.deepEqual(await readdir(folder),list)
+  await writeFile(join(desktopOrder(a,approval),'review-4.txt'),'{}')
+  assert.deepEqual((await a.send('auditReceipts',child)).scopeIssue,{issue:'UNPROVEN'})
+  await assert.rejects(a.send('accept',child))
+  assert.equal(a.calls.length,4)
+  await a.unchanged()
+})
+
+test('030 desktop revision stops on failed tests and cannot spawn a new child',requiresSandbox,async()=>{
+  const a=await setup(({phase,attempt})=>phase==='TEST'?{content:gameTest}:phase==='IMPLEMENT'?
+    {files:{[game]:attempt===1?gameLogic:gameLogic.replace('n+1','n-1')}}:
+    {approved:false,reason:'must handle edges'},{id:desktopId})
+  const {approval}=await a.preview({...desktopSpec,implementationEffort:'low',subscriptions:{kimi:2,codex:2},maxRepairs:1})
+  await a.send('run',approval)
+  const revise=revisionOf=>engineer({action:'preview',input:{project:desktopId,revisionOf}},a.fixture)
+  const {approval:child}=await revise(approval)
+  const result=await a.send('run',child)
+  assert.equal(result.code,'REPAIR_LIMIT')
+  assert.deepEqual(result.steps.map(s=>s.phase),['implement','tests'])
+  assert.equal((await revise(approval)).approval,child)
+  await assert.rejects(revise(child))
+  await assert.rejects(a.send('accept',child))
+  await assert.rejects(a.send('resume',child))
+  assert.equal(a.calls.length,4)
+  await a.unchanged()
+})
+
+test('030 archived desktop observation binds the failed response and cannot replay twice',requiresBrowser,async()=>{
+  const page='<meta charset="UTF-8"><link rel="stylesheet" href="./style.css">'+
+    '<button id="play">Play</button><span id="score">0</span><script src="./game.js"></script>'
+  const script=gameLogic+"if(typeof document!=='undefined'){const s=document.getElementById('score');"+
+    "document.getElementById('play').addEventListener('click',()=>{s.textContent=step(+s.textContent)})}"
+  const code=script+'\nlet epoch=0; function reset(){epoch++; const token = epoch; return () => token !== epoch}'
+  const a=await setup(({phase,attempt})=>{
+    if(phase==='TEST')return {content:gameTest}
+    if(phase==='REVIEW')return {approved:false,reason:'Recheck frame ownership'}
+    return {files:attempt===1?{[game]:script,[html]:page,[css]:'body{color:#111}'}:{[game]:code}}
+  },{id:desktopId})
+  const {approval}=await a.preview({...desktopPage,implementationEffort:'low',subscriptions:{kimi:2,codex:2},maxRepairs:1})
+  assert.equal((await a.send('run',approval)).code,'NO_ROUTE')
+  const {approval:child}=await engineer({action:'preview',input:{project:desktopId,revisionOf:approval}},a.fixture)
+  assert.equal((await a.send('run',child)).code,'SCOPE')
+  const dir=desktopOrder(a,child),raw=await readFile(join(dir,'state.json'))
+  const output=join(dir,'implement-1.txt'),reply=await readFile(output)
+  const input={once:true,receipt:sha(reply),tests:1,steps:2}
+  const run=(overrides={})=>engineer({action:'probeDesktop',approval:child,input:{...input,...overrides}},a.fixture)
+  for(const bad of [{once:false},{receipt:'1'.repeat(64)},{steps:1},{tests:2},{other:true}])
+    await assert.rejects(run(bad))
+  await writeFile(output,'{}')
+  await assert.rejects(run())
+  await writeFile(output,reply)
+  const result=await run()
+  assert.deepEqual(result,{status:'observed',consumed:true,authorized:false,accepted:false,
+    modelCalls:0,archived:true,interactive:true,uiStarted:true,tests:1,failures:0,views:2,stepsPerView:2})
+  await assert.rejects(run(),{code:'PROBE_USED'})
+  await assert.rejects(a.send('accept',child))
+  assert.equal((await a.send('status',child)).code,'SCOPE')
+  assert.deepEqual(await readFile(join(dir,'state.json')),raw)
+  assert.deepEqual(await readFile(output),reply)
+  assert.equal(a.calls.length,4)
+  await a.unchanged()
+})
+
+test('030 desktop revision keeps the HTML, original action plan and separate UI evidence',requiresBrowser,async()=>{
+  const page='<!doctype html><meta charset="UTF-8"><link rel="stylesheet" href="./style.css">'+
+    '<button id="play">Play</button><span id="score">0</span><script src="./game.js"></script>'
+  const script=gameLogic+"if(typeof document!=='undefined'){const s=document.getElementById('score');"+
+    "document.getElementById('play').addEventListener('click',()=>{s.textContent=step(+s.textContent)})}"
+  const a=await setup(({phase,attempt})=>{
+    if(phase==='TEST')return {content:gameTest}
+    if(phase==='REVIEW')return {approved:attempt===2,reason:attempt===1?'Improve contrast':'Reviewed'}
+    if(attempt===1)return {files:{[game]:script,[html]:page,[css]:'body{color:#999}'}}
+    return {files:{[css]:'body{color:#111}'}}
+  },{id:desktopId})
+  const {approval}=await a.preview({...desktopPage,implementationEffort:'low',subscriptions:{kimi:2,codex:2},maxRepairs:1})
+  const rejected=await a.send('run',approval)
+  assert.equal(rejected.code,'NO_ROUTE',JSON.stringify(rejected))
+  const {approval:child}=await engineer({action:'preview',input:{project:desktopId,revisionOf:approval}},a.fixture)
+  const result=await a.send('run',child)
+  assert.equal(result.status,'needs_review',JSON.stringify(result))
+  assert.deepEqual(result.steps.map(s=>s.phase),['implement','tests','ui','review','package'])
+  for(const c of a.calls.slice(3))assert.deepEqual(JSON.parse(c.prompt.split('\n').at(-1)).ui,desktopUI)
+  assert.equal(JSON.parse(a.calls.at(-1).prompt.split('\n').at(-1)).objection,'Improve contrast')
+  assert.equal((await a.send('accept',child)).status,'accepted')
+  assert.deepEqual((await desktopHandoff(a,child)).files,
+    {'game.js':script,'index.html':page,'style.css':'body{color:#111}'})
+  assert.equal(a.calls.length,5)
+  await a.unchanged()
+})
+
+test('030 desktop browser cleanup failure blocks before review without spending a repair',requiresSandbox,async t=>{
+  const spawn=childProcess.spawn
+  t.mock.method(childProcess,'spawn',(exe,args,options)=>{
+    if(!args?.[1]?.endsWith?.('/tools/engineering_ui.py'))return spawn(exe,args,options)
+    return spawn(process.execPath,['-e','process.stdin.resume();process.stdout.write(process.argv[1])',
+      JSON.stringify({code:'DEPENDENCY',stage:'BROWSER_CLOSE'})],options)
+  })
+  const a=await setup(({phase})=>phase==='TEST'?{content:gameTest}:
+    {files:{[game]:gameLogic,[html]:'<button id="play">Play</button>',[css]:'body{color:black}'}},{id:desktopId})
+  const {approval}=await a.preview(desktopPage)
+  const result=await a.send('run',approval)
+  assert.equal(result.status,'interrupted')
+  assert.equal(result.code,'UI_ENVIRONMENT')
+  assert.equal((await a.send('status',approval)).uiStage,'BROWSER_CLOSE')
+  assert.equal(result.repairs,0)
+  assert.deepEqual(a.calls.map(c=>c.phase),['TEST','IMPLEMENT'])
+  await assert.rejects(desktopHandoff(a,approval),{code:'UNACCEPTED'})
+  await a.unchanged()
+})
+
+test('030 desktop rejects a pre-existing result, repairs and independently rechecks the click',requiresBrowser,async()=>{
+  const markup='<!doctype html><meta charset="UTF-8"><link rel="stylesheet" href="./style.css">'+
+    '<button id="play">Play</button><span id="score">0</span><script src="./game.js"></script>'
+  const script=gameLogic+"if(typeof document!=='undefined'){\n"+
+    "const s=document.getElementById('score');document.getElementById('play').addEventListener('click',()=>{s.textContent=step(+s.textContent)})\n}"
+  const a=await setup(({phase,attempt})=>{
+    if(phase==='TEST')return {content:gameTest}
+    if(phase==='REVIEW')return {approved:attempt===2,reason:attempt===1?'Improve contrast':'Reviewed'}
+    if(attempt===1)return {files:{[game]:gameLogic,[html]:markup.replace('>0<','>1<'),[css]:'body{color:#333}'}}
+    if(attempt===2)return {files:{[game]:script,[html]:markup}}
+    return {files:{[css]:'body{color:#111}'}}
+  },{id:desktopId})
+  const {approval}=await a.preview({...desktopPage,implementationEffort:'low'})
+  const result=await a.send('run',approval)
+  assert.equal(result.status,'needs_review',JSON.stringify(result))
+  assert.deepEqual(a.calls.map(c=>c.phase),['TEST','IMPLEMENT','IMPLEMENT','REVIEW','IMPLEMENT','REVIEW'])
+  assert.deepEqual(result.steps.filter(s=>s.phase==='ui').map(s=>s.ok),[false,true,true])
+  assert.equal(result.evidence.levels.find(l=>l.id==='L4').status,'passed')
+  const feedback=i=>JSON.parse(a.calls[i].prompt.split('\n').at(-1)).feedback
+  assert.match(feedback(2)[0],/交互/)
+  assert.deepEqual(feedback(4),['Improve contrast'])
+  for(const {prompt} of a.calls){
+    assert.match(prompt,/game\.js/)
+    assert.ok(!prompt.includes(scratch)&&!prompt.includes(desktopId))
+    assert.doesNotMatch(prompt,/UNRELATED_SOURCE_MARKER|unrelated\.mjs|iVBORw0KGgo/)
+  }
+  assert.match(a.calls[0].prompt,/import game from '\.\/game\.js'/)
+  assert.match(a.calls[1].prompt,/12000 字符.*48000 UTF-8 字节/)
+  assert.match(a.calls[3].prompt,/拒绝伪造交互/)
+  assert.equal(result.repairs,2)
+  assert.equal((await a.send('accept',approval)).status,'accepted')
+  assert.deepEqual((await desktopHandoff(a,approval)).files,
+    {'game.js':script,'index.html':markup,'style.css':'body{color:#111}'})
   assert.equal(a.calls.length,6)
   await a.unchanged()
 })

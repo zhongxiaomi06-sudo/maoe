@@ -190,6 +190,14 @@ def plan(raw):
         require(obj["graphics"] == "webgl1")
         require("claim" in obj or (obj.get("diagnose") is True and not obj["steps"]))
         require("statsKey" not in obj)
+    if "loadSites" in obj:
+        require(
+            obj.keys() - {"wait"} == {"dist", "entry", "steps", "diagnose", "loadSites"}
+            and not obj["steps"]
+            and obj["loadSites"] is True
+        )
+        if "wait" in obj:
+            require(set(wait) == {"when", "ms"} and wait["when"] == "before")
     if "materialProbe" in obj:
         require(
             obj.keys() - {"wait"} == {"dist", "entry", "steps", "materialProbe", "diagnose"}
@@ -225,6 +233,7 @@ def plan(raw):
         require(all(isinstance(s, dict) and s.get("action") == "tap" for s in obj["steps"]))
     options = {
         "traceSteps",
+        "loadSites",
         "diagnose",
         "wait",
         "statsKey",
@@ -1306,6 +1315,311 @@ def console_hints(item):
     return hints
 
 
+class LoadSites:
+    """Local-only coordinates in an already observed external script.
+
+    Read only existing debugger events. Never fetch scripts, maps, expressions,
+    scopes or stack text. Unmatched top frames do not fall through to a caller.
+    """
+
+    def __init__(self, files):
+        scripts = sorted(
+            (path for path in files if path.endswith((".js", ".mjs"))),
+            key=lambda path: path.encode("utf-16-be"),
+        )
+        self.assets = {
+            BASE + quote(path): (slot, files[path]) for slot, path in enumerate(scripts, 1)
+        }
+        self.served_urls = set()
+        self.hashes = {}
+        self.bindings = {}
+        self.events = []
+        self.unbound = 0
+        self.console_count = 0
+        self.limited = False
+
+    def served(self, url):
+        if url in self.assets:
+            self.served_urls.add(url)
+
+    def parsed(self, event):
+        sid = event.get("scriptId")
+        if type(sid) is not str or not re.fullmatch("[0-9]{1,16}", sid):
+            return
+        if sid in self.bindings:
+            self.bindings[sid] = None
+            return
+        if len(self.bindings) >= 4096:
+            self.limited = True
+            return
+        self.bindings[sid] = None
+        url = event.get("url")
+        if (
+            type(url) is not str
+            or len(url) > 8192
+            or event.get("hasSourceURL")
+            or event.get("isLiveEdit")
+            or event.get("startLine") != 0
+            or event.get("startColumn") != 0
+            or event.get("scriptLanguage") != "JavaScript"
+            or (event.get("executionContextAuxData") or {}).get("isDefault") is not True
+        ):
+            return
+        key = url.partition("?")[0].partition("#")[0]
+        if key not in self.served_urls:
+            return
+        slot, body = self.assets[key]
+        if slot not in self.hashes:
+            self.hashes[slot] = hashlib.sha256(body).hexdigest()
+        if event.get("hash") == self.hashes[slot]:
+            self.bindings[sid] = (slot, body)
+
+    def note(self, item, phase):
+        if len(self.events) + self.unbound - self.console_count >= 32:
+            self.limited = True
+            return
+        self.unbound += 1
+        frames = item.get("callFrames")
+        if type(frames) is not list or not frames or type(frames[0]) is not dict:
+            return
+        pos = frames[0].get("location")
+        kind = "REJECTION" if item.get("reason") == "promiseRejection" else "EXCEPTION"
+        error = {
+            "TypeError": "TYPE_ERROR",
+            "ReferenceError": "REFERENCE_ERROR",
+            "SyntaxError": "SYNTAX_ERROR",
+        }.get((item.get("data") or {}).get("className"), "OTHER")
+        self._locate(pos, kind, error, phase)
+
+    def console(self, item, phase):
+        # Only a delivered location. Ignore arguments, object references and
+        # lower frames. A warning may be unrelated to any exception.
+        if self.console_count >= 12:
+            self.limited = True
+            return
+        self.console_count += 1
+        self.unbound += 1
+        frames = (item.get("stackTrace") or {}).get("callFrames")
+        if type(frames) is list and frames:
+            kind = "WARNING" if item.get("type") == "warning" else "CONSOLE_ERROR"
+            self._locate(frames[0], kind, "OTHER", phase)
+
+    def _locate(self, pos, kind, error, phase):
+        if type(pos) is not dict or type(pos.get("scriptId")) is not str:
+            return
+        target = self.bindings.get(pos["scriptId"])
+        if not target:
+            return
+        slot, body = target
+        line, column = pos.get("lineNumber"), pos.get("columnNumber")
+        if not all(type(i) is int and 0 <= i < len(body) for i in (line, column)):
+            return
+        stages = {"NAVIGATE", "READY", "WAIT_BEFORE", "FRAME_BEFORE", "WAIT_AFTER", "FRAME_AFTER"}
+        self.events.append(
+            (
+                body,
+                dict(
+                    slot=slot,
+                    line=line + 1,
+                    column=column + 1,
+                    kind=kind,
+                    phase=phase if phase in stages else "OTHER",
+                    error=error,
+                ),
+            )
+        )
+        self.unbound -= 1
+
+    def report(self, limited):
+        # Check line boundaries once per file outside the paused callback.
+        # V8 uses UTF-16 code units. Ignore byte offsets and source maps.
+        valid = set()
+        by_slot = {}
+        for i, (_, event) in enumerate(self.events):
+            by_slot.setdefault(event["slot"], []).append(i)
+        for indices in by_slot.values():
+            body = self.events[indices[0]][0]
+            if len(body) > 8 * 1024**2:
+                self.limited = True
+                continue
+            try:
+                text = body.decode("utf-8")
+            except UnicodeError:
+                continue
+            if text.startswith("\ufeff"):
+                continue
+            lines = {}
+            for i in indices:
+                lines.setdefault(self.events[i][1]["line"], []).append(i)
+            begin = 0
+            for line, stop in enumerate(re.finditer(r"\r\n|[\n\r\u2028\u2029]|\Z", text), 1):
+                if line > 100000:
+                    self.limited = True
+                    break
+                if line in lines:
+                    units = len(text[begin : stop.start()].encode("utf-16-le")) // 2
+                    valid.update(i for i in lines.pop(line) if self.events[i][1]["column"] <= units)
+                if not lines:
+                    break
+                begin = stop.end()
+        return dict(
+            untrusted=True,
+            limited=self.limited or limited,
+            unbound=self.unbound + len(self.events) - len(valid),
+            events=[self.events[i][1] for i in sorted(valid)],
+        )
+
+
+def diagnostic_review(diagnostic):
+    """Return only a closed investigation category. Page signals cannot grant a retry."""
+    failure = diagnostic.get("failure", {})
+    hints = diagnostic.get("loadHints", {})
+    if (
+        "policy" in diagnostic
+        or failure.get("consoleGroup") == "CSP"
+        or "cspGroup" in failure
+        or any(
+            "SECURITY" in diagnostic.get(k, {}).get("faults", [])
+            for k in ("failure", "before", "after")
+        )
+    ):
+        return "CHECK_OFFLINE_POLICY"
+    if diagnostic.get("limited") or hints.get("limited"):
+        return "CHECK_EVIDENCE_LIMIT"
+    if failure.get("program", {}).get("link") in ("FAILED", "MIXED"):
+        return "CHECK_GRAPHICS_LINK"
+    if failure.get("program", {}).get("compile") in ("FAILED", "MIXED"):
+        return "CHECK_GRAPHICS_COMPILE"
+    signals = set(failure.get("faults", []))
+    if hints.get("untrusted") is True and hints.get("limited") is False:
+        before = hints.get("before", {})
+        for kind in ("exception", "warning", "error", "log"):
+            signals.update(before.get(kind, []))
+    if signals & {"MISSING_GLOBAL", "PLATFORM", "PLATFORM_API", "UNDEFINED_NAME"}:
+        return "CHECK_HOST_BINDINGS"
+    if signals & {"IMAGE_FACTORY", "ANIMATION_FRAME", "CANVAS_METHOD", "CANVAS_MISSING_METHOD"}:
+        return "CHECK_CANVAS_API"
+    if signals & {"ASSET_DECODE", "MISSING_FILE"}:
+        return "CHECK_ASSET_INPUTS"
+    if signals & {"EMPTY_DATA", "INVALID_JSON"}:
+        return "CHECK_DATA_INPUTS"
+    if signals & {"NETWORK", "FETCH_FAILED"}:
+        return "CHECK_OFFLINE_DEPENDENCIES"
+    if signals & {"TYPE", "TYPE_ERROR", "MISSING_VALUE", "MISSING_METHOD"} or diagnostic.get(
+        "firstScript", {}
+    ).get("type") in ("TYPE_ERROR", "SYNTAX_ERROR", "REFERENCE_ERROR", "ERROR"):
+        return "CHECK_SCRIPT_LOCATION"
+    return "CHECK_STARTUP_EVIDENCE"
+
+
+def review_windows(diagnostic):
+    """Summarize the same run, without attributing cumulative faults to a retry."""
+    hints = diagnostic["loadHints"]
+    result = dict(advisoryOnly=True, canRetry=False)
+    if "after" not in hints:
+        result["before"] = diagnostic_review(diagnostic)
+        return result
+    for window in ("before", "after"):
+        # Only loadHints is split at the input boundary. A caught exception
+        # from startup remains in the cumulative list after a quiet tap.
+        scoped = {
+            "untrusted": hints.get("untrusted"),
+            "limited": hints.get("limited"),
+            "before": hints[window],
+        }
+        category = diagnostic_review({"loadHints": scoped})
+        if window == "after" and category == "CHECK_STARTUP_EVIDENCE":
+            category = "CHECK_INPUT_EFFECT"
+        result[window] = category
+    return result
+
+
+def load_hint(message):
+    """Classify explicit signals only, never a stack frame or generic loading copy."""
+    if not isinstance(message, str):
+        return "UNKNOWN"
+    line = message[:513].partition("\n")[0]
+    if len(line) > 512:
+        return "UNKNOWN"
+    kind, _, text = line.strip().lower().partition(":")
+    if kind not in (
+        "error",
+        "typeerror",
+        "syntaxerror",
+        "referenceerror",
+        "encodingerror",
+        "invalidstateerror",
+        "networkerror",
+        "domexception",
+    ):
+        kind, text = "", line
+    text = text.strip().lower().rstrip(".。")
+    for category, pattern in (
+        (
+            "ASSET_DECODE",
+            r"(?:the )?source image (?:cannot|could not) be decoded"
+            r"|(?:image|asset|audio)_decode_failed"
+            r"|(?:image|audio|asset) decode failed|failed to decode (?:image|audio|asset)"
+            r"|(?:图像|图片|音频|素材)解码失败",
+        ),
+        (
+            "MISSING_FILE",
+            r"enoent(?:: .*)?|(?:net::)?err_file_not_found"
+            r"|local file not found|本地文件不存在",
+        ),
+        (
+            "EMPTY_DATA",
+            r"(?:response )?data (?:is )?empty|empty[ _](?:data|response(?: body)?)"
+            r"|数据为空|空数据",
+        ),
+        (
+            "INVALID_JSON",
+            r"unexpected end of json input|invalid[ _]json|json parse error|json\s*解析失败"
+            r"|.* is not valid json|(?:expected|unexpected|bad|unterminated|no number).*"
+            r" in json at position \d+(?: \(line \d+ column \d+\))?",
+        ),
+        ("FETCH_FAILED", r"failed to fetch"),
+        (
+            "NETWORK",
+            r"network(?: request)?[ _](?:failed|error)|网络错误|网络请求失败"
+            r"|networkerror when attempting to fetch resource"
+            r"|net::err_(?:internet_disconnected|connection_refused|name_not_resolved|timed_out)",
+        ),
+        ("PLATFORM_API", r"(?:tt|wx|my|uni|taro)(?:\.[\w$]+)? is not (?:defined|a function)"),
+        ("UNDEFINED_NAME", r"[\w$]+ is not defined"),
+        ("MISSING_VALUE", r"cannot read properties of (?:null|undefined)(?: \(reading .*\))?"),
+    ):
+        if re.fullmatch(pattern, text):
+            return category
+    return {
+        "typeerror": "TYPE_ERROR",
+        "referenceerror": "REFERENCE_ERROR",
+        "syntaxerror": "SYNTAX_ERROR",
+        "networkerror": "NETWORK",
+    }.get(kind, "UNKNOWN")
+
+
+def load_arguments(args):
+    # Only already-delivered CDP primitives, native error descriptions and
+    # shallow string previews. Never dereference a handle, getter or stack.
+    signals = set()
+    for arg in args[:8]:
+        if arg.get("type") == "string":
+            signals.add(load_hint(arg.get("value")))
+        elif arg.get("subtype") == "error":
+            signals.add(load_hint(arg.get("description")))
+        elif arg.get("type") == "object":
+            for prop in (arg.get("preview") or {}).get("properties", [])[:12]:
+                if prop.get("type") == "string" and prop.get("name") in (
+                    "code",
+                    "message",
+                    "errMsg",
+                    "error",
+                ):
+                    signals.add(load_hint(prop.get("value")))
+    return signals - {"UNKNOWN"}
+
+
 def fault_category(item):
     # CDP can report caught exceptions. Classify in memory only. Do not
     # evaluate getters, retrieve call frames or emit any part of the text.
@@ -1403,12 +1717,17 @@ async def touch(session, step, *, paced=False):
 
 
 async def shutdown(resource, phase, *, budget=5):
-    # A slow close must not mask a more specific policy or action failure.
-    pending_failure = sys.exc_info()[0] is not None
+    # Preserve cancellation and terminal failures. An unconfirmed close must
+    # never leave a recoverable pre-input result for the owner to act upon.
+    pending = sys.exc_info()[1]
     try:
         await asyncio.wait_for(resource.close(), timeout=budget)
     except Exception as exc:
-        if not pending_failure:
+        if pending is None or (
+            isinstance(pending, ObservationError)
+            and str(pending) in ("SCRIPT", "CLAIM_READY")
+            and pending.receipt["startedInput"] is False
+        ):
             timed = isinstance(exc, TimeoutError) or type(exc).__name__ == "TimeoutError"
             raise RefusedError(phase + ("_TIMEOUT" if timed else "_FAILED")) from None
 
@@ -1466,6 +1785,7 @@ async def observe(browser, files, request):
     pending = set()
     world = None
     diagnose = request.get("diagnose") is True
+    sites = LoadSites(files) if request.get("loadSites") else None
     literal = (
         fragment_template(files, request["fragmentProbe"]) if "fragmentProbe" in request else None
     )
@@ -1485,6 +1805,39 @@ async def observe(browser, files, request):
     first_console = None
     first_csp = "OTHER"
     first_policy = None
+    # Group by the first dispatch attempt. Cumulative appHints/faults cannot
+    # distinguish a repeated exception from a quiet retry. Neither proves cause.
+    load_groups = {"before": {}, "after": {}}
+    load_counts = {}
+    load_limited = False
+
+    def record_load(kind, args):
+        nonlocal load_limited
+        window = "after" if started_input else "before"
+        # Noisy startup logs must not consume the warning or exception budget.
+        count = load_counts.get((window, kind), 0)
+        if count == 64:
+            load_limited = True
+            return
+        load_counts[window, kind] = count + 1
+        signals = load_arguments(args)
+        if signals or kind != "log":
+            load_groups[window].setdefault(kind, set()).update(signals or {"UNKNOWN"})
+
+    def load_report():
+        report = {"untrusted": True, "limited": load_limited or observation["limited"]}
+        windows = ("before", "after") if started_input else ("before",)
+        for window in windows:
+            report[window] = {key: sorted(values) for key, values in load_groups[window].items()}
+        return report
+
+    def console_args(item):
+        hints.update(console_hints(item))
+        kind = item.get("type")
+        if sites is not None and kind in ("warning", "error"):
+            sites.console(item, phase)
+        if kind in ("warning", "error", "log"):
+            record_load(kind, item.get("args", []))
 
     def console_event(msg):
         nonlocal first_console, first_csp
@@ -1502,6 +1855,9 @@ async def observe(browser, files, request):
         pauses += 1
         try:
             if item.get("reason") in {"exception", "promiseRejection"} and pauses <= 32:
+                if sites is not None:
+                    sites.note(item, phase)
+                record_load("exception", [item.get("data") or {}])
                 category = fault_category(item)
                 if category not in faults:
                     faults.append(category)
@@ -1643,6 +1999,8 @@ async def observe(browser, files, request):
                     }
                     and not kind.startswith("text/html")
                 ):
+                    if sites is not None and req.resource_type == "script":
+                        sites.served(url)
                     await route.fulfill(
                         headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
                         content_type=kind,
@@ -1679,6 +2037,33 @@ async def observe(browser, files, request):
         if item["context"].get("name") == "maoe-observe":
             world = item["context"]["id"]
 
+    async def guard_status():
+        require(world is not None, "GUARD_UNPROVEN")
+        if policy_enabled:
+            allowed, kind = await page.evaluate(
+                "[window.__maoeDenied === false,window.__maoeDenyKind]"
+            )
+            if allowed is False:
+                denied_guard(kind)
+        else:
+            allowed = await page.evaluate("window.__maoeDenied === false")
+        require(allowed is not False, "POLICY")
+        require(allowed is True, "GUARD_UNPROVEN")
+        reply = await session.send(
+            "Runtime.evaluate",
+            {
+                "contextId": world,
+                "expression": "readObservation()",
+                "returnByValue": True,
+            },
+        )
+        status = reply["result"].get("value")
+        require(type(status) is dict and type(status.get("blocked")) is bool, "GUARD_UNPROVEN")
+        if status["blocked"]:
+            deny("CSP")
+            raise RefusedError("POLICY")
+        return status
+
     async def settle():
         # Observe an interval without resource activity or script errors, not a
         # fixed bitmap. Animating WebGL scenes need not stop drawing.
@@ -1690,27 +2075,9 @@ async def observe(browser, files, request):
             await asyncio.sleep(0.05)
         require(not problem, problem)
         require(loaded and world and page.url.startswith(BASE), "NAVIGATION")
-        if policy_enabled:
-            allowed, kind = await page.evaluate(
-                "[window.__maoeDenied === false,window.__maoeDenyKind]"
-            )
-            if not allowed:
-                denied_guard(kind)
-                raise RefusedError("POLICY")
-        else:
-            require(await page.evaluate("window.__maoeDenied === false"), "POLICY")
-        reply = await session.send(
-            "Runtime.evaluate",
-            {
-                "contextId": world,
-                "expression": "readObservation()",
-                "returnByValue": True,
-            },
-        )
-        status = reply["result"].get("value")
-        if not status or status["blocked"]:
-            deny("CSP" if status else "GUARD")
-            raise RefusedError("POLICY")
+        status = await guard_status()
+        # A denial may arrive while the isolated-world read is in flight.
+        require(not problem, problem)
         require(status["ready"], "UNSTABLE")
         return status
 
@@ -1808,8 +2175,10 @@ async def observe(browser, files, request):
             source = STATS_PROBE.replace("STATS_NAME_LITERAL", json.dumps(request["statsKey"]))
             await session.send("Page.addScriptToEvaluateOnNewDocument", {"source": source})
         if diagnose:
-            session.on("Runtime.consoleAPICalled", lambda item: hints.update(console_hints(item)))
+            session.on("Runtime.consoleAPICalled", console_args)
             session.on("Debugger.paused", resume)
+            if sites is not None:
+                session.on("Debugger.scriptParsed", sites.parsed)
             await session.send("Debugger.enable", {"maxScriptsCacheSize": 0})
             await session.send("Debugger.setPauseOnExceptions", {"state": "all"})
         monitor = MONITOR + (CSP_MONITOR if diagnose else "")
@@ -1954,6 +2323,10 @@ async def observe(browser, files, request):
             else:
                 evidence["claim"] = {"ready": True, "absentBefore": True, "visibleAfter": True}
         frames = (before, *intermediate, after)
+        if diagnose:
+            observation["loadHints"] = load_report()
+            if sites is not None:
+                observation["loadSites"] = sites.report(observation["limited"])
         if trace:
             require(len(frames) == len(request["steps"]) + 1, "ACTION")
             evidence["beforeSha256"] = hashlib.sha256(before).hexdigest()
@@ -1976,8 +2349,23 @@ async def observe(browser, files, request):
     except Exception as exc:
         timed = isinstance(exc, TimeoutError) or type(exc).__name__ == "TimeoutError"
         code = str(exc) if isinstance(exc, RefusedError) else problem
-        if code == "POLICY":
+        if code == "POLICY" or problem == "POLICY":
             raise await policy_error() from None
+        # settle() can stop on the first script error before it reads either
+        # guard. Recheck this same page, never reload it to fill an unknown.
+        if code in ("SCRIPT", "CLAIM_READY"):
+            try:
+                await asyncio.wait_for(guard_status(), timeout=1)
+            except Exception as guard_error:
+                if problem == "POLICY" or (
+                    isinstance(guard_error, RefusedError) and str(guard_error) == "POLICY"
+                ):
+                    raise await policy_error() from None
+                raise ObservationError("GUARD_UNPROVEN", started_input) from None
+            if problem == "POLICY":
+                raise await policy_error() from None
+            if problem == "SCRIPT":
+                code = "SCRIPT"
         if code == "SCRIPT" and first_script is not None:
             # No new interaction or screenshots on refusal. A failing page
             # may already be gone; in that case leave all probe data unknown.
@@ -2027,15 +2415,29 @@ async def observe(browser, files, request):
                 "firstScript": first_script,
                 "selector": selector_hint(mask),
                 "failure": failure,
+                "loadHints": load_report(),
                 "limited": observation.get("limited", True),
             }
+            if sites is not None:
+                diagnostic["loadSites"] = sites.report(observation.get("limited", True))
             if literal is not None:
                 diagnostic["fragment"] = await fragment_result(page, literal)
+            if problem == "POLICY":
+                raise await policy_error() from None
             raise ObservationError("SCRIPT", started_input, diagnostic) from None
         code = code or phase + ("_TIMEOUT" if timed else "_FAILED")
         raise ObservationError(code, started_input) from None
     finally:
+        pending_error = sys.exc_info()[1]
         await shutdown(ctx, "CONTEXT_CLOSE")
+        # Late denials suppress frames and recovery in every mode. Never reset
+        # the input boundary or replace an existing (more precise) refusal.
+        if problem == "POLICY" and (
+            pending_error is None
+            or (isinstance(pending_error, ObservationError) and str(pending_error) != "POLICY")
+        ):
+            info = {"policy": dict(first_policy)} if policy_enabled and first_policy else None
+            raise ObservationError("POLICY", started_input, info) from None
 
 
 async def run(files, request):
@@ -2122,8 +2524,11 @@ def main(args):
             with private(path) as current:
                 require(os.path.sameopenfile(root, current), "CHANGED")
                 require(snapshot(current)[1] == summary, "CHANGED")
+            receipt = rejected if rejected is not None else evidence
+            diagnostic = receipt.get("diagnostic")
+            if diagnostic and "loadHints" in diagnostic and "policy" not in diagnostic:
+                diagnostic["review"] = review_windows(diagnostic)
             if "graphics" in request:
-                receipt = rejected if rejected is not None else evidence
                 receipt.update(graphics="webgl1", observationOnly=True)
             if rejected is not None:
                 return rejected

@@ -53,6 +53,32 @@ test('only explicitly supported preview profiles can produce separately marked e
   assert.notEqual(alt.evidence,base.evidence)
 })
 
+test('unavailable output inspection after transfer is distinct from proven byte drift',async t=>{
+  for(const missing of [true,false]){
+    const input=await setup(t)
+    input.face=input.candidate
+    let calls=0
+    input.adapter.face={
+      source:()=>'/',
+      async compile(args){
+        return {...await input.adapter.buildH5(args),dist:join(args.root,'dist')}
+      },
+      async manifest(){
+        if(++calls===2&&missing)return undefined
+        return {dist:digest('manifest'+calls),files:1,bytes:5}
+      }
+    }
+    if(missing){
+      const failure=await buildPreview(input)
+      assert.equal(failure.ok,false)
+      assert.equal(failure.code,'PREVIEW_INPUT')
+      assert.equal(failure.reason,'MANIFEST_UNAVAILABLE')
+    }else await assert.rejects(buildPreview(input),{code:'CHANGED'})
+    assert.equal(calls,2)
+    assert.deepEqual(await readdir(input.dir),[])
+  }
+})
+
 test('a rejected manifest still identifies an observation-only build without retaining it',options,async t=>{
   const input=await setup(t,root=>symlink('../../index.html',join(root,'dist/h5/linked.html')))
   const h5Profile='sample-profile'

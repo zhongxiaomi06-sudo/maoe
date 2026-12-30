@@ -138,6 +138,179 @@ async function verifyArtifact({directory:path,dist,files,bytes},manifest){
     await privateDir(dirname(path))===parent&&await privateDir(path)===root)
 }
 
+// Selection is by explicit seal under the bound store. A receipt never
+// supplies a path to follow. Old releases used random reservation names.
+async function selectedRecords(store,seals){
+  const dest=join(store,'builds'),owner=await privateDir(store),parent=await privateDir(dest)
+  const names=await readdir(dest),rows={}
+  unproven(names.length<=128)
+  for(const name of names){
+    const legacy=/^baseline-[a-zA-Z0-9]{6}$/.test(name)
+    unproven(legacy||/^baseline-[a-f0-9]{64}$/.test(name))
+    if(!legacy&&name!=='baseline-'+seals.landing&&name!=='baseline-'+seals.face)continue
+    const dir=join(dest,name),id=await privateDir(dir)
+    const intent=await read(dir,'intent.json')
+    unproven(intent)
+    const {data:c}=intent
+    const side=c.seal===seals.landing?'landing':c.seal===seals.face?'face':null
+    if(!side&&legacy)continue
+    unproven(side&&c.surface===side&&validCommon(c)&&!rows[side]&&(legacy||name==='baseline-'+c.seal))
+    rows[side]={dir,id,intent,legacy}
+  }
+  for(const side of ['landing','face']){
+    const row=rows[side]
+    unproven(row)
+    await readSuccess(row)
+  }
+  changed(await privateDir(dest)===parent&&await privateDir(store)===owner)
+  return {owner,parent,rows}
+}
+
+async function readSuccess(row){
+  const {dir,id,intent:{data:c}}=row,side=c.surface
+  const terminal=await read(dir,'receipt.json')
+  unproven(terminal&&!await lookup(join(dir,'.receipt-pending')))
+  validateResult(dir,terminal.data,c)
+  unproven(terminal.data.built)
+  const build=terminal.data.build
+  const fields=['ok','code','directory','dependencies','dist','evidence','files','bytes']
+  if(Object.hasOwn(c,'packages')){
+    const p=build.packages
+    fields.push('packages')
+    evidence(side==='face'&&c.packages==='public-locked'&&positive(c.packageCount)&&p&&
+      Object.keys(p).length===7&&p.ok===true&&p.code==='ASSEMBLED'&&
+      p.count===c.packageCount&&p.verified===p.count&&positive(p.packages)&&
+      p.count<=p.packages&&p.packages<=1600&&Number.isSafeInteger(p.skipped)&&
+      p.skipped>=0&&p.skipped<=p.packages-p.count&&positive(p.bytes)&&p.bytes<=2*1024**3)
+  }
+  evidence(Object.keys(build).length===fields.length&&fields.every(k=>Object.hasOwn(build,k)))
+  const children=await readdir(dir)
+  const output=children.filter(n=>/^(?:landing|face)-/.test(n))
+  unproven(children.length<=35&&output.length===1&&new RegExp('^'+side+'-[0-9A-Za-z]{6}$').test(output[0]))
+  const local=join(dir,output[0],'dist')
+  evidence(build.directory===local)
+  Object.assign(row,{terminal,local,parent:await privateDir(dirname(local)),root:await privateDir(local)})
+  changed(await privateDir(dir)===id)
+}
+
+async function verifySuccess(row,manifest,packagePlan,signal){
+  const {dist,files,bytes,packages}=row.terminal.data.build
+  if(Object.hasOwn(row.intent.data,'packages')){
+    evidence(packagePlan?.ok===true&&packagePlan.code==='CHECKED'&&
+      ['count','packages','skipped'].every(k=>packages[k]===packagePlan[k]))
+  }
+  try{
+    await verifyArtifact({directory:row.local,dist,files,bytes},async path=>{
+      const result=await manifest(path,signal)
+      insist(result,'ARTIFACT_UNPROVEN')
+      return result
+    })
+  }catch(e){
+    signal?.throwIfAborted()
+    insist(false,e.code==='EVIDENCE'?'ARTIFACT_CHANGED':'ARTIFACT_UNPROVEN')
+  }
+  return {files,bytes}
+}
+
+export async function inspectBuildPair(store,seals,signal){
+  insist(hash(seals.landing)&&hash(seals.face)&&seals.landing!==seals.face,'INPUT')
+  const scan=async()=>{
+    signal?.throwIfAborted()
+    try{return await selectedRecords(store,seals)}
+    catch(e){
+      if(['CHANGED','EVIDENCE'].includes(e.code))throw e
+      unproven(false)
+    }
+  }
+  const snapshot=await scan(),pinned=json(snapshot)
+  const {landing,face}=snapshot.rows
+  const check=async()=>changed(json(await scan())===pinned)
+  return {
+    landing:landing.intent.data,face:face.intent.data,legacy:landing.legacy||face.legacy,check,
+    sourceDir(side){
+      insist(side==='landing'||side==='face','INPUT')
+      return snapshot.rows[side].dir
+    },
+    async verify(side,common,manifest,packagePlan){
+      insist(side==='landing'||side==='face','INPUT')
+      const row=snapshot.rows[side]
+      insist(same(common,row.intent.data),'SEAL_MISMATCH')
+      return verifySuccess(row,manifest,packagePlan,signal)
+    }
+  }
+}
+
+// Caller holds the physical project lock. Inspect only baseline intents to
+// detect equivalent work, including legacy names and reordered input lists.
+// Never open another candidate's receipt or follow a path from an intent.
+async function currentReservation(store,common,signal,forConfirmation){
+  insist(validCommon(common),'INPUT')
+  signal?.throwIfAborted()
+  try{
+    const dest=join(store,'builds'),owner=await privateDir(store)
+    if(!await lookup(dest))return {owner,remaining:128}
+    const parent=await privateDir(dest)
+    if(forConfirmation){
+      // Preserve exact-seal replay errors without visiting unrelated intents.
+      const exact=join(dest,'baseline-'+common.seal)
+      if(await lookup(exact))await prior(exact,common,false)
+    }
+    const names=await readdir(dest)
+    unproven(names.length<=128)
+    let row
+    for(const name of names){
+      signal?.throwIfAborted()
+      const legacy=/^baseline-[a-zA-Z0-9]{6}$/.test(name)
+      unproven(legacy||/^baseline-[a-f0-9]{64}$/.test(name))
+      const dir=join(dest,name),id=await privateDir(dir)
+      const intent=await read(dir,'intent.json'),c=intent?.data
+      unproven(validCommon(c)&&(legacy||name==='baseline-'+c.seal))
+      changed(await privateDir(dir)===id)
+      if(c.seal!==common.seal){
+        insist(['release','surface','base','candidate'].some(k=>c[k]!==common[k]),'BUILD_CONFLICT')
+        continue
+      }
+      unproven(same(c,common)&&!row)
+      if(forConfirmation)await prior(dir,common,false)
+      // A legacy record can prevent a retry but never prove a current build.
+      unproven(!legacy)
+      row={dir,id,intent}
+    }
+    if(row)await readSuccess(row)
+    else unproven(names.length<128)
+    changed(await privateDir(dest)===parent&&await privateDir(store)===owner)
+    signal?.throwIfAborted()
+    return {owner,parent,row,remaining:128-names.length}
+  }catch(e){
+    signal?.throwIfAborted()
+    if(['CHANGED','BUILD_REPLAYED','BUILD_CONFLICT'].includes(e.code)||
+      !forConfirmation&&e.code==='EVIDENCE')throw e
+    unproven(false)
+  }
+}
+
+// Fail before the remote check. beginBuild still reserves the seal exclusively.
+export async function assertBuildAvailable(store,common,signal){
+  await currentReservation(store,common,signal,true)
+}
+
+export async function inspectCurrentBuild(store,common,manifest,packagePlan,signal){
+  const scan=()=>currentReservation(store,common,signal,false)
+  const snapshot=await scan(),pinned=json(snapshot)
+  const stable=async()=>changed(json(await scan())===pinned)
+  if(!snapshot.row)return {state:'MISSING',check:stable,remaining:snapshot.remaining}
+  const verify=async()=>{
+    const counts=await verifySuccess(snapshot.row,manifest,packagePlan,signal)
+    await stable()
+    return counts
+  }
+  const counts=await verify()
+  return {state:'VERIFIED',...counts,check:async()=>{
+    await stable()
+    await verify()
+  }}
+}
+
 export async function attestBuild(dir,result,manifest){
   const active=current.get(dir)
   unproven(active)

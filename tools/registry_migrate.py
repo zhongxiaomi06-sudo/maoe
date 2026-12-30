@@ -192,9 +192,210 @@ def frozen_digest(job, row):
     )
 
 
-def idle(base, moving, *, preserve=False):
+def require_exited(pid):
+    check(type(pid) is int and 1 < pid < 2**31, "OPEN_ORDER")
+    try:
+        os.kill(pid, 0)  # Existence only. Neither an expired deadline nor a free lock proves exit.
+    except ProcessLookupError:
+        return
+    except PermissionError as error:
+        raise ValueError("BUSY") from error
+    raise ValueError("BUSY")
+
+
+def release_fingerprint(job, controls, opaque):
+    check({p.name for p in job.iterdir()} == controls | opaque, "OPEN_ORDER")
+    # No source, prompt, log, model output or project index is opened.
+    metadata = {}
+    for name in sorted(controls | opaque):
+        s = (job / name).lstat()
+        check(
+            stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == os.getuid()
+            and not s.st_mode & 0o077 and s.st_size > 0
+            and (name in opaque or s.st_size <= 65536),
+            "OPEN_ORDER",
+        )
+        if name in opaque:
+            metadata[name] = [s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns]
+    digests = {n: tx.digest(job / n) for n in sorted(controls)}
+    check(all(not mode & 0o077 for _, mode in digests.values()), "OPEN_ORDER")
+    return fingerprint([metadata, digests])
+
+
+def recheck_release(job, row, controls, opaque, seal):
+    check(
+        tx.encode(read(job / "state.json")) == tx.encode(row)
+        and release_fingerprint(job, controls, opaque) == seal,
+        "STALE",
+    )
+    check(not exists(job.parent / "active.json"), "BUSY")
+    return seal
+
+
+def stopped_test_digest(job, row):
+    """Read-only release coordination only. No resumability, refund or migration."""
+    steps, pid, frame = row.get("steps"), row.get("pid"), row.get("frame")
+    staged = type(row.get("pending")) is dict and "failureStage" in row["pending"]
+    step_keys = {"id", "node", "ok", "phase", "reasons", "report"}
+    failure_keys = {"at", "code"}
+    if staged:
+        step_keys.add("failureStage")
+        failure_keys.update(("stage", "elapsedMs"))
+    check(
+        set(row) == {"steps", "pending", "pid", "frame", "code", "deadline", "phase",
+                     "repairs", "status", "updated"}
+        and row["status"] == "check_usage" and row["code"] == "UNAVAILABLE"
+        and row["phase"] == "test" and type(row["repairs"]) is int and row["repairs"] == 0
+        and type(row["deadline"]) is int and type(row["updated"]) is int
+        and 0 < row["updated"] <= time.time_ns() // 1_000_000
+        and row["deadline"] > 0 and type(pid) is int and 1 < pid < 2**31
+        and type(frame) is str and lab.SHA.fullmatch(frame)
+        and type(steps) is list and len(steps) == 1 and type(steps[0]) is dict
+        and steps[0] == row["pending"] and set(steps[0]) == step_keys
+        and steps[0]["id"] == "codex" and steps[0]["phase"] == "test"
+        and steps[0]["node"] == "test-1" and steps[0]["ok"] is False,
+        "OPEN_ORDER",
+    )
+    require_exited(pid)
+    controls = {"state.json", "preview.json", "test-1.request.json", "test-1.failure.json"}
+    opaque = {"approved-index.json", "test-1.task.md", frame + ".files.json"}
+    seal = release_fingerprint(job, controls, opaque)
+    request = read(job / "test-1.request.json")
+    failure = read(job / "test-1.failure.json")
+    check(
+        type(request) is dict and set(request) == {
+            "at", "deep", "key", "maxTokens", "model", "node", "provider", "role"
+        }
+        and request["provider"] == "codex-cli" and request["role"] == "director"
+        and request["node"] == "test-1" and type(request["key"]) is str
+        and lab.SHA.fullmatch(request["key"])
+        and type(failure) is dict and set(failure) == failure_keys
+        and (not staged or (
+            failure["stage"] == steps[0]["failureStage"]
+            and failure["stage"] in ("SETUP", "SPAWN", "INIT", "THREAD", "TURN", "STREAM",
+                                     "TOOL", "EXIT", "RECEIPT")
+            and type(failure["elapsedMs"]) is int and 0 <= failure["elapsedMs"] < 2**53
+        ))
+        and failure["code"] == "UNAVAILABLE"
+        and all(type(t) is str and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", t
+        ) for t in [request["at"], failure["at"]])
+        and request["at"] <= failure["at"],
+        "OPEN_ORDER",
+    )
+    return recheck_release(job, row, controls, opaque, seal)
+
+
+def stopped_implementation_digest(job, row):
+    """Fence a stopped first implementation for a tool release only. No retry or refund."""
+    def integer(value, minimum=0):
+        return type(value) is int and minimum <= value < 2**53
+
+    def sha(value):
+        return type(value) is str and lab.SHA.fullmatch(value)
+
+    steps, frame = row.get("steps"), row.get("frame")
+    empty = tx.sha(b"{}")
+    check(
+        set(row) == {"code", "deadline", "frame", "pending", "phase", "pid", "repairs",
+                     "status", "steps", "tester", "updated"}
+        and row["status"] == "check_usage" and row["code"] == "LIMIT"
+        and row["phase"] == "implement" and row["tester"] == "codex"
+        and integer(row["repairs"]) and row["repairs"] == 0
+        and integer(row["deadline"], 1) and integer(row["updated"], 1)
+        and row["updated"] <= min(row["deadline"], time.time_ns() // 1_000_000)
+        and sha(frame) and frame != empty and type(steps) is list and len(steps) == 2
+        and all(type(step) is dict for step in steps)
+        and tx.encode(steps[1]) == tx.encode(row["pending"]),
+        "OPEN_ORDER",
+    )
+    require_exited(row["pid"])
+    first, last = steps
+    common = {"id", "input", "node", "ok", "output", "phase", "reasons"}
+    check(
+        set(first) == common | {"hash", "model", "ms"}
+        and first["phase"] == "test" and first["node"] == "test-1"
+        and first["id"] == "codex" and first["ok"] is True and sha(first["hash"])
+        and integer(first["ms"]) and first["model"] == "gpt-6.3-astra"
+        and set(last) == common | {"effort", "failureStage", "journalHint", "report"}
+        and last["phase"] == "implement" and last["node"] == "implement-2"
+        and last["id"] == "kimi" and last["ok"] is False and last["effort"] == "low"
+        and last["failureStage"] == "STREAM" and last["journalHint"] == "COMPLETED"
+        and type(last["report"]) is str and all(
+            integer(step["input"], 1) and integer(step["output"], 1)
+            and type(step["reasons"]) is list and all(type(r) is str for r in step["reasons"])
+            for step in steps
+        ),
+        "OPEN_ORDER",
+    )
+    controls = {"state.json", "preview.json", "test-1.request.json", "test-1.receipt.json",
+                "implement-2.request.json", "implement-2.failure.json"}
+    opaque = {"approved-index.json", "test-1.task.md", "test-1.txt", "implement-2.task.md",
+              empty + ".files.json", frame + ".files.json"}
+    seal = release_fingerprint(job, controls, opaque)
+    test = read(job / "test-1.request.json")
+    receipt = read(job / "test-1.receipt.json")
+    impl = read(job / "implement-2.request.json")
+    failure = read(job / "implement-2.failure.json")
+    request = {"at", "deep", "key", "model", "node", "provider", "role"}
+    check(
+        all(type(v) is dict for v in (test, receipt, impl, failure))
+        and set(test) == request | {"maxTokens"} and set(impl) == request | {"effort"}
+        and test["node"] == "test-1" and test["provider"] == "codex-cli"
+        and test["role"] == "director" and test["deep"] is True
+        and integer(test["maxTokens"]) and test["maxTokens"] == 24000
+        and first["input"] + first["output"] <= test["maxTokens"]
+        and impl["node"] == "implement-2" and impl["provider"] == "kimi-code-cli"
+        and impl["role"] == "builder" and impl["deep"] is True
+        and impl["model"] == "kimi-code/k3.1-pro" and impl["effort"] == last["effort"]
+        and sha(impl["key"]) and sha(test["key"]) and impl["key"] != test["key"]
+        and set(receipt) == {"actions", "actual", "finished", "harness", "hash", "input",
+                              "key", "model", "ms", "node", "output"}
+        and receipt["key"] == test["key"] and receipt["node"] == "test-1"
+        and receipt["harness"] == "native-v1" and receipt["hash"] == first["hash"]
+        and receipt["actual"] == receipt["model"] == test["model"] == first["model"]
+        and all(integer(receipt[k]) and receipt[k] == first[k] for k in ("input", "output", "ms"))
+        and set(failure) == {"at", "code", "elapsedMs", "input", "journal", "journalHint",
+                              "output", "stage"}
+        and failure["code"] == row["code"] and failure["stage"] == last["failureStage"]
+        and failure["journal"] == "PRESENT" and failure["journalHint"] == last["journalHint"]
+        and integer(failure["elapsedMs"])
+        and all(integer(failure[k]) and failure[k] == last[k] for k in ("input", "output")),
+        "OPEN_ORDER",
+    )
+    actions = receipt["actions"]
+    dates = [test["at"], receipt["finished"], impl["at"], failure["at"]]
+    check(
+        type(actions) is dict
+        and set(actions) == {"commands", "edits", "views", "plans", "tools", "failed"}
+        and all(integer(n) for n in actions.values())
+        and sum(actions.values()) - actions["failed"] <= 48
+        and actions["failed"] <= actions["commands"] + actions["edits"] + actions["tools"]
+        and all(type(t) is str and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", t
+        ) for t in dates) and dates == sorted(dates),
+        "OPEN_ORDER",
+    )
+    try:
+        times = [datetime.datetime.fromisoformat(t[:-1] + "+00:00") for t in dates]
+    except ValueError as error:
+        raise ValueError("OPEN_ORDER") from error
+    check(round(times[-1].timestamp() * 1000) <= row["updated"], "OPEN_ORDER")
+    return recheck_release(job, row, controls, opaque, seal)
+
+
+def idle(base, moving, *, preserve=False, release_only=False, survey_only=False, folio_only=False):
     held = {}
+    check(folio_only is False or (
+        folio_only is True and moving is False and preserve is True
+        and survey_only is False and release_only is False), "SCOPE")
     check(not (moving and preserve), "SCOPE")
+    check(not release_only or preserve and not moving, "SCOPE")
+    check(
+        survey_only is False
+        or survey_only is True and preserve is True and moving is False and release_only is False,
+        "SCOPE",
+    )
     # Only the execution store belonging to this registration. No traversal of
     # feedback, prior answers, model logs or a different project's order state.
     for kind in ("orders", "engineering"):
@@ -216,14 +417,39 @@ def idle(base, moving, *, preserve=False):
                 continue
             row = read(state, 2**22)
             check(isinstance(row, dict), "OPEN_ORDER")
+            if (survey_only or folio_only) and kind == "engineering":
+                # These observations may preserve only their specific stopped job.
+                # Neither may fall back to the other kind or use the release exception.
+                if row.get("status") == "check_usage":
+                    check(not held, "OPEN_ORDER")
+                    verify = stopped_implementation_digest if folio_only else stopped_test_digest
+                    held[job.name] = verify(job, row)
+                    continue
+                # A reserved retry can leave an unconfirmed debit in a terminal job.
+                steps = row.get("steps", [])
+                check(
+                    not row.get("usageIncomplete") and type(steps) is list
+                    and all(type(s) is dict and not s.get("unconfirmed") for s in steps),
+                    "OPEN_ORDER",
+                )
             if preserve and kind == "engineering" and row.get("status") == "check_usage":
-                held[job.name] = frozen_digest(job, row)
+                if release_only and row.get("phase") == "test":
+                    held[job.name] = stopped_test_digest(job, row)
+                elif release_only and row.get("phase") == "implement" and (
+                    type(row.get("pending")) is dict
+                    and row["pending"].get("failureStage") == "STREAM"
+                ):
+                    held[job.name] = stopped_implementation_digest(job, row)
+                else:
+                    held[job.name] = frozen_digest(job, row)
                 continue
             terminal = {"failed", "accepted", "stopped"}
             if kind == "orders":
                 terminal.update({"needs_review", "timeout"})
             check(row.get("status") in terminal and not row.get("pending"), "OPEN_ORDER")
             if kind == "orders":
+                if folio_only:
+                    check(not row.get("usageIncomplete"), "OPEN_ORDER")
                 check_order_usage(job, row)
     if moving:
         for name in (
@@ -270,7 +496,8 @@ def runtime(key, files):
 
 
 @contextlib.contextmanager
-def guard(key, ids, write, *, preserve=False):
+def guard(key, ids, write, *, preserve=False, release_only=False):
+    check(not release_only or not write and preserve and len(ids) == 1, "SCOPE")
     files = locations(key)
     base = runtime(key, files)
     take = tx.hold if write else observe
@@ -298,7 +525,7 @@ def guard(key, ids, write, *, preserve=False):
         with observe(files["pin"].parent / ".lock-claim"):
             check(files == locations(key), "STALE")
         if base:
-            idle(base, len(set(ids)) > 1, preserve=preserve)
+            idle(base, len(set(ids)) > 1, preserve=preserve, release_only=release_only)
         yield files
 
 

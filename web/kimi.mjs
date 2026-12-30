@@ -18,6 +18,11 @@ const VIA = 'Kimi Code CLI · OAuth'
 export const STUDIO_TEST_ORDER = Symbol('Studio independent Kimi test author')
 export {STUDIO_CODE_ORDER}
 export const ENGINEERING_INPUT = Symbol('bounded engineering prompt')
+// Only the host knows whether this implementation is a full desktop page.
+// This bounds the returned text, not the model budget. The host separately
+// checks each path and the assembled JSON including the frozen tests.
+export const DESKTOP_PAGE_OUTPUT = Symbol('bounded desktop implementation response')
+const desktopPageBytes = 72_000
 export const SHORT_IMPLEMENTATION = Symbol('single truncated engineering repair')
 export const STUDIO_TEST_LIMIT = Object.freeze({tokens:6144, chars:10000})
 const AGENT = `---
@@ -51,6 +56,7 @@ const reasons=Object.freeze({
   START:'本机 CLI 未能启动',EXIT:'CLI 非正常退出',SIGNAL:'CLI 被信号终止',
   REMOTE:'CLI 报告上游服务异常',PROFILE:'临时工作目录或配置准备失败',
   CLEANUP:'临时目录清理失败',STREAM:'回复格式检查失败',RECEIPT:'回执检查失败',
+  OUTPUT_CHARS:'回复超过本机字符上限',OUTPUT_BYTES:'整页回复超过本机 UTF-8 字节上限',
   TIMEOUT:'本机 CLI 达到时限',CANCELLED:'宿主取消了 CLI',BUFFER:'本机输出缓冲达到上限'
 })
 export const kimiFailureLabel=stage=>typeof stage==='string'&&Object.hasOwn(reasons,stage)?reasons[stage]:undefined
@@ -69,6 +75,7 @@ function journalHint(wire){
     if(!row||typeof row!=='object'||row.agentId&&row.agentId!=='main')return
     if(row.type==='turn.ended'){
       if(ended)return
+      if(isTruncated(row))truncated=true
       ended=row.reason==='completed'?'COMPLETED':row.reason==='failed'?'FAILED':'OTHER_END'
     }
     if(row.type==='turn.step.retrying')retry=true
@@ -316,6 +323,7 @@ async function receipt(home, visual, testOrder = false, author=false, short=fals
       throw fail('TOOL_DENIED')
     }
     if (item?.type === 'turn.ended') {
+      if(single&&isTruncated(item))throw fail('LIMIT')
       if(single&&(end||item.error!=null))throw fail('PROTOCOL')
       end=item
       if (item.reason !== 'completed') throw fail('PROTOCOL')
@@ -352,11 +360,11 @@ async function observeFailure(error, home, sessionId, author=false) {
   } catch { /* A missing or ambiguous meter is unknown, never zero. */ }
 }
 
-function textAnswer(stdout, limit, testOrder, author) {
+function textAnswer(stdout, limit, testOrder, author, page) {
   let text, version
   for (const item of jsonLines(stdout)) {
     if (item?.role === 'tool' || item?.tool_calls?.length || item?.function_call) throw fail('TOOL_DENIED')
-    if ((testOrder||author) && ['length','max_tokens','truncated'].includes(item?.finish_reason)) throw fail('LIMIT')
+    if ((testOrder||author) && isTruncated(item)) throw fail('LIMIT')
     if (item?.role === 'meta') {
       if (item.type === 'system.version') {
         if (version || !supportedKimiCli(item.version)) throw fail('PROTOCOL')
@@ -370,14 +378,20 @@ function textAnswer(stdout, limit, testOrder, author) {
     text = item.content.trim()
   }
   if (!text) throw fail('PROTOCOL')
-  if (text.length > limit) throw fail('LIMIT')
+  if (page) {
+    if (Buffer.byteLength(text) > desktopPageBytes) throw fail('LIMIT','OUTPUT_BYTES')
+  } else if (text.length > limit) throw fail('LIMIT',author?'OUTPUT_CHARS':undefined)
   return text
 }
 
-export async function callKimi({prompt, model, signal, deep = false, images, [STUDIO_TEST_ORDER]:testOrder, [STUDIO_CODE_ORDER]:codeOrder, [ENGINEERING_INPUT]:engineering, [SHORT_IMPLEMENTATION]:short=false}) {
+export async function callKimi({prompt, model, signal, deep = false, images, [STUDIO_TEST_ORDER]:testOrder,
+  [STUDIO_CODE_ORDER]:codeOrder, [ENGINEERING_INPUT]:engineering, [SHORT_IMPLEMENTATION]:short=false,
+  [DESKTOP_PAGE_OUTPUT]:page=false}) {
   const author=codeOrder===true
-  if(short!==false&&!(short===true&&author&&engineering===true&&deep===true&&images===undefined&&
-      typeof prompt==='string'&&prompt.startsWith('IMPLEMENT ')))throw fail('TOOL_DENIED')
+  if(short!==false||page!==false){
+    if(typeof short!=='boolean'||typeof page!=='boolean'||!author||engineering!==true||deep!==true||
+      images!==undefined||typeof prompt!=='string'||!prompt.startsWith('IMPLEMENT '))throw fail('TOOL_DENIED')
+  }
   if(author&&(!deep||testOrder!==undefined))throw fail('TOOL_DENIED')
   if (model !== MODEL) throw fail('UNAVAILABLE')
   if (typeof prompt !== 'string' || !prompt.trim() || prompt.includes('\0')) throw fail('PROTOCOL')
@@ -423,7 +437,7 @@ export async function callKimi({prompt, model, signal, deep = false, images, [ST
         '--output-format', 'stream-json', '--prompt=' + prompt], work, home,
         timeout, signal, author&&engineering===true)
       stage='STREAM'
-      const text = textAnswer(stdout, deep ? 20_000 : testOrder ? STUDIO_TEST_LIMIT.chars : 4500, testOrder,author)
+      const text = textAnswer(stdout, deep ? 20_000 : testOrder ? STUDIO_TEST_LIMIT.chars : 4500, testOrder,author,page)
       stage='RECEIPT'
       return {text, ...await receipt(home, null, testOrder, author,short)}
     } catch (err) {

@@ -36,6 +36,16 @@ const flags = [
     'mcp_servers={}'].flatMap(s => ['-c',s]),
 ]
 const failure = code => Object.assign(new Error('Codex 原生工具任务未通过验证。'), {code})
+// Only a local phase is evidence. Neither a CLI exit nor a missing receipt
+// identifies a provider failure or says whether the turn was billed.
+const failureStages = new Set(['SETUP','SPAWN','INIT','THREAD','TURN','STREAM','TOOL','EXIT','RECEIPT'])
+export const codexFailureStage = value => failureStages.has(value)
+function reportFailure(error,observed={failureStage:'SETUP'}) {
+  const known = ['INPUT','ROUTES','AUTH','TIMEOUT','UNAVAILABLE','PROTOCOL','TOOL_DENIED','LIMIT','NETWORK']
+  const code = error?.code === 'ELOOP' || error?.code === 'EEXIST' ? 'TOOL_DENIED'
+    : known.includes(error?.code) ? error.code : 'UNAVAILABLE'
+  return Object.assign(failure(code),{observed})
+}
 const check = (condition, code = 'PROTOCOL') => { if (!condition) throw failure(code) }
 const count = n => Number.isSafeInteger(n) && n > 0 ? n : null
 const subset = (n,total) => count(total)!==null && Number.isSafeInteger(n) && n>=0 && n<=total ? n : null
@@ -243,11 +253,14 @@ function threadParams(cwd, model, writer, project) {
   }
 }
 
-function run({cwd, env, signal, prompt, model, deep, materials, writer, project}) {
+function run({cwd, env, signal, prompt, model, deep, materials, writer, project, observed}) {
   return new Promise((resolve, reject) => {
     check(!signal.aborted, 'TIMEOUT')
     const meter=project?.native?nativeMeter(project.native):null
+    observed.failureStage = 'SPAWN'
     const child = childProcess.spawn(cli,meter?studioFlags:flags,{cwd,env,shell:false,detached:true,stdio:['pipe','pipe','pipe']})
+    observed.failureStage = 'INIT'
+    let spawned = false
     let stopped = false, buffer = '', bytes = 0, step = 1
     let thread, turn, text, usage, draft
     let threadModel=null, threadEffort=null, rerouted=null
@@ -263,7 +276,7 @@ function run({cwd, env, signal, prompt, model, deep, materials, writer, project}
     const active = new Map(), tools = []
     const sent = new Map()
     const abort = () => stop('TIMEOUT')
-    function stop(code, value) {
+    function stop(code, stage = observed.failureStage, value) {
       if (stopped) return
       stopped = true
       signal.removeEventListener('abort',abort)
@@ -271,9 +284,10 @@ function run({cwd, env, signal, prompt, model, deep, materials, writer, project}
         if (child.pid) process.kill(-child.pid,'SIGKILL')
         else child.kill('SIGKILL')
       } catch { /* already stopped */ }
-      if (code) reject(Object.assign(failure(code),{observed:{...observations(partial),...meter?.evidence(),transportBytes:bytes,
-        partialInput:count(partial.inputTokens),partialOutput:count(partial.outputTokens)}}))
-      else resolve(value)
+      if (!code) return resolve(value)
+      Object.assign(observed,observations(partial),meter?.evidence(),{failureStage:stage,transportBytes:bytes,
+        partialInput:count(partial.inputTokens),partialOutput:count(partial.outputTokens)})
+      reject(failure(code))
     }
     function send(message) {
       if (!stopped) child.stdin.write(JSON.stringify(message)+'\n')
@@ -303,7 +317,7 @@ function run({cwd, env, signal, prompt, model, deep, materials, writer, project}
         if (!stopped && !signal.aborted) send({id,result:{
           success:receipt.ok,contentItems:[{type:'inputText',text:output}],
         }})
-      }).catch(()=>stop('PROTOCOL'))
+      }).catch(()=>stop('PROTOCOL','TOOL'))
     }
     function reply({id, result, error}) {
       check(id === step && step <= 3)
@@ -312,6 +326,7 @@ function run({cwd, env, signal, prompt, model, deep, materials, writer, project}
       step++
       if (id === 1) {
         send({method:'initialized',params:{}})
+        observed.failureStage = 'THREAD'
         send({id:2,method:'thread/start',params:threadParams(cwd,model,writer,project)})
       } else if (id === 2) {
         check(result.approvalPolicy === 'never' && result.cwd === cwd &&
@@ -326,6 +341,7 @@ function run({cwd, env, signal, prompt, model, deep, materials, writer, project}
         // backend response identifier or proof of the per-turn effort.
         threadModel = result.model
         threadEffort = efforts.has(result.reasoningEffort) ? result.reasoningEffort : null
+        observed.failureStage = 'TURN'
         send({id:3,method:'turn/start',params:{threadId:thread,effort:deep?'high':'low',
           input:[{type:'text',text:prompt},...(project?.images ?? [])]}})
       } else {
@@ -381,6 +397,8 @@ function run({cwd, env, signal, prompt, model, deep, materials, writer, project}
         if (p.turn.status !== 'completed') throw failure(classify(p.turn.error?.message))
         check(step === 4 && !active.size, 'TOOL_DENIED')
         if (!project) check(files.every(file => tools.some(t => t.file === file)), 'TOOL_DENIED')
+        // Only a correlated, completed turn reaches final output and meter checks.
+        observed.failureStage = 'RECEIPT'
         if (writer) {
           check(tools.at(-1)?.name === saveTool.name,'TOOL_DENIED')
           text = writer.verify()
@@ -392,7 +410,7 @@ function run({cwd, env, signal, prompt, model, deep, materials, writer, project}
           text=draft
         }
         rerouted = false
-        stop(null,{text,model,responseModel:null,...observations(),...meter?.evidence(),
+        stop(null,null,{text,model,responseModel:null,...observations(),...meter?.evidence(),
           input:count(usage?.inputTokens),output:count(usage?.outputTokens),
           ...(project?{}:{tools})})
       } else {
@@ -426,9 +444,10 @@ function run({cwd, env, signal, prompt, model, deep, materials, writer, project}
       }
     }
     signal.addEventListener('abort',abort,{once:true})
-    child.once('error',() => stop('UNAVAILABLE'))
-    child.once('close',() => stop('UNAVAILABLE'))
-    for (const stream of [child.stdin,child.stdout,child.stderr]) stream.once('error',() => stop('PROTOCOL'))
+    child.once('spawn',() => { spawned = true })
+    child.once('error',() => stop('UNAVAILABLE',spawned ? observed.failureStage : 'SPAWN'))
+    child.once('close',() => stop('UNAVAILABLE','EXIT'))
+    for (const stream of [child.stdin,child.stdout,child.stderr]) stream.once('error',() => stop('PROTOCOL','STREAM'))
     for (const stream of [child.stdout,child.stderr]) {
       stream.setEncoding('utf8')
       stream.on('data',chunk => {
@@ -436,15 +455,19 @@ function run({cwd, env, signal, prompt, model, deep, materials, writer, project}
         bytes += Buffer.byteLength(chunk)
         // With inline image echoes and per-token events the transport can be
         // much larger than the final 96 kB source. Bound both independently.
-        if (bytes > (meter||project?.images?.length ? 16 : 3)*1024*1024) return stop('LIMIT')
+        if (bytes > (meter||project?.images?.length ? 16 : 3)*1024*1024) return stop('LIMIT','STREAM')
         if (stream === child.stderr) return
         buffer += chunk
         const lines = buffer.split('\n')
         buffer = lines.pop()
-        if (Buffer.byteLength(buffer)>1024*1024) return stop('LIMIT')
+        if (Buffer.byteLength(buffer)>1024*1024) return stop('LIMIT','STREAM')
         try {
           for (const line of lines) if (line.trim() && !stopped) receive(JSON.parse(line))
-        } catch (e) { stop(e.code || 'PROTOCOL') }
+        } catch (e) {
+          const stage = e instanceof SyntaxError ? 'STREAM'
+            : e.code === 'TOOL_DENIED' && observed.failureStage === 'TURN' ? 'TOOL' : observed.failureStage
+          stop(e.code || 'PROTOCOL',stage)
+        }
       })
     }
     send({id:1,method:'initialize',params:{clientInfo:{name:'maoe',version:'0.8.0'},
@@ -460,11 +483,18 @@ export function codexWork(options={}) {
 
 export async function codexProject(options = {}) {
   const {prompt,signal,deep=false,tools,invoke,model,images} = options
-  return isolated({prompt,signal,deep,model},{tools,invoke,images,native:grantFor(options)},codexProjectLimit(options))
+  let native,limit
+  try {
+    native = grantFor(options)
+    limit = codexProjectLimit(options)
+  } catch (error) { throw reportFailure(error) }
+  return isolated({prompt,signal,deep,model},{tools,invoke,images,native},limit)
 }
 
 async function isolated({dir,prompt,signal,deep=false,model:expectedModel,artifact=false}, capabilities, limit=projectLimit) {
   const started = Date.now()
+  // Never copy observations, text or paths from an exception or abort reason.
+  const observed = {failureStage:'SETUP'}
   let root
   try {
     check(typeof prompt === 'string' && prompt.trim() && !prompt.includes('\0') && typeof deep === 'boolean','INPUT')
@@ -492,15 +522,11 @@ async function isolated({dir,prompt,signal,deep=false,model:expectedModel,artifa
     const cwd=await realpath(join(root,'work'))
     if(project?.native)await studioWorkspace(env,cwd,project.native,project.images)
     const deadline = AbortSignal.timeout(limit)
-    const result = await run({cwd,env,prompt,model,deep,materials,writer,project,
+    const result = await run({cwd,env,prompt,model,deep,materials,writer,project,observed,
       signal:signal?AbortSignal.any([deadline,signal]):deadline})
     return {...result,ms:Date.now()-started}
   } catch (error) {
-    if (error.code === 'ELOOP' || error.code === 'EEXIST') throw failure('TOOL_DENIED')
-    const known = ['INPUT','ROUTES','AUTH','TIMEOUT','UNAVAILABLE','PROTOCOL','TOOL_DENIED','LIMIT','NETWORK']
-    const result=failure(known.includes(error?.code) ? error.code : 'UNAVAILABLE')
-    if(error.observed)result.observed=error.observed
-    throw result
+    throw reportFailure(error,observed)
   } finally {
     if (root) await rm(root,{recursive:true,force:true})
   }

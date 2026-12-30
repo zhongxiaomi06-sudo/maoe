@@ -173,7 +173,7 @@ test('committed offline build evidence is opt-in, separately sealed and unavaila
   const run={stamp:{},proof,profile,spec:{files:[name],tests:[suite]}}
   const files={[name]:'export const count=n=>n+1\n',[suite]:"import {count} from './result.mjs'\n"+
     "import test from 'node:test'\nimport assert from 'node:assert/strict'\ntest('count',()=>assert.equal(count(1),2))"}
-  const execute=(opts,auditNative=false)=>compose({primary:order,dir,owner:dir,auditNative,
+  const execute=(opts,auditNative=false,engineeringOnly=false)=>compose({primary:order,dir,owner:dir,auditNative,engineeringOnly,
     input:{base:proof.version,blocks:[block],localImports:entries,...opts},
     signal:new AbortController().signal,guard:async()=>{},load:async()=>({run,files,frame:'e'.repeat(64)})})
   const plain=await execute({}),bound=await execute({offlineProof:true})
@@ -197,6 +197,16 @@ test('committed offline build evidence is opt-in, separately sealed and unavaila
   assert.equal(preflight.replan.canDispatch,false)
   assert.equal(preflight.replan.requiresNewApproval,true)
   assert.deepEqual(preflight.blockers,['LOCAL_IMPORTS','OFFLINE_PROOF','ASSET_UNRESOLVED','VERIFIER_REQUIRED'])
+  const local=await execute({offlineProof:true,confirm:bound.seal,check:true},true,true)
+  assert.equal(local.status,'blocked')
+  assert.equal(local.next,'REPLAN_INPUT_SCOPE')
+  assert.equal(local.verifierChecked,false)
+  assert.deepEqual(local.blockers,['LOCAL_IMPORTS','OFFLINE_PROOF','ASSET_UNRESOLVED'])
+  assert.deepEqual(local.replan.stages,['REPLAN_INPUT_SCOPE','PROVE_NATIVE_ASSET_ROOT','VERIFY_BOTH_SURFACES'])
+  assert.deepEqual(local.laterRequires,['PLATFORM_PROOF','DEVICE_PROOF'])
+  assert.equal(local.replan.canDispatch,false)
+  assert.equal(local.accepted,false)
+  await assert.rejects(execute({offlineProof:true,confirm:bound.seal,check:true},false,true),{code:'SCOPE'})
   assert.equal(preflight.nativeStructure,false)
   assert.equal(preflight.authorized,false)
   assert.equal(preflight.testsExecuted,false)

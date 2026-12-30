@@ -7,7 +7,7 @@ import {mkdtemp, rm, readFile, stat, writeFile, symlink, unlink} from 'node:fs/p
 import {PassThrough} from 'node:stream'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {codexWork,codexProject,STUDIO_LONG_ORDER} from './codex-work.mjs'
+import {codexWork,codexProject,codexFailureStage,STUDIO_LONG_ORDER,STUDIO_NATIVE} from './codex-work.mjs'
 import {installNativeModel} from './native-model.mjs'
 
 const model = 'gpt-6.3-astra'
@@ -62,6 +62,7 @@ async function fixture(t) {
       })
       return child
     }
+    if (f.spawnError) throw f.spawnError
     f.command = {args,options,files:readdirSync(options.cwd)}
     function emit(...messages) {
       const bytes = Buffer.from(messages.map(m=>JSON.stringify(m)+'\n').join(''))
@@ -71,8 +72,10 @@ async function fixture(t) {
       const msg = JSON.parse(chunk.toString())
       f.requests.push(msg)
       queueMicrotask(() => {
+        if (msg.method && msg.method===f.intercept) return f.interrupt(child,emit)
         if (msg.method === 'initialize') emit({id:msg.id,result:{}})
-        if (msg.method === 'thread/start') emit({id:msg.id,result:{cwd:options.cwd,...f.handshake}})
+        if (msg.method === 'thread/start') emit({id:msg.id,result:{cwd:options.cwd,
+          ...(f.native?{runtimeWorkspaceRoots:[options.cwd]}:{}),...f.handshake}})
         if (msg.method === 'turn/start') {
           if (f.abort) return f.abort()
           if (f.error) return emit({id:msg.id,error:{message:f.error}})
@@ -85,6 +88,98 @@ async function fixture(t) {
   })
   return f
 }
+
+function failsAt(code,stage) {
+  return error => {
+    assert.equal(error.code,code)
+    assert.equal(error.observed.failureStage,stage)
+    assert.equal(codexFailureStage(stage),true)
+    assert.doesNotMatch(JSON.stringify(error)+error.message,/sensitive|private|已完成|\/tmp\/|\.json|SECRET/)
+    return true
+  }
+}
+
+test('setup and spawn failures expose only their host phase, without trusting injected observations',async t=>{
+  const f=await fixture(t)
+  for(const value of [null,undefined,false,1,'','unknown','TURN\n','exit','constructor','__proto__',['EXIT'],{toString:()=>'INIT'}])
+    assert.equal(codexFailureStage(value),false)
+  await assert.rejects(codexProject({...visual,[STUDIO_NATIVE]:{maxTokens:0}}),failsAt('INPUT','SETUP'))
+  assert.equal(f.calls,0)
+  f.status='sensitive'
+  await assert.rejects(codexWork(f.options),failsAt('AUTH','SETUP'))
+  assert.equal(f.calls,1)
+  delete f.status
+  f.spawnError=Object.assign(Error('private'),{observed:{failureStage:'RECEIPT',partialInput:17,detail:'SECRET'}})
+  await assert.rejects(codexWork(f.options),error=>{
+    assert.deepEqual(error.observed,{failureStage:'SPAWN'})
+    return failsAt('UNAVAILABLE','SPAWN')(error)
+  })
+  assert.equal(f.calls,3)
+  assert.equal(f.stopped,0)
+})
+
+test('classify app-server startup, protocol, exit and timeout at the first observed failure',async t=>{
+  const f=await fixture(t)
+  for (const [intercept,code,stage,interrupt] of [
+    ['initialize','UNAVAILABLE','SPAWN',child=>child.emit('error',Error('private'))],
+    ['initialize','UNAVAILABLE','INIT',child=>{child.emit('spawn');child.emit('error',Error('private'))}],
+    ['initialize','UNAVAILABLE','INIT',(_,emit)=>emit({id:1,error:{message:'private'}})],
+    ['thread/start','NETWORK','THREAD',(_,emit)=>emit({id:2,error:{message:'network private'}})],
+    ['thread/start','TOOL_DENIED','THREAD',(_,emit)=>emit({id:2,result:{approvalPolicy:'sensitive'}})],
+    ['turn/start','UNAVAILABLE','TURN',(_,emit)=>emit({id:3,error:{message:'private'}})],
+    ['initialize','PROTOCOL','STREAM',child=>child.stdout.write('private\n')],
+    ['thread/start','PROTOCOL','STREAM',child=>child.stdin.emit('error',Error('private'))],
+    ['turn/start','UNAVAILABLE','EXIT',(child,emit)=>{
+      emit({id:3,result:{turn:{id:'turn'}}},usage(31,7),item(answer))
+      child.stderr.write('private 429 auth')
+      child.emit('close',1)
+    }],
+    ['initialize','UNAVAILABLE','EXIT',child=>child.emit('close',0)],
+    ['initialize','TIMEOUT','INIT'],['thread/start','TIMEOUT','THREAD'],['turn/start','TIMEOUT','TURN'],
+  ]) {
+    const ctl=new AbortController(),calls=f.calls,stops=f.stopped
+    f.intercept=intercept
+    f.interrupt=interrupt??(()=>ctl.abort('private'))
+    await assert.rejects(codexWork({...f.options,signal:ctl.signal}),e=>{
+      if(stage==='EXIT'&&intercept==='turn/start')
+        assert.deepEqual([e.observed.partialInput,e.observed.partialOutput],[31,7])
+      return failsAt(code,stage)(e)
+    })
+    assert.equal(f.calls,calls+2)
+    assert.equal(f.stopped,stops+1)
+  }
+})
+
+test('a matching completed native turn with invalid final usage is a receipt failure only',async t=>{
+  const f=await fixture(t)
+  f.native=true
+  f.handshake={...f.handshake,isolatedDynamicTools:false,reasoningEffort:'high',
+    activePermissionProfile:{id:'maoe-studio',extends:null},
+    sandbox:{type:'workspaceWrite',networkAccess:false,writableRoots:[],excludeTmpdirEnvVar:true,excludeSlashTmp:true}}
+  const options={prompt:'test',deep:true,tools:[],invoke:()=>assert.fail(),[STUDIO_NATIVE]:{maxTokens:500}}
+  const ending=change=>({method:'turn/completed',params:{threadId:'thread',turn:{...completed.params.turn,...change}}})
+  for(const [events,code,stage] of [
+    [[item(answer),completed],'PROTOCOL','RECEIPT'],
+    [[usage(90,0),item(answer),completed],'PROTOCOL','RECEIPT'],
+    [[usage(90,3),completed],'PROTOCOL','RECEIPT'],
+    [[usage(90,3),item(answer),ending({id:'other'})],'PROTOCOL','TURN'],
+    [[usage(90,3),item(answer),ending({status:'failed',error:{message:'private'}})],'UNAVAILABLE','TURN'],
+    [[usage(90,3),item(answer),ending({status:'failed',error:{message:'429 sensitive'}})],'LIMIT','TURN'],
+    [[request(70,'sensitive')],'TOOL_DENIED','TOOL'],
+    [[usage(501,1)],'LIMIT','TURN'],
+  ]){
+    f.events=events
+    await assert.rejects(codexProject(options),e=>{
+      assert.equal(e.observed.harness,'native-v1')
+      if(events[0].method==='thread/tokenUsage/updated')assert.equal(e.observed.partialInput,events[0].params.tokenUsage.total.inputTokens)
+      return failsAt(code,stage)(e)
+    })
+  }
+  f.events=[usage(90,3),item(answer),completed]
+  const success=await codexProject(options)
+  assert.equal(success.text,'已完成')
+  assert.ok(!('failureStage' in success || 'observed' in success))
+})
 
 test('isolated Codex app server reads the two fixed snapshots only upon dynamic calls',async t => {
   const f = await fixture(t)
@@ -513,7 +608,7 @@ test('project agent cannot invoke ungranted tools, malformed requests, duplicate
     [first,receipt(first)], [first,item(answer),completed],
   ]) {
     f.events = invalid
-    await assert.rejects(codexProject(options),{code:'TOOL_DENIED'})
+    await assert.rejects(codexProject(options),failsAt('TOOL_DENIED','TOOL'))
   }
   assert.equal(calls.length,0)
   const prior = f.calls
