@@ -11,7 +11,8 @@ import {digest,insist} from './studio-delegate.mjs'
 const json=JSON.stringify
 const hash=x=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x)
 const script=fileURLToPath(new URL('../tools/composed_ui.py',import.meta.url))
-const closed=(v,keys)=>v&&Object.getPrototypeOf(v)===Object.prototype&&Object.keys(v).every(k=>keys.includes(k))
+const plain=v=>v&&Object.getPrototypeOf(v)===Object.prototype
+const closed=(v,keys)=>plain(v)&&Object.keys(v).every(k=>keys.includes(k))
 const safeCode=s=>typeof s==='string'&&/^[A-Z][A-Z0-9_]{1,48}$/.test(s)?s:'UNCLASSIFIED'
 
 function execute(args,data,signal){
@@ -120,6 +121,37 @@ function checkInteraction(row){
   else proven(closed(c,['ready','absentBefore','visibleAfter'])&&c.absentBefore===true&&c.visibleAfter===true)
 }
 
+// A page signal can veto another run, never authorize one. In particular
+// SCRIPT can be the first observed error of a policy-blocked startup.
+function veto(d){
+  return d && (d.policy!==undefined || d.limited===true ||
+    d.loadHints!==undefined&&(d.loadHints?.untrusted!==true||d.loadHints?.limited!==false) ||
+    d.loadHints?.after!==undefined || d.failure?.consoleGroup==='CSP' || d.failure?.cspGroup!==undefined ||
+    [d.failure,d.before,d.after].some(s=>Array.isArray(s?.faults)&&s.faults.includes('SECURITY')))
+}
+
+const recoverable=code=>['CLAIM_READY','SCRIPT'].includes(code)
+const cold=row=>row.ok===false&&recoverable(row.code)&&row.startedInput===false&&!veto(row.diagnostic)
+function checkObservation(row){
+  proven(row?.ok===false&&row.startedInput!==true&&safeCode(row.code)===row.code)
+  proven(row.diagnostic?.loadHints?.after===undefined)
+  if(row.code==='DIAGNOSTIC'){
+    proven(closed(row,['ok','code','actions','directory','frames','diagnostic'])&&row.actions===0&&
+      row.diagnostic?.untrusted===true&&Array.isArray(row.frames)&&row.frames.length===2&&row.frames.every(hash))
+  }else{
+    checkInteraction(row)
+    proven(row.code!=='UNCHANGED')
+    if(row.code==='SCRIPT')proven(row.startedInput===false&&row.diagnostic?.untrusted===true)
+  }
+}
+
+function permitsComparison(observation){
+  const d=observation?.diagnostic
+  return d?.untrusted===true&&d.limited===false&&!veto(d)&&
+    (observation.code==='DIAGNOSTIC'&&observation.actions===0||
+      observation.code==='SCRIPT'&&observation.startedInput===false&&plain(d.firstScript))
+}
+
 async function checkHistory(dir,report,gesture){
   let repeated=false
   try{
@@ -153,7 +185,7 @@ async function checkHistory(dir,report,gesture){
           (attempt.observationOnly||!i&&attempt.structure&&!attempt.partial))
         if(!attempt.build||!attempt.replayed){
           proven(i===attempts.length-1&&closed(attempt,base)&&status==='blocked'&&
-            !['OK','OBSERVED','DIAGNOSTIC','UNCHANGED'].includes(code)&&
+            !['OK','OBSERVED','DIAGNOSTIC','UNCHANGED','SCRIPT','POLICY'].includes(code)&&!code.startsWith('CLAIM_')&&
             (code==='REPLAY')===!attempt.replayed)
           break
         }
@@ -166,9 +198,11 @@ async function checkHistory(dir,report,gesture){
           await checkFrames(dir,row)
         }
         checkInteraction(interaction)
-        if(observation!==undefined||i+1<attempts.length)proven(!interaction.ok&&recoverable(interaction.code)&&
-          interaction.startedInput===false&&observation.ok===false)
-        if(i+1<attempts.length)proven(['DIAGNOSTIC','SCRIPT'].includes(observation.code)&&observation.diagnostic?.untrusted===true)
+        if(observation!==undefined){
+          proven(cold(interaction))
+          checkObservation(observation)
+        }
+        if(i+1<attempts.length||comparison!==undefined)proven(permitsComparison(observation))
         if(comparison!==undefined){
           const {graphics,observationOnly,...result}=comparison
           const sample=observation.diagnostic?.failure,contexts=sample?.contexts
@@ -204,6 +238,21 @@ function observations(d,allowPolicy=false){
   const x=d.selector??d.after?.selector??d.before?.selector
   const pick=(value,allowed)=>allowed.includes(value)?value:'UNKNOWN'
   const out={untrusted:true}
+  // Only the read-only diagnostic session can carry these hints. Never
+  // copy user text or use console signals as assertions or retry authority.
+  const hints=d.loadHints
+  if(!d.policy&&hints?.untrusted===true&&typeof hints.limited==='boolean'&&hints.before){
+    const allowed=['ASSET_DECODE','MISSING_FILE','EMPTY_DATA','INVALID_JSON','FETCH_FAILED',
+      'NETWORK','PLATFORM_API','UNDEFINED_NAME','MISSING_VALUE','TYPE_ERROR','REFERENCE_ERROR',
+      'SYNTAX_ERROR','UNKNOWN']
+    const before={}
+    for(const group of ['exception','warning','error','log']){
+      const rows=hints.before[group]
+      if(Array.isArray(rows))before[group]=allowed.filter(k=>rows.includes(k))
+    }
+    // verifyHost never injects diagnostics into an interactive trial.
+    out.loadHints={untrusted:true,limited:hints.limited,before}
+  }
   if(allowPolicy&&d.policy){
     const p=d.policy
     out.policy={
@@ -253,8 +302,21 @@ async function inspect(landing,plan,signal){
   const current=await execute([root],undefined,signal)
   insist(current.ok&&current.dist===dist,'CHANGED')
   if(plan.graphics)insist(result.graphics===plan.graphics&&result.observationOnly===true,'EVIDENCE')
+  // Fail closed on a conflicting raw reply before sanitizing the diagnostic.
+  // Do not retain locations, text or a purported successful frame in this case.
+  if(result.diagnostic?.policy!==undefined&&result.code!=='POLICY')
+    return {ok:false,code:'GUARD_UNPROVEN'}
+  if(plan.diagnose){
+    const d=result.diagnostic
+    const incomplete=(result.ok||result.code==='SCRIPT')&&(!plain(d)||typeof d.limited!=='boolean')
+    const uncertain=result.code==='SCRIPT'&&(result.startedInput!==false||!plain(d?.firstScript))
+    if(incomplete||uncertain||result.startedInput===true||d?.loadHints?.after!==undefined)
+      return {ok:false,code:'OBSERVATION_UNPROVEN'}
+  }
   const safePolicy=plan.diagnose===true&&plan.steps.length===0&&result.startedInput===false&&result.code==='POLICY'
   const row={ok:false,code:safeCode(result.code),...(result.diagnostic?{diagnostic:observations(result.diagnostic,safePolicy)}:{})}
+  // Redaction and the eight-fault display cap must never erase a stop signal.
+  if(veto(result.diagnostic)&&!veto(row.diagnostic))return {ok:false,code:'GUARD_UNPROVEN'}
   if(!result.ok)return {...row,...(typeof result.startedInput==='boolean'?{startedInput:result.startedInput}:{})}
   insist(result.loaded===true&&result.stable===true&&result.dist===dist&&result.accepted===false&&
     result.actions===plan.steps.length,'EVIDENCE')
@@ -270,7 +332,6 @@ async function inspect(landing,plan,signal){
   return {...evidence,ok:true,code:'OBSERVED',claim}
 }
 
-const recoverable=code=>['CLAIM_READY','SCRIPT'].includes(code)
 export async function verifyHost({input,dir,signal,compose,allowedProfiles=[]}){
   insist(closed(input,['composition','trial','diagnose','fallback','compareWebGL1']),'INPUT')
   const {composition,trial,diagnose=false,fallback}=input
@@ -335,14 +396,16 @@ export async function verifyHost({input,dir,signal,compose,allowedProfiles=[]}){
       await persist(receipt,'intent.json',intent)
     }
     const check=await observe(landing,trial)
+    checkInteraction(check)
     attempt.interaction=check
     report.code=check.code
-    if(!check.ok&&diagnose&&recoverable(check.code)&&check.startedInput===false){
+    if(diagnose&&cold(check)){
       const diagnostic=await observe(landing,{entry:trial.entry,steps:[],diagnose:true,
         wait:{when:'before',ms:Math.min(trial.claim.ms,4000)}})
       attempt.observation=diagnostic
+      checkObservation(diagnostic)
       const sample=diagnostic.diagnostic?.failure
-      if(profile&&input.compareWebGL1&&check.code==='SCRIPT'&&diagnostic.code==='SCRIPT'&&
+      if(profile&&input.compareWebGL1&&permitsComparison(diagnostic)&&check.code==='SCRIPT'&&diagnostic.code==='SCRIPT'&&
         diagnostic.startedInput===false&&sample?.contexts?.includes('webgl2')&&
         ['FAILED','MIXED'].includes(sample.program?.link)){
         signal?.throwIfAborted()
@@ -361,8 +424,7 @@ export async function verifyHost({input,dir,signal,compose,allowedProfiles=[]}){
       report.status=attempt.observationOnly||attempt.partial||!attempt.structure?'observed':'host_checked'
       break
     }
-    if(!recoverable(check.code)||!attempt.observation?.diagnostic||
-      !['SCRIPT','DIAGNOSTIC'].includes(attempt.observation.code))break
+    if(!permitsComparison(attempt.observation))break
   }
   signal?.throwIfAborted()
   if(receipt)await verifyIntent()

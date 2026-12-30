@@ -423,6 +423,434 @@ class OfflineUI(unittest.TestCase):
         ):
             self.assertIn(hint, diag["before"]["appHints"])
 
+    def test_029_diagnose_caught_load_failures_separates_retry_and_does_not_read_getters(self):
+        self.index.write_text(
+            PHONE
+            + """<button>retry</button><script>
+            let touched = 0
+            const meta = {
+              get message(){ touched++;return 'data is empty' },
+              get code(){ touched++;return 'ENOENT' },
+              toString(){ touched++;return 'ui_marker' }
+            }
+            try { JSON.parse('ui_marker') } catch(e) { console.warn('ui_marker',e) }
+            console.warn('加载失败 ui_marker', meta)
+            document.querySelector('button').onclick=async e=>{
+              if(!e.isTrusted || touched) throw new Error('ui_marker')
+              try { JSON.parse('ui_marker') } catch(err) { console.warn('ui_marker',err) }
+              try { await Promise.reject(new Error('data is empty')) }
+              catch(err) { console.log('ui_marker',err) }
+              console.warn({code:'ENOENT', path:'ui_marker'})
+              if(touched) throw new Error('ui_marker')
+            }
+            </script>"""
+        )
+        result = self.use(
+            {**self.approval({"action": "tap", "selector": "button"}), "diagnose": True}
+        )
+        self.verify(result, 1)
+        self.assertFalse(result["changed"])
+        hints = result["diagnostic"]["loadHints"]
+        self.assertIs(hints["untrusted"], True)
+        self.assertIn("INVALID_JSON", hints["before"]["exception"])
+        self.assertEqual(hints["before"]["warning"], ["INVALID_JSON", "UNKNOWN"])
+        self.assertNotIn("log", hints["before"])
+        self.assertIn("INVALID_JSON", hints["after"]["exception"])
+        self.assertEqual(hints["after"]["warning"], ["INVALID_JSON", "MISSING_FILE"])
+        self.assertEqual(hints["after"]["log"], ["EMPTY_DATA"])
+        self.assertNotIn("data is empty", json.dumps(result))
+        review = result["diagnostic"]["review"]
+        self.assertTrue(review["advisoryOnly"])
+        self.assertFalse(review["canRetry"])
+        self.assertEqual(review["before"], "CHECK_DATA_INPUTS")
+        self.assertEqual(review["after"], "CHECK_ASSET_INPUTS")
+
+    def test_029_diagnose_retry_script_and_policy_still_refuse(self):
+        self.index.write_text(
+            PHONE
+            + """<button>retry</button><script>
+            console.warn({errMsg:'Network request failed'})
+            document.querySelector('button').onclick=()=>{
+              try { ui_marker() } catch(e) { console.error('ui_marker', e) }
+            }
+            </script>"""
+        )
+        step = {"action": "tap", "selector": "button"}
+        result = self.use({**self.approval(step), "diagnose": True}, ok=False)
+        self.assertEqual(result["code"], "SCRIPT")
+        self.assertTrue(result["startedInput"])
+        hints = result["diagnostic"]["loadHints"]
+        self.assertEqual(hints["before"], {"warning": ["NETWORK"]})
+        self.assertEqual(hints["after"]["error"], ["UNDEFINED_NAME"])
+        self.assertIn("UNDEFINED_NAME", hints["after"]["exception"])
+        review = result["diagnostic"]["review"]
+        self.assertEqual(review["before"], "CHECK_OFFLINE_DEPENDENCIES")
+        self.assertEqual(review["after"], "CHECK_HOST_BINDINGS")
+        self.assertFalse(os.listdir(self.output))
+        self.index.write_text(
+            PHONE
+            + """<button>retry</button><script>
+            document.querySelector('button').onclick=()=>{
+              console.warn('ENOENT')
+              fetch("ui_marker.json").catch(e=>console.warn(e))
+            }
+            </script>"""
+        )
+        result = self.use({**self.approval(step), "diagnose": True}, ok=False)
+        self.assertEqual(result["code"], "POLICY")
+        self.assertTrue(result["startedInput"])
+        self.assertNotIn("diagnostic", result)
+        self.assertFalse(os.listdir(self.output))
+
+    def test_029_diagnose_quiet_retry_keeps_startup_signals_separate_and_bounded(self):
+        self.index.write_text(
+            PHONE
+            + """<button>retry</button><script>
+            for(let i=0;i<64;i++) console.log("ui_marker")
+            console.log("ENOENT")
+            console.warn({code:"EMPTY_DATA"})
+            console.warn("ui_marker",new Error("The source image cannot be decoded."))
+            document.querySelector('button').onclick=e=>{
+              if(e.isTrusted) e.target.textContent=JSON.parse('{"result":"ready"}').result
+            }
+            </script>"""
+        )
+        result = self.use(
+            {**self.approval({"action": "tap", "selector": "button"}), "diagnose": True}
+        )
+        self.verify(result, 1)
+        self.assertTrue(result["changed"])
+        hints = result["diagnostic"]["loadHints"]
+        self.assertIs(hints["limited"], True)
+        self.assertEqual(hints["before"], {"warning": ["ASSET_DECODE", "EMPTY_DATA"]})
+        self.assertEqual(hints["after"], {})
+        self.assertEqual(result["diagnostic"]["review"]["before"], "CHECK_EVIDENCE_LIMIT")
+
+    def test_029_review_does_not_move_a_caught_exception_across_input(self):
+        tool = runpy.run_path(str(RUNNER))
+        hints = dict(untrusted=True, limited=False, before=dict(exception=["TYPE_ERROR"]), after={})
+        data = dict(loadHints=hints, after=dict(faults=["TYPE"]), failure=dict(faults=["TYPE"]))
+        advisory = tool["review_windows"](data)
+        self.assertEqual(advisory["before"], "CHECK_SCRIPT_LOCATION")
+        self.assertEqual(advisory["after"], "CHECK_INPUT_EFFECT")
+        self.assertFalse(advisory["canRetry"])
+        self.assertNotIn("after", tool["review_windows"]({"loadHints": {"before": {}}}))
+
+    def test_029_load_sites_caught_type_error_uses_snapshot_and_utf16_columns(self):
+        # U+10400 sorts before U+FF5A in UTF-16, after it by code point.
+        # Count unrequested modules, but neither HTML nor the source map.
+        (self.dist / "𐐀.mjs").write_text("// unused")
+        (self.dist / "a.js.map").write_text("{}")
+        prefix = 'try { void "合成😀"; '
+        (self.dist / "ｚui_marker.js").write_text(
+            "// ui_marker\n" + prefix + 'throw new TypeError("ui_marker") } catch {}'
+        )
+        self.index.write_text(PHONE + '<p>ready</p><script src="ｚui_marker.js"></script>')
+        request = {**self.approval(), "diagnose": True, "loadSites": True}
+        result = self.use({**request, "wait": {"when": "before", "ms": 25}})
+        self.verify(result, 0)
+        self.assertEqual(result["wait"]["state"], "ELAPSED")
+        sites = result["diagnostic"]["loadSites"]
+        self.assertEqual(set(sites), {"untrusted", "limited", "unbound", "events"})
+        self.assertIs(sites["untrusted"], True)
+        self.assertIs(sites["limited"], False)
+        self.assertEqual(sites["unbound"], 0)
+        self.assertEqual(len(sites["events"]), 1)
+        event = sites["events"][0]
+        self.assertIn(event["phase"], ("NAVIGATE", "READY"))
+        self.assertEqual(
+            event,
+            {
+                "kind": "EXCEPTION",
+                "error": "TYPE_ERROR",
+                "slot": 2,
+                "line": 2,
+                "column": 1 + len(prefix.encode("utf-16-le")) // 2,
+                "phase": event["phase"],
+            },
+        )
+        self.assertNotIn("合成", json.dumps(result, ensure_ascii=False))
+
+    def test_029_load_sites_deny_inline_and_renamed_top_even_with_bound_caller(self):
+        # The lower frame is genuine. Neither a matching name nor a real
+        # caller should be used to substitute for the top frame's origin.
+        (self.dist / "ui_marker.js").write_text("function relay(fn){try{fn()}catch{}}")
+        trigger = 'relay(()=>{throw new TypeError("ui_marker")})'
+        (self.dist / "other.js").write_text(
+            trigger + "\n//# sourceURL=https://maoe.invalid/ui_marker.js\n"
+        )
+        self.index.write_text(
+            PHONE
+            + '<p>ready</p><script src="ui_marker.js"></script>'
+            + f"<script>{trigger}</script>"
+            + '<script src="other.js"></script>'
+        )
+        result = self.use({**self.approval(), "diagnose": True, "loadSites": True})
+        self.verify(result, 0)
+        self.assertEqual(
+            result["diagnostic"]["loadSites"],
+            {"untrusted": True, "limited": False, "unbound": 2, "events": []},
+        )
+        self.assertNotIn("other.js", json.dumps(result))
+        self.assertNotIn("maoe.invalid", json.dumps(result))
+
+    def test_029_load_sites_are_opt_in_and_do_not_accept_script_failure(self):
+        (self.dist / "ui_marker.js").write_text("ui_marker()")
+        self.index.write_text(PHONE + '<p>ready</p><script src="ui_marker.js"></script>')
+        request = {**self.approval(), "diagnose": True}
+        ordinary = self.use(request, ok=False)
+        self.assertEqual(ordinary["code"], "SCRIPT")
+        self.assertNotIn("loadSites", ordinary["diagnostic"])
+        failed = self.use({**request, "loadSites": True}, ok=False)
+        self.assertEqual(failed["code"], "SCRIPT")
+        self.assertIs(failed["startedInput"], False)
+        sites = failed["diagnostic"]["loadSites"]
+        self.assertEqual(len(sites["events"]), 1)
+        self.assertEqual(sites["events"][0]["error"], "REFERENCE_ERROR")
+        self.assertEqual(sites["events"][0]["slot"], 1)
+        self.assertFalse(os.listdir(self.output))
+
+    def test_029_load_sites_stop_at_existing_exception_budget(self):
+        (self.dist / "ui_marker.mjs").write_text(
+            'for(let i=0;i<40;i++){try{throw new TypeError("ui_marker")}catch{}}'
+        )
+        self.index.write_text(
+            PHONE + '<p>ready</p><script type="module" src="ui_marker.mjs"></script>'
+        )
+        result = self.use({**self.approval(), "diagnose": True, "loadSites": True})
+        self.verify(result, 0)
+        sites = result["diagnostic"]["loadSites"]
+        self.assertIs(sites["limited"], True)
+        self.assertEqual(sites["unbound"], 0)
+        self.assertEqual(len(sites["events"]), 32)
+
+    def test_029_load_sites_keep_exception_and_catch_warning_distinct(self):
+        # Even when the error is caught and the page looks stable, the
+        # exception and a later log belong to different generated columns.
+        (self.dist / "ui_marker.js").write_bytes(
+            b"try {\r\n  null.missing();\r\n} catch (error) {\r\n"
+            b"  console.warn('ui_marker',error);\r\n}"
+        )
+        self.index.write_text(PHONE + '<p>ready</p><script src="ui_marker.js"></script>')
+        result = self.use({**self.approval(), "diagnose": True, "loadSites": True})
+        self.verify(result, 0)
+        events = result["diagnostic"]["loadSites"]["events"]
+        self.assertEqual(
+            [(e["kind"], e["slot"], e["line"], e["error"]) for e in events],
+            [("EXCEPTION", 1, 2, "TYPE_ERROR"), ("WARNING", 1, 4, "OTHER")],
+        )
+        self.assertNotIn("missing", json.dumps(events))
+
+    def test_029_load_sites_verify_bytes_serving_and_top_position(self):
+        cls = runpy.run_path(str(RUNNER))["LoadSites"]
+        b = b"ok();"
+        url = "https://maoe.invalid/ui_marker.js"
+        parsed = dict(
+            scriptId="20",
+            url=url,
+            startLine=0,
+            startColumn=0,
+            executionContextAuxData={"isDefault": True},
+            scriptLanguage="JavaScript",
+            hash=hashlib.sha256(b).hexdigest(),
+        )
+        pos = dict(scriptId="20", lineNumber=0, columnNumber=4)
+        for serve, extra, where in (
+            (False, {}, {}),
+            (True, {"hash": "a" * 64}, {}),
+            (True, {"startColumn": 1}, {}),
+            (True, {"hasSourceURL": True}, {}),
+            (True, {"executionContextAuxData": {"isDefault": False}}, {}),
+            (True, {}, {"lineNumber": 1}),
+            (True, {}, {"columnNumber": 5}),
+            (True, {}, {"scriptId": "11"}),
+        ):
+            with self.subTest(serve=serve, extra=extra, where=where):
+                sites = cls({"ui_marker.js": b})
+                if serve:
+                    sites.served(url)
+                sites.parsed(parsed | extra)
+                sites.note(
+                    {"reason": "exception", "callFrames": [{"location": pos | where}]}, "READY"
+                )
+                self.assertEqual(
+                    sites.report(False), dict(untrusted=True, limited=False, unbound=1, events=[])
+                )
+
+    def test_029_load_sites_deny_policy_without_positions_or_frames(self):
+        (self.dist / "ui_marker.js").write_text(
+            'try{null.a()}catch{console.warn("ui_marker")}fetch("absent.json").catch(()=>{})'
+        )
+        self.index.write_text(PHONE + '<script src="ui_marker.js"></script>')
+        failed = self.use({**self.approval(), "diagnose": True, "loadSites": True}, ok=False)
+        self.assertEqual(failed["code"], "POLICY")
+        self.assertEqual(set(failed["diagnostic"]), {"policy"})
+        self.assertFalse(failed["startedInput"])
+        self.assertFalse(os.listdir(self.output))
+
+    def test_029_load_sites_teardown_denial_discards_script_report(self):
+        import asyncio
+        from unittest.mock import AsyncMock, Mock
+
+        runner = runpy.run_path(str(RUNNER))
+        for mode, late, expected in (
+            ("sites", None, "SCRIPT"),
+            ("sites", "popup", "POLICY"),
+            ("diagnose", "popup", "POLICY"),
+            ("ordinary", "popup", "POLICY"),
+            ("ordinary", "guard", "POLICY"),
+            ("ordinary", "monitor", "POLICY"),
+            ("ordinary", "unknown", "GUARD_UNPROVEN"),
+            ("ordinary", "slow", "CONTEXT_CLOSE_TIMEOUT"),
+        ):
+            with self.subTest(mode=mode, late=late):
+                events = {}
+                page, blank, ctx, session = AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock()
+                page.on = Mock(side_effect=lambda name, fn: events.update({name: fn}))
+                page.set_default_timeout = Mock()
+                session.on = Mock(side_effect=lambda name, fn: events.update({name: fn}))
+                ctx.on = Mock()
+                blank.evaluate.return_value = (False, False)
+                ctx.new_page.side_effect = (page,) if mode == "ordinary" else (blank, page)
+                ctx.new_cdp_session.return_value = session
+                browser = AsyncMock()
+                browser.new_context.return_value = ctx
+
+                async def fail(*args, **kwargs):
+                    events["Runtime.executionContextCreated"](
+                        {"context": {"name": "maoe-observe", "id": 4}}
+                    )
+                    events["pageerror"](TypeError("ui_marker"))
+                    raise runner["RefusedError"]("SCRIPT")
+
+                async def finish():
+                    if late == "popup":
+                        events["popup"](None)
+                    if late == "slow":
+                        raise TimeoutError("ui_marker")
+
+                async def evaluate(expression):
+                    if expression.startswith("[window.__maoeDenied === false,"):
+                        return [True, 0]
+                    if expression == "window.__maoeDenied === false":
+                        return late != "guard"
+                    return [0, 0]
+
+                async def send(method, args=None):
+                    value = "NONE"
+                    if args and args.get("expression") == "readObservation()":
+                        value = {} if late == "unknown" else {"blocked": late == "monitor"}
+                    return {"result": {"value": value}}
+
+                ctx.close.side_effect = finish
+                page.goto.side_effect = fail
+                page.evaluate.side_effect = evaluate
+                session.send.side_effect = send
+                request = dict(entry="index.html", steps=[])
+                if mode != "ordinary":
+                    request["diagnose"] = True
+                if mode == "sites":
+                    request["loadSites"] = True
+                with self.assertRaises(runner["RefusedError"]) as thrown:
+                    asyncio.run(
+                        runner["observe"](
+                            browser,
+                            {"index.html": b"<p>ready</p>"},
+                            request,
+                        )
+                    )
+                self.assertEqual(str(thrown.exception), expected)
+                if late == "slow":
+                    continue
+                result = thrown.exception.receipt
+                if mode == "ordinary":
+                    self.assertNotIn("diagnostic", result)
+                elif late:
+                    self.assertEqual(set(result["diagnostic"]), {"policy"})
+                else:
+                    self.assertIn("loadSites", result["diagnostic"])
+                self.assertFalse(result["accepted"])
+                self.assertFalse(result["startedInput"])
+
+    def test_029_script_does_not_hide_a_guard_before_or_after_touch(self):
+        failure = 'console.error("ui_marker");dispatchEvent(new Event("securitypolicyviolation"))'
+        for on_input in (False, True):
+            with self.subTest(on_input=on_input):
+                code = "button.onclick=()=>{" + failure + "}" if on_input else failure
+                self.index.write_text(
+                    PHONE + '<button id="button">test</button><script>' + code + "</script>"
+                )
+                plan = self.approval(dict(action="tap", selector="button"))
+                out = self.use(plan, ok=False)
+                self.assertEqual(out["code"], "POLICY")
+                self.assertIs(out["startedInput"], on_input)
+                self.assertNotIn("diagnostic", out)
+                self.assertFalse(os.listdir(self.output))
+
+    def test_029_load_sites_refuse_other_probes_input_and_selector_waits(self):
+        request = {**self.approval(), "loadSites": True}
+        self.assertEqual(self.use(request, ok=False)["code"], "INPUT")
+        request["diagnose"] = True
+        for extra in (
+            {"loadSites": False},
+            {"loadSites": 1},
+            {"loadSites": {"script": "ui_marker.js"}},
+            {"steps": [{"action": "tap", "x": 1, "y": 1}]},
+            {"wait": {"when": "after", "ms": 10}},
+            {"wait": {"when": "before", "ms": 10, "selector": "p"}},
+            {"statsKey": "__ui_marker"},
+            {"graphics": "webgl1"},
+            {"materialProbe": True},
+            {"extendedTouch": True},
+            {"pacedDrag": True},
+            {"traceSteps": True},
+            {"claim": {"ready": "p", "effect": "button", "ms": 10}},
+        ):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.use({**request, **extra}, ok=False)["code"], "INPUT")
+        fragment = self.fragment_plan(self.FRAGMENT)
+        self.assertEqual(self.use({**fragment, "loadSites": True}, ok=False)["code"], "INPUT")
+        self.assertFalse(os.listdir(self.output))
+
+    def test_029_load_hints_classify_only_precise_bounded_signals(self):
+        classifier = runpy.run_path(str(RUNNER))["load_hint"]
+        for message, category in (
+            ("EncodingError: The source image cannot be decoded.", "ASSET_DECODE"),
+            ("图片解码失败", "ASSET_DECODE"),
+            ("IMAGE_DECODE_FAILED", "ASSET_DECODE"),
+            ("Error: ENOENT: no such file or directory, open 'ui_marker'", "MISSING_FILE"),
+            ("本地文件不存在", "MISSING_FILE"),
+            ("数据为空。", "EMPTY_DATA"),
+            ("SyntaxError: Unexpected end of JSON input", "INVALID_JSON"),
+            ("INVALID_JSON", "INVALID_JSON"),
+            (
+                "SyntaxError: Expected ',' or ']' after array element in JSON at position 2",
+                "INVALID_JSON",
+            ),
+            ("TypeError: Failed to fetch", "FETCH_FAILED"),
+            ("NetworkError: Network request failed", "NETWORK"),
+            ("NETWORK_ERROR", "NETWORK"),
+            ("ReferenceError: tt is not defined", "PLATFORM_API"),
+            ("TypeError: Taro.ui_marker is not a function", "PLATFORM_API"),
+            ("ReferenceError: ui_marker is not defined", "UNDEFINED_NAME"),
+            (
+                "TypeError: Cannot read properties of undefined (reading 'ui_marker')",
+                "MISSING_VALUE",
+            ),
+            ("TypeError: ui_marker", "TYPE_ERROR"),
+            ("SyntaxError: Unexpected token '/'", "SYNTAX_ERROR"),
+            ("Error: 加载失败", "UNKNOWN"),
+            ("数据不可用", "UNKNOWN"),
+            ("Unexpected token", "UNKNOWN"),
+            ("ui_marker: https://hidden.invalid/ENOENT", "UNKNOWN"),
+            ("Error: ui_marker\n    at Empty data", "UNKNOWN"),
+            ("no network error or invalid JSON", "UNKNOWN"),
+            ("ui_marker" * 100 + "data is empty", "UNKNOWN"),
+            (None, "UNKNOWN"),
+        ):
+            with self.subTest(category=category):
+                self.assertEqual(classifier(message), category)
+
     def test_029_callback_is_opt_in_and_never_marks_application_success(self):
         self.index.write_text(
             PHONE

@@ -14,8 +14,7 @@ key,release,expected=sys.argv[1:]
 folder,tool,home,record=lab.binding(key)
 lab.check(str(home)==expected and lab.linked(key,record),'SCOPE')
 lab.installed_release(release)
-lab.check(lab.git(tool,'rev-parse','HEAD')==release,'CHANGED')
-lab.check(not lab.git(tool,'status','--porcelain'),'CHANGED')
+lab.verified_tool(tool,record,release)
 `
 export async function buildRelease(lab,release,signal){
   insist(lab&&!lab.staging,'SCOPE')
@@ -29,7 +28,10 @@ export async function buildRelease(lab,release,signal){
     try{
       await promisify(execFile)('/usr/bin/python3',['-IB','-c',checkRelease,lab.id,release,home],
         {cwd:loc,signal,timeout:30000,env:{HOME:owner,PATH:'/usr/bin:/bin',GIT_OPTIONAL_LOCKS:'0',
-          GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_ALLOW_PROTOCOL:''}})
+          GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_ALLOW_PROTOCOL:'',
+          GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0',GIT_CONFIG_COUNT:'2',
+          GIT_CONFIG_KEY_0:'core.fsmonitor',GIT_CONFIG_VALUE_0:'false',
+          GIT_CONFIG_KEY_1:'core.hooksPath',GIT_CONFIG_VALUE_1:'/dev/null'}})
     }catch{insist(false,'CONTROLLER_CHANGED')}
   }
   return {home,owner,verifyRelease}

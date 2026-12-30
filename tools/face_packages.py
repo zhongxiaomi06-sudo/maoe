@@ -586,14 +586,146 @@ def run(data, check_only, fetch=registry_stream):
     return dict(ok=False, code=code, **stats)
 
 
+# Only the @tarojs/* subset is routed by the pinned browser resolver.
+# The compiler-only entries (including Babel) are deliberately excluded.
+FACE_ALIASES = frozenset(
+    "@tarojs/" + module
+    for module in (
+        "helper",
+        "shared",
+        "api",
+        "runtime",
+        "components",
+        "taro",
+        "react",
+        "plugin-framework-react",
+        "vite-runner",
+        "runner-utils",
+        "plugin-platform-tt",
+        "taro-h5",
+        "plugin-platform-h5",
+        "components-react",
+        "service",
+        "cli",
+        "plugin-inject",
+    )
+)
+
+
+def _matches_version(spec, version):
+    # Accept only provable stable exact, caret and tilde constraints.
+    triple = r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}"
+    if not re.fullmatch(triple, version):
+        return False
+    if spec == version:
+        return True
+    if not re.fullmatch("[~^]" + triple, spec):
+        return False
+    minimum = tuple(map(int, spec[1:].split(".")))
+    actual = tuple(map(int, version.split(".")))
+    if spec[0] == "~":
+        fixed = 2
+    else:
+        fixed = next((i + 1 for i, part in enumerate(minimum) if part), 3)
+    return actual >= minimum and actual[:fixed] == minimum[:fixed]
+
+
+def _compiler_route(slim, lock, seen):
+    """A matching SDK edge predicts a route. It cannot attest installed bytes."""
+    sdk = "@open-dy/vibecoding-sdk-opencard"
+    cli = "@open-dy/opencard-taro"
+    importer = lock["importers"]["."]
+
+    def root(pkg):
+        groups = [g for g in GROUPS if pkg in slim.get(g, {}) or pkg in importer.get(g, {})]
+        if not groups:
+            return None
+        if len(groups) != 1 or groups[0] not in ("dependencies", "devDependencies"):
+            return False
+        dep = importer[groups[0]][pkg]
+        ref = target_id(pkg, dep["version"])
+        actual, version = package_id(bare(ref))
+        if actual != pkg or ref not in seen or dep["specifier"].startswith("npm:"):
+            return False
+        if not _matches_version(dep["specifier"], version):
+            return False
+        return ref
+
+    parent = root(sdk)
+    if parent is None:
+        ref = root(cli)
+        source = "ROOT_EDGE"
+    elif parent:
+        row = lock["snapshots"][parent]
+        value = row.get("dependencies", {}).get(cli)
+        if not value or cli in row.get("optionalDependencies", {}):
+            return "UNPROVEN"
+        ref = target_id(cli, value)
+        source = "SDK_EDGE"
+    else:
+        return "UNPROVEN"
+    if not ref or ref not in seen:
+        return "UNPROVEN"
+    actual, version = package_id(bare(ref))
+    if actual != cli or version not in {"0.1.25", "0.1.26", "0.1.27"}:
+        return "UNPROVEN"
+    return source
+
+
+def inspect_imports(data):
+    """In-memory classification only. No installation, resolution or registry I/O."""
+    require(type(data) is dict and set(data) == {"lock", "manifest", "imports"}, "INPUT")
+    rows = data["imports"]
+    require(type(rows) is list and 0 < len(rows) <= 256, "INPUT")
+    slim, lock, wanted, seen = plan({"manifest": data["manifest"], "lock": data["lock"]})
+    compiler = _compiler_route(slim, lock, seen)
+    importer = lock["importers"]["."]
+    reachable = {package_id(key)[0] for key in wanted}
+    result = dict(
+        direct=0,
+        npmAlias=0,
+        compilerCandidate=0,
+        transitiveOnly=0,
+        unknown=0,
+        typeOnly=0,
+        subpaths=0,
+    )
+    names = set()
+    for row in rows:
+        require(set(mapping(row)) == {"name", "typeOnly", "subpath"}, "INPUT")
+        require(type(row["typeOnly"]) is bool and type(row["subpath"]) is bool, "INPUT")
+        pkg = name(row["name"])
+        require(pkg not in names, "INPUT")
+        names.add(pkg)
+        result["typeOnly"] += int(row["typeOnly"])
+        result["subpaths"] += int(row["subpath"])
+        groups = [g for g in GROUPS if pkg in importer.get(g, {}) or pkg in slim.get(g, {})]
+        kind = "unknown"
+        if len(groups) == 1 and groups[0] != "peerDependencies":
+            dep = importer[groups[0]][pkg]
+            ref = target_id(pkg, dep["version"])
+            if ref in seen:
+                kind = "npmAlias" if dep["specifier"].startswith("npm:") else "direct"
+        elif not groups:
+            if compiler != "UNPROVEN" and pkg in FACE_ALIASES and not row["typeOnly"]:
+                kind = "compilerCandidate"
+            elif pkg in reachable:
+                kind = "transitiveOnly"
+        result[kind] += 1
+    # Apply the same identity and projection checks as a dry-run install.
+    # This rewrites only the parsed, private in-memory copy of the lock.
+    project(slim, lock, wanted, seen)
+    return dict(ok=True, code="INSPECTED", compiler=compiler, total=len(names), **result)
+
+
 def main(argv):
     os.umask(0o077)
     try:
-        require(argv in ([], ["--check"]), "INPUT")
+        require(argv in ([], ["--check"], ["--inspect-imports"]), "INPUT")
         raw = sys.stdin.buffer.read(12 * MB + 1)
         require(len(raw) <= 12 * MB, "LIMIT")
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=fields)
-        report = run(data, bool(argv))
+        report = inspect_imports(data) if argv == ["--inspect-imports"] else run(data, bool(argv))
     except RefusalError as exc:
         report = dict(ok=False, code=str(exc), count=0)
     except (Exception, KeyboardInterrupt):

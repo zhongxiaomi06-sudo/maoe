@@ -56,6 +56,165 @@ def source(path):
     git(path, "remote", "add", "origin", ORIGIN)
 
 
+class StoppedImplementation(unittest.TestCase):
+    """Release probes use synthetic metadata only, with no Git repo or live process."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="maoe-release-probe-")
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.home = Path(temp.name).resolve()
+        for patch in (
+            mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=True),
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", list(sys.path)),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        lab = load("lab")
+        load("relocate")
+        self.m = load("registry_migrate")
+        self.base = lab.LABS / KEY / "home/.maoe-independent"
+        self.job = self.base / "engineering" / ("a" * 64)
+        files = {
+            "master": lab.REGISTRY / KEY / "project.json",
+            "local": self.base / "intake/projects" / KEY / "project.json",
+            "pin": self.home / "pins/demo.json",
+        }
+        for patch in (
+            mock.patch.object(self.m, "locations", return_value=files),
+            mock.patch.object(self.m, "cloud", side_effect=AssertionError("remote")),
+            mock.patch.object(os, "kill", side_effect=ProcessLookupError),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.first = dict(id="codex", node="test-1", phase="test", ok=True, reasons=[],
+                          hash="b" * 64, model="gpt-6.3-astra", input=14, output=7, ms=3)
+        self.last = dict(id="kimi", node="implement-2", phase="implement", ok=False,
+                         reasons=[], report="synthetic", effort="low", failureStage="STREAM",
+                         journalHint="COMPLETED", input=17, output=11)
+        self.row = dict(steps=[self.first, self.last], pending=self.last, repairs=0,
+                        phase="implement", frame="c" * 64, pid=22222, deadline=2**48,
+                        updated=1700000000000, tester="codex", status="check_usage", code="LIMIT")
+        at = "2020-01-01T10:00:00.000Z"
+        self.controls = {
+            "state.json": self.row, "preview.json": {},
+            "test-1.request.json": dict(node="test-1", role="director", provider="codex-cli",
+                                        key="d" * 64, model=self.first["model"], deep=True,
+                                        maxTokens=24000, at=at),
+            "test-1.receipt.json": dict(node="test-1", key="d" * 64, model=self.first["model"],
+                                        actual=self.first["model"], harness="native-v1",
+                                        input=14, output=7, ms=3, hash="b" * 64, finished=at,
+                                        actions=dict(commands=0, edits=0, views=0, plans=0,
+                                                     tools=0, failed=0)),
+            "implement-2.request.json": dict(node="implement-2", role="builder", key="e" * 64,
+                                             model="kimi-code/k3.1-pro", provider="kimi-code-cli",
+                                             deep=True, effort="low", at=at),
+            "implement-2.failure.json": dict(code="LIMIT", stage="STREAM", elapsedMs=17,
+                                             input=17, output=11, journal="PRESENT",
+                                             journalHint="COMPLETED", at=at),
+        }
+        for name, obj in self.controls.items():
+            put(self.job / name, obj)
+        for name in ("approved-index.json", "test-1.task.md", "test-1.txt", "implement-2.task.md",
+                     self.m.tx.sha(b"{}") + ".files.json", self.row["frame"] + ".files.json"):
+            put(self.job / name, {})
+
+    def inspect(self):
+        with self.m.guard(KEY, ["1-2"], False, preserve=True, release_only=True):
+            return self.m.idle(self.base, False, preserve=True, release_only=True)
+
+    def test_release_fence_preserves_debit_and_only_reads_controls(self):
+        def snapshot():
+            return {f.name: (f.stat().st_ctime_ns, f.stat().st_size) for f in self.job.iterdir()}
+
+        before = snapshot()
+        with mock.patch.object(self.m, "read", wraps=self.m.read) as read, \
+                mock.patch.object(self.m.tx, "digest", wraps=self.m.tx.digest) as digest:
+            held = self.inspect()
+        self.assertEqual(list(held), [self.job.name])
+        for call in read.call_args_list + digest.call_args_list:
+            self.assertIn(call.args[0].name, self.controls)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.inspect(), held)
+        with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+            self.m.idle(self.base, False, preserve=True, survey_only=True)
+        put(self.job / "implement-2.task.md", {"changed": True})
+        self.assertNotEqual(self.inspect(), held)
+        with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+            self.m.idle(self.base, False, preserve=True)
+        with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+            self.m.idle(self.base, False)
+        for write, ids in [(True, ["1-2"]), (False, ["1-2", "3-4"])]:
+            with self.assertRaisesRegex(ValueError, "SCOPE"), self.m.guard(
+                KEY, ids, write, preserve=True, release_only=True
+            ):
+                self.fail()
+
+    def test_busy_and_ambiguous_processes_are_never_eligible(self):
+        for error in (None, PermissionError):
+            with mock.patch.object(os, "kill", side_effect=error) as probe:
+                with self.assertRaisesRegex(ValueError, "BUSY"):
+                    self.inspect()
+                probe.assert_called_once_with(self.row["pid"], 0)
+        put(self.job.parent / "active.json", {})
+        with self.assertRaisesRegex(ValueError, "BUSY"):
+            self.inspect()
+
+    def test_reject_missing_or_extra_files_and_links(self):
+        for name in ("implement-2.txt", "implement-2.receipt.json", "implement-3.request.json",
+                     "reserved-retry.json", "test-1.failure.json", "stop.json"):
+            put(self.job / name, {})
+            with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                self.inspect()
+            (self.job / name).unlink()
+        path = self.job / "test-1.txt"
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+            self.inspect()
+        path.symlink_to("test-1.task.md")
+        with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+            self.inspect()
+
+    def test_detect_drift_during_probe(self):
+        read = self.m.read
+
+        def drift(path, *args):
+            value = read(path, *args)
+            if path.name == "implement-2.failure.json":
+                put(self.job / "preview.json", {"different": True})
+            return value
+
+        with mock.patch.object(self.m, "read", side_effect=drift), \
+                self.assertRaisesRegex(ValueError, "STALE"):
+            self.inspect()
+
+    def test_reject_mismatched_control_data(self):
+        changes = {
+            "state.json": [
+                dict(pid=1), dict(status="running"), dict(pending=None), dict(repairs=1),
+                dict(pending=dict(self.last, output=99)), dict(tester="kimi"), dict(bundle={}),
+                dict(steps=[dict(self.first, ok=False), self.last]), dict(code="UNAVAILABLE"),
+            ],
+            "test-1.request.json": [dict(role="builder"), dict(key="0" * 64), dict(deep=1)],
+            "test-1.receipt.json": [dict(input=1), dict(hash="f" * 64), dict(harness="other"),
+                                    dict(actions={}), dict(actual="other"), dict(ms=True)],
+            "implement-2.request.json": [dict(effort="high"), dict(model="other"), dict(key="bad")],
+            "implement-2.failure.json": [dict(input=0), dict(output=10), dict(stage="RECEIPT"),
+                                         dict(journalHint="FAILED"), dict(journal="ABSENT"),
+                                         dict(at="2020-13-25T10:30:00.001Z"),
+                                         dict(at="2024-01-01T10:00:00.000Z"),
+                                         dict(code="UNAVAILABLE"), dict(extra=True)],
+        }
+        for name, cases in changes.items():
+            for change in cases:
+                with self.subTest(name=name, keys=list(change)):
+                    put(self.job / name, {**self.controls[name], **change})
+                    with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                        self.inspect()
+                    put(self.job / name, self.controls[name])
+
+
 class Migration(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="maoe-registry-")
@@ -285,6 +444,155 @@ class Migration(unittest.TestCase):
             dict(provider="kimi-code-cli", node="implement-2", key="b" * 64),
         )
         return job
+
+    def stopped_test(self, approval="a" * 64):
+        job = self.data / "engineering" / approval
+        step = dict(id="codex", phase="test", node="test-1", ok=False, reasons=[], report={})
+        state = dict(
+            phase="test", frame="c" * 64, repairs=0, status="check_usage", updated=1,
+            pid=22222, pending=step, steps=[step], deadline=2**48, code="UNAVAILABLE",
+        )
+        request = dict(
+            node="test-1", key="b" * 64, role="director", at="2020-01-01T10:00:00.000Z",
+            provider="codex-cli", model="synthetic", maxTokens=100, deep=True,
+        )
+        failure = dict(at="2020-01-01T10:01:00.000Z", code="UNAVAILABLE")
+        for name, data in [
+            ("test-1.request.json", request), ("test-1.failure.json", failure),
+            ("state.json", state), ("preview.json", {}), ("approved-index.json", {}),
+            (state["frame"] + ".files.json", {}), ("test-1.task.md", {}),
+        ]:
+            put(job / name, data)
+        return job, state, request, failure
+
+    def survey(self):
+        return self.m.idle(self.data, False, preserve=True, survey_only=True)
+
+    def test_survey_requires_preserve_and_excludes_migration_and_release(self):
+        self.assertEqual(self.survey(), {})
+        for moving, preserve, release_only in (
+            (False, False, False), (True, True, False), (False, True, True),
+        ):
+            with self.assertRaisesRegex(ValueError, "SCOPE"):
+                self.m.idle(self.data, moving, preserve=preserve, release_only=release_only,
+                            survey_only=True)
+        self.frozen()
+        self.assertEqual(len(self.m.idle(self.data, False, preserve=True)), 1)
+        with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+            self.survey()
+
+    def test_survey_preserves_one_stopped_test_and_rejects_a_second(self):
+        self.add_lab(linked=True)
+        job, state, _, failure = self.stopped_test()
+        original = tree(job)
+        with mock.patch.object(os, "kill", side_effect=ProcessLookupError):
+            held = self.survey()
+            self.assertEqual(held, {job.name: self.m.stopped_test_digest(job, state)})
+            self.assertEqual(tree(job), original)
+            with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                self.m.idle(self.data, False, preserve=True)
+            staged = dict(state["pending"], failureStage="EXIT")
+            put(job / "state.json", dict(state, pending=staged, steps=[staged]))
+            with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                self.survey()
+            put(job / "test-1.failure.json", dict(failure, stage="EXIT", elapsedMs=500))
+            self.assertNotEqual(self.survey(), held)
+            self.stopped_test("d" * 64)
+            with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                self.survey()
+            released = self.m.idle(self.data, False, preserve=True, release_only=True)
+            self.assertEqual(len(released), 2)
+        self.cloud.assert_not_called()
+
+    def test_survey_rejects_live_ambiguous_or_other_unknown_usage(self):
+        self.add_lab(linked=True)
+        job, state, _, _ = self.stopped_test()
+        for error in (None, PermissionError):
+            with mock.patch.object(os, "kill", side_effect=error) as probe:
+                with self.assertRaisesRegex(ValueError, "BUSY"):
+                    self.survey()
+                probe.assert_called_once_with(state["pid"], 0)
+        with mock.patch.object(os, "kill", side_effect=ProcessLookupError):
+            for kind, name, data, code in (
+                ("engineering", "active.json", {}, "BUSY"),
+                ("engineering", job.name + "/test-1.receipt.json", {}, "OPEN_ORDER"),
+                ("orders", "e" * 64 + "/result.json", {"status": "check_usage"}, "OPEN_ORDER"),
+                ("engineering", "d" * 64 + "/state.json",
+                 dict(status="failed", steps=[dict(unconfirmed=True)]), "OPEN_ORDER"),
+                ("engineering", "d" * 64 + "/state.json",
+                 dict(status="failed", usageIncomplete=True), "OPEN_ORDER"),
+            ):
+                path = self.data / kind / name
+                put(path, data)
+                with self.assertRaisesRegex(ValueError, code):
+                    self.survey()
+                path.unlink()
+                if path.name in {"state.json", "result.json"}:
+                    path.parent.rmdir()
+                self.assertEqual(list(self.survey()), [job.name])
+        self.cloud.assert_not_called()
+
+    def test_stopped_first_test_is_a_release_fence_never_migration_or_execution(self):
+        self.add_lab(linked=True)
+        job, state, request, failure = self.stopped_test()
+        step = state["pending"]
+
+        def inspect():
+            with self.m.guard(
+                KEY, [self.profile["identity"]], False, preserve=True, release_only=True
+            ):
+                return self.m.idle(self.data, False, preserve=True, release_only=True)
+
+        original = tree(job)
+        with mock.patch.object(os, "kill", return_value=None) as live:
+            with self.assertRaisesRegex(ValueError, "BUSY"):
+                inspect()
+            live.assert_called_once_with(22222, 0)
+        with mock.patch.object(os, "kill", side_effect=ProcessLookupError):
+            before = inspect()
+            self.assertEqual(list(before), [job.name])
+            self.assertEqual(tree(job), original)
+            staged = dict(step, failureStage="EXIT")
+            put(job / "state.json", dict(state, pending=staged, steps=[staged]))
+            with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                inspect()
+            put(job / "test-1.failure.json", dict(failure, stage="EXIT", elapsedMs=500))
+            self.assertNotEqual(inspect(), before)
+            put(job / "test-1.failure.json", dict(failure, stage="TURN", elapsedMs=500))
+            with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                inspect()
+            put(job / "test-1.failure.json", failure)
+            put(job / "state.json", state)
+            with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                self.m.idle(self.data, False, preserve=True)
+            with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                self.m.migrate(KEY, upgrade_index=True)
+            with self.assertRaisesRegex(ValueError, "SCOPE"):
+                with self.m.guard(
+                    KEY, [self.profile["identity"]], True, preserve=True, release_only=True
+                ):
+                    self.fail()
+            for name in ("test-1.receipt.json", "test-1.txt", "test-2.request.json"):
+                put(job / name, {})
+                with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                    inspect()
+                (job / name).unlink()
+            for name, valid, extra in [
+                ("state.json", state, dict(status="running")),
+                ("state.json", state, dict(pending=None)),
+                ("test-1.request.json", request, dict(provider="other")),
+                ("test-1.failure.json", failure, dict(input=1)),
+            ]:
+                put(job / name, {**valid, **extra})
+                with self.assertRaisesRegex(ValueError, "OPEN_ORDER"):
+                    inspect()
+                put(job / name, valid)
+            put(job / "preview.json", {"changed": True})
+            self.assertNotEqual(inspect(), before)
+            put(job.parent / "active.json", {})
+            with self.assertRaisesRegex(ValueError, "BUSY"):
+                inspect()
+        self.cloud.assert_not_called()
 
     def test_upgrade_index_keeps_frozen_and_rejects_drift(self):
         job = self.frozen()

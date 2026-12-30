@@ -180,6 +180,70 @@ const respond=phase=>phase==='TEST'?{content:"import test from 'node:test'\n"+
   phase==='IMPLEMENT'?{files:{'src/app.mjs':'export const increment=n=>n+1\n'}}:
     {approved:true,reason:'OK'}
 const sandbox={skip:process.platform!=='darwin'||process.arch!=='arm64'}
+const desktop={desktop:true,sourceMode:'contract',acceptance:'patch',files:['src/desktop/game.js'],
+  subscriptions:{kimi:2,codex:2},maxRepairs:1}
+test('desktop audit distinguishes a test repair from a veto needing another review without reserving calls',sandbox,async()=>{
+  const h=await host()
+  const a=await fullLab(h,'desktop',()=>assert.fail('audit dispatched'),desktop)
+  const before=await readdir(h.base)
+  const result=await a.send('auditRoute')
+  assert.equal(result.readOnly,true)
+  assert.equal(result.authorized,false)
+  assert.equal(result.route.possible,true)
+  assert.deepEqual(result.route.sequence,[['test','codex'],['implement','kimi'],['review','codex']])
+  assert.deepEqual(result.route.repairBudget,{
+    unit:'calls',maxRepairs:1,availableCalls:{kimi:2,codex:2},initialCalls:{kimi:1,codex:2},
+    testFailure:{capacity:1,requiredCalls:{kimi:2,codex:2},missingCalls:{kimi:0,codex:0}},
+    reviewVeto:{capacity:0,requiredCalls:{kimi:2,codex:3},missingCalls:{kimi:0,codex:1}}
+  })
+  assert.deepEqual((await a.send('auditRoute')).route,result.route)
+  assert.deepEqual(await readdir(h.base),before)
+  assert.deepEqual(await a.rows(),[])
+  assert.deepEqual(a.calls,[])
+})
+test('desktop coverage follows reversed roles, the host ledger and the order ceiling',async()=>{
+  const h=await host(),{run,root}=await h.lab('reversed')
+  Object.assign(run.spec,desktop,{subscriptions:{kimi:6,codex:4},maxRepairs:3})
+  const kimi={...limits(),health:'degraded',remainingCalls:4}
+  await h.policy({providers:{kimi,codex:{...limits(),remainingCalls:6}}})
+  const path=join(h.base,'routing-allocation.json')
+  const ledger={kimi:{asOf:kimi.asOf,used:2,limit:4,expiresAt:kimi.expiresAt}}
+  await write(path,ledger)
+  const state={phase:'test',steps:[],deadline:Date.now()+90000}
+  const result=await planStep({run,root,state,audit:true,fixture:{}})
+  assert.deepEqual(result.sequence,[['test','kimi'],['implement','codex'],['review','kimi']])
+  assert.deepEqual(result.repairBudget,{
+    unit:'calls',maxRepairs:3,availableCalls:{kimi:2,codex:4},initialCalls:{kimi:2,codex:1},
+    testFailure:{capacity:3,requiredCalls:{kimi:2,codex:4},missingCalls:{kimi:0,codex:0}},
+    reviewVeto:{capacity:0,requiredCalls:{kimi:5,codex:4},missingCalls:{kimi:3,codex:0}}
+  })
+  assert.deepEqual(await read(path),ledger)
+  assert.deepEqual(state.steps,[])
+})
+test('desktop repair coverage caps both scenarios and leaves dispatch, legacy audits and no-route unchanged',async()=>{
+  const h=await host(),{run,root,next}=await h.lab('limits')
+  const audit=(fixture={})=>planStep({run,root,fixture,audit:true,
+    state:{phase:'test',steps:[],deadline:Date.now()+90000}})
+  const legacy=await audit()
+  assert.deepEqual(Object.keys(legacy).sort(),['available','possible','sequence'])
+  Object.assign(run.spec,desktop,{subscriptions:{kimi:2,codex:4},maxRepairs:3})
+  const {repairBudget}=await audit()
+  assert.deepEqual(repairBudget.testFailure,{capacity:1,requiredCalls:{kimi:4,codex:2},missingCalls:{kimi:2,codex:0}})
+  assert.deepEqual(repairBudget.reviewVeto,{capacity:1,requiredCalls:{kimi:4,codex:5},missingCalls:{kimi:2,codex:1}})
+  run.spec.subscriptions={kimi:6,codex:6}
+  for(const max of [0,1,3]){
+    run.spec.maxRepairs=max
+    const result=await audit()
+    assert.equal(result.repairBudget.testFailure.capacity,max)
+    assert.equal(result.repairBudget.reviewVeto.capacity,max)
+    const actual=await next()
+    assert.deepEqual(result.sequence,actual.sequence)
+    assert.ok(!Object.hasOwn(actual,'repairBudget'))
+  }
+  assert.deepEqual(await audit({profiles:{kimi:{ready:false}}}),
+    {available:{kimi:false,codex:true},possible:false,reason:'NO_ROUTE'})
+})
+
 test('engineer records no green on local pass or reviewer veto, shares the veto, then requires actual acceptance',sandbox,async()=>{
   const h=await host()
   await h.policy({learn:['rejected','reassigned']})

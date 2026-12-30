@@ -22,12 +22,14 @@ const plain=v=>v&&typeof v==='object'&&!Array.isArray(v)
 const field=(v,n)=>typeof v==='string'&&v.trim()&&clean(v)&&Buffer.byteLength(v)<=n
 const uuid=/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i
 const testPath=path=>path.endsWith('.test.mjs')
+const game='src/desktop/game.js',entry='src/desktop/index.html',style='src/desktop/style.css'
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b)
 export const fingerprint=files=>Object.fromEntries(Object.keys(files).sort().map(k=>[k,digest(files[k])]))
 
 function specOf(input,p,preview=false){
   check(plain(input)&&input.project===p.id&&Object.keys(input).every(k=>
-    ['project','sourceMode','goal','files','context','subscriptions','timeoutMs','maxRepairs','ui','feedbackId','acceptance','local','implementationEffort','red','testProtocol'].includes(k)))
+    ['project','sourceMode','goal','files','context','subscriptions','timeoutMs','maxRepairs','ui','feedbackId','acceptance','local','implementationEffort','red','testProtocol','desktop','desktopOutput','priorRevision'].includes(k)))
+  const desktop=Object.hasOwn(input,'desktop')
   const implementationEffort=Object.hasOwn(input,'implementationEffort')?input.implementationEffort:undefined
   check(implementationEffort===undefined||implementationEffort==='low')
   const {goal,files,context=[],local=[],acceptance='patch',subscriptions,timeoutMs,maxRepairs,sourceMode='contract',ui,feedbackId}=input
@@ -42,19 +44,37 @@ function specOf(input,p,preview=false){
   const paths=[...files,...context]
   check(paths.length+local.length<=caps.paths&&[...paths,...local].every(f=>
     typeof f==='string'&&f.length<=400&&f.normalize()===f&&p.include.includes(f.split('/')[0])))
-  check(files.every(f=>policy(p.id,f,p).writable)&&context.every(f=>policy(p.id,f,p).external))
+  // A fixed, absent-only entry in an anonymous patch. No HTML grant for
+  // scoped input, project assembly, or the platform adapter itself.
+  if(desktop)check(input.desktop===true&&sourceMode==='contract'&&acceptance==='patch'&&
+    !context.length&&!local.length&&!Object.hasOwn(input,'red')&&files.includes(game)&&
+    files.every(f=>[game,entry,style].includes(f))&&(!files.includes(style)||files.includes(entry)))
+  check(files.every(f=>(desktop&&f===entry)||policy(p.id,f,p).writable)&&
+    context.every(f=>policy(p.id,f,p).external))
   // Local evidence must also match the verified index exactly, never a free path.
   check(local.every(f=>f.split('/').every(part=>part&&!part.startsWith('.')&&!part.includes('\\'))))
   check(Buffer.byteLength(JSON.stringify(input))<=30000&&Buffer.byteLength(JSON.stringify([goal,files,ui]))<=16500)
   const tests=context.filter(testPath)
   check(!Object.hasOwn(input,'testProtocol')||input.testProtocol===testProtocol&&!tests.length)
   const versioned=!tests.length&&(preview||input.testProtocol===testProtocol)
-  if(implementationEffort)insist(subscriptions.codex>=(tests.length?1:2),'BUDGET')
+  const strict=Object.hasOwn(input,'desktopOutput')
+  if(strict)check(desktop&&versioned&&(input.desktopOutput==='write-only-v1'||
+    (input.desktopOutput==='write-only-v2'&&files.length===1&&files[0]===game&&!ui)||
+    (input.desktopOutput==='page-v2'&&files.length===3&&ui)))
+  const prior=Object.hasOwn(input,'priorRevision')
+  if(prior){
+    const link=input.priorRevision
+    check(desktop&&implementationEffort==='low'&&!feedbackId&&(ui||files.length===1)&&
+      maxRepairs===0&&subscriptions.codex===1&&subscriptions.kimi===1&&
+      plain(link)&&Object.keys(link).join(',')==='approval,proof'&&
+      Object.values(link).every(v=>typeof v==='string'&&/^[0-9a-f]{64}$/.test(v)))
+  }
+  if(implementationEffort)insist(subscriptions.codex>=((tests.length||prior)?1:2),'BUDGET')
   if(!tests.length){
     const proposed=join(dirname(files[0]),'maoe.test.mjs')
     // A host-generated test is staged only. A root-level test need not be
     // indexed, but it must be absent and is never opened in the original.
-    check(subscriptions.codex+subscriptions.kimi>=3)
+    check(prior||subscriptions.codex+subscriptions.kimi>=3)
     paths.push(proposed)
     tests.push(proposed)
   }
@@ -63,11 +83,15 @@ function specOf(input,p,preview=false){
   if(paths.some(p=>p.endsWith('.html'))||ui!==undefined){
     check(ui&&validateUI(ui,paths)&&field(JSON.stringify(ui),4000))
     check(paths.filter(p=>p.endsWith('.html')).length===1)
+    if(desktop)check(ui.entry===entry&&ui.steps.some(({action},i)=>
+      (action==='click'||action==='fill')&&ui.steps.slice(i+1).some(s=>s.action==='text'||s.action==='visible')))
   }
   // TSX and CSS syntax alone cannot satisfy the functional target gate.
   insist(files.some(moduleTarget)||(ui&&files.some(f=>/\.(?:html|css)$/.test(f))),'TEST_TARGET')
   return {project:p.id,sourceMode,goal,files,context,local,acceptance,subscriptions:{kimi:subscriptions.kimi,codex:subscriptions.codex},
-    timeoutMs,maxRepairs,...(ui?{ui}:{}),...(feedbackId?{feedbackId}:{}),...(implementationEffort?{implementationEffort}:{}),...redSpec(input,p),...(versioned?{testProtocol}:{}),tests}
+    timeoutMs,maxRepairs,...(ui?{ui}:{}),...(feedbackId?{feedbackId}:{}),...(implementationEffort?{implementationEffort}:{}),...redSpec(input,p),...(desktop?{desktop:true}:{}),
+    ...(strict?{desktopOutput:input.desktopOutput}:{}),
+    ...(prior?{priorRevision:input.priorRevision}:{}),...(versioned?{testProtocol}:{}),tests}
 }
 
 async function registered(account){
@@ -163,7 +187,7 @@ export async function contract(account,input,remote=cloudProject,prior){
   if(prior)insist(same(prior.include,p.include),'SCOPE')
   // New approvals explicitly bind the prompt protocol. Older receipts must
   // continue to verify byte-for-byte against their original request.
-  const spec=specOf(input,p,!prior)
+  let spec=specOf(input,p,!prior)
   const intake=createIntake(join(account.home,'.maoe-independent','intake'),p.id==='maoe'?p.root:undefined)
   const ticket=spec.feedbackId?await intake.feedback(p.id,spec.feedbackId):null
   const {base,git,hashes,binding,proof}=await capture(p,spec)
@@ -188,6 +212,22 @@ export async function contract(account,input,remote=cloudProject,prior){
       Object.assign(stamp,witness)
     }else await bindGitBoundary(account,p,stamp,spec,prior)
   }else await bindGitBoundary(account,p,stamp,spec,prior)
+  // A new implementation prompt may only bind a fresh desktop preview.
+  // Existing approvals, claims and child orders keep the original protocol.
+  if(!prior&&spec.desktop&&spec.testProtocol){
+    insist(!Object.hasOwn(input,'desktopOutput'),'SCOPE')
+    const key=digest(JSON.stringify({stamp,spec}))
+    const root=join(account.home,'.maoe-independent','engineering')
+    const occupied=async name=>lstat(join(root,name)).catch(e=>{if(e.code!=='ENOENT')throw e})
+    if(!await occupied(key)&&!await occupied('linked-'+key+'.json')){
+      spec=specOf({...input,desktopOutput:'write-only-v1'},p,true)
+      // A previous v1 preview or its linked allocation still owns the budget.
+      const previous=digest(JSON.stringify({stamp,spec}))
+      const next=spec.files.length===1?'write-only-v2':spec.files.length===3&&spec.ui?'page-v2':null
+      if(next&&!await occupied(previous)&&!await occupied('linked-'+previous+'.json'))
+        spec=specOf({...input,desktopOutput:next},p,true)
+    }
+  }
   const approval=digest(JSON.stringify({stamp,spec}))
   async function verify(current,online=false){
     insist(current.linked&&current.home===account.home&&current.id===account.id&&current.owner===account.owner,'SCOPE')

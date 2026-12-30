@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>爱丽丝 · 门外的花园</title>
+<script type="importmap">{"imports":{"three":"./build/three.module.js"}}</script>
+<style>
+:root{--ink:#102f35;--pine:#154d4c;--gold:#f7d68a;--paper:#fff6dc;--rose:#bc4557;--green:#93d1ad;
+  --display:"Songti SC","STSong","SimSun",serif;font-size:min(1vw,1.77778vh);background:var(--ink);color:var(--paper)}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;font:1.25rem/1.5 "PingFang SC","Microsoft YaHei",system-ui,sans-serif;overflow:hidden;
+  background:radial-gradient(ellipse at 33% 44%,#327463,#104747 49%,#082d34);user-select:none}
+body,section,#stage,#controls{position:absolute;inset:0}
+body{width:100%;height:100%;margin:auto;isolation:isolate}
+#stage canvas{width:100%!important;height:100%!important;display:block;cursor:pointer;touch-action:none}
+#stage:after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:radial-gradient(ellipse 70% 77% at center,transparent 49%,#19213139 84%,#0e333681),linear-gradient(#1d253533,transparent 20%,transparent 77%,#0c303352)}
+body[data-page=cover] #stage{display:none}
+#garland{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;opacity:0;transition:opacity .4s}
+body[data-page=play]:is([data-step="4"],[data-step="5"]) #garland,body[data-page=result] #garland{opacity:1}
+#border{position:absolute;inset:1rem;border:.09rem solid #ffe8a682;outline:1px solid #17323415;outline-offset:.31rem;z-index:3;pointer-events:none}
+#border i{position:absolute;width:2.8rem;height:2.8rem;border-radius:0 0 100% 0;border:solid var(--gold);border-width:0 .12rem .12rem 0}
+#border i:before,#border i:after{content:"";position:absolute;background:var(--gold);transform:rotate(45deg);width:.65rem;height:.65rem;left:.64rem;top:.64rem}
+#border i:after{width:.31rem;height:.31rem;top:1.14rem;left:1.14rem}
+#border i:nth-child(2){right:0;transform:rotate(90deg)}#border i:nth-child(3){right:0;bottom:0;transform:rotate(180deg)}
+#border i:nth-child(4){bottom:0;transform:rotate(-90deg)}
+button{cursor:pointer;color:inherit;border:none;background:none;font:inherit;letter-spacing:.08em;
+  transition:transform .18s,filter .18s;border-radius:3rem;padding:.68rem 1.4rem}
+button:focus-visible{outline:.2rem solid white;outline-offset:.32rem}
+button:hover{filter:brightness(1.13);transform:translateY(-.12rem)}
+button:active{transform:translateY(.08rem)}
+.action{color:#fff9e3;font-size:1.46rem;background:linear-gradient(#ce5960,#a03448);font-weight:600;
+  border:.12rem solid var(--gold);outline:.08rem solid #e8ae69;outline-offset:.18rem;box-shadow:0 .5rem 1.3rem #081e325e,inset 0 .15rem .2rem #f89278;
+  padding:.85rem 3.4rem;letter-spacing:.18em;white-space:nowrap}
+.action:after{content:"›";margin-left:1.4em;font-family:Georgia,serif}
+#cover,#failure,#loading{display:grid;place-items:center;background:radial-gradient(ellipse at 34% 46%,#367866,#104747 49%,#082d34)}
+#cover{grid-template-columns:51rem auto;padding:2rem 8rem 2rem 3rem;overflow:hidden}
+#cover:before{position:absolute;inset:0;content:"";opacity:.24;pointer-events:none;
+  background:radial-gradient(circle,#ffde97 0 .045rem,transparent .09rem) 0 0/2.2rem 2.2rem}
+#cover>svg{width:50rem;height:50rem;position:relative;filter:drop-shadow(0 1rem 1.3rem #061e294d)}
+.head{text-align:center;position:relative}
+.kicker{letter-spacing:.46em;text-indent:.46em;font:600 1.26rem/1.7 var(--display);color:var(--gold);margin:0}
+h1,h2{font-family:var(--display);line-height:1.22;letter-spacing:.06em;text-indent:.06em}
+h1{font-size:5.75rem;margin:.8rem 0 1.3rem;white-space:nowrap;text-shadow:0 .22rem 0 #a58050,0 .65rem 1.2rem #05171b8c}
+.rule{display:flex;justify-content:center;gap:1.2rem;align-items:center;color:var(--gold);font-size:1rem}
+.rule:before,.rule:after{content:"";height:.08rem;width:7.1rem;background:linear-gradient(90deg,transparent,currentColor)}
+.rule:after{transform:rotate(180deg)}
+.lead{font:1.52rem/1.95 var(--display);margin:1.45rem auto 2.5rem;letter-spacing:.06em}
+#failure .lead,#loading .lead{margin:1.3rem}
+#controls{pointer-events:none}
+#guide{position:absolute;transform:translate(-50%,-100%);margin-top:-.45rem;filter:drop-shadow(0 .15rem .24rem #57212a92)}
+#guide svg{display:block;width:2.1rem;height:2.54rem;animation:beckon 1.55s ease-in-out infinite alternate}
+@keyframes beckon{to{transform:translateY(-.48rem)}}
+#controls button{pointer-events:auto}
+#top,#buttons,.ribbon,#chain,#dialogue{display:flex;align-items:center;justify-content:center}
+#top{position:absolute;top:2.4rem;left:3.8rem;right:3.8rem;justify-content:space-between}
+.ribbon,#buttons,#chain,#dialogue{color:var(--paper);background:linear-gradient(#205654f5,#10383af7);border:.11rem solid var(--gold);
+  box-shadow:0 .25rem .75rem #17272f45,inset 0 0 0 .2rem #103b3d;border-radius:4rem}
+.ribbon{gap:1rem;padding:.6rem 1.55rem .6rem 1rem}
+#room{font:700 1.5rem/1.4 var(--display);letter-spacing:.08em}
+#size{font-size:1.06rem;min-width:5.4em;text-align:center;color:var(--gold);border-left:1px solid #f3ce8566;padding-left:.8rem}
+.ribbon svg{width:2.05rem;height:2.05rem}
+#buttons{gap:.35rem;padding:.2rem .48rem;font-size:1.12rem}
+#buttons button:hover{background:#f9e09722}
+#buttons span{height:1.2rem;border-right:1px solid #ffdb9480}
+#chain{position:absolute;top:2.24rem;left:50%;transform:translateX(-50%);gap:1.28rem;padding:.4rem 1.23rem}
+#chain i{position:relative;width:3rem;height:3rem}
+#chain i+i:before{position:absolute;content:"";background:var(--gold);width:.4rem;height:.4rem;top:43%;left:-.86rem;transform:rotate(45deg)}
+#chain canvas{display:block;width:100%;height:100%;filter:grayscale(1);opacity:.43;transition:opacity .32s,filter .32s}
+#chain [data-on=true] canvas{opacity:1;filter:drop-shadow(0 0 .2rem #fed477)}
+#dialogue{position:absolute;bottom:2.7rem;left:50%;transform:translateX(-50%);min-height:4.4rem;max-width:68rem;
+  width:max-content;gap:1.25rem;padding:.9rem 2.4rem;text-align:center;letter-spacing:.04em;font-weight:500;font-size:1.36rem}
+#dialogue:before,#dialogue:after{content:"✦";color:var(--gold)}
+#tip[data-tone=no]{color:#ffd6c2}#tip[data-tone=yes]{color:#fff3a3}
+#result{background:linear-gradient(90deg,#112e3e89,transparent 58%);display:flex;align-items:center;padding-left:7rem}
+.end{width:32rem;text-align:center;background:radial-gradient(circle at 50% 20%,#347665,#0e4141 64%);padding:3rem 2rem 2.6rem;
+  border:.16rem solid var(--gold);border-radius:16rem 16rem 1.6rem 1.6rem;box-shadow:0 1rem 3rem #0c272d6e;
+  outline:.1rem solid #ffdf94ad;outline-offset:-.7rem;animation:unfold .42s ease-out}
+.end svg{width:10rem;height:10rem;margin:.35rem auto .5rem}
+.end h2{font-size:2.92rem;margin:.9rem auto}
+.end .lead{font-size:1.3rem;margin:.95rem auto 1.65rem}
+#back{display:block;margin:.95rem auto 0;font-size:1.12rem;color:var(--gold)}
+@keyframes unfold{from{transform:translateY(1rem);opacity:.2}}
+.swing{transform-origin:242px 144px;animation:swing 6s ease-in-out infinite alternate}
+@keyframes swing{from{transform:rotate(-5deg)}to{transform:rotate(6deg)}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+<script src="./decoder.js" integrity="sha256-__INTEGRITY__"></script>
+<script type="module" src="./story.js"></script>
+</head>
+<body data-page="cover" data-step="0">
+<svg aria-hidden="true" width="0" height="0" style="position:absolute">
+<defs>
+ <linearGradient id="brass" x2=".4" y2=".9"><stop stop-color="#fff7ba"/><stop offset=".27" stop-color="#dc9952"/><stop offset=".62" stop-color="#ffe79c"/><stop offset="1" stop-color="#c58843"/></linearGradient>
+ <linearGradient id="sky" x2=".1" y2="1"><stop stop-color="#62c9c7"/><stop offset=".57" stop-color="#fff1b8"/><stop offset="1" stop-color="#82b875"/></linearGradient>
+ <linearGradient id="petal" x2=".65" y2=".8"><stop stop-color="#ffb996"/><stop offset=".65" stop-color="#dd5864"/><stop offset="1" stop-color="#922c44"/></linearGradient>
+ <g id="sprig" fill="#8ecc98" stroke="#1c6151" stroke-width="1.6">
+ <path d="M0 0Q-4-75 58-109M1-17Q-40-31-30-74Q5-60 1-17M8-47Q7-86 27-102Q42-77 8-47M12-41Q59-71 62-44Q35-22 12-41M29-82Q51-111 76-100Q64-78 29-82"/>
+ <path d="M0-16Q-6-38-22-57M12-40L51-47" fill="none" stroke="#f2db92"/>
+ </g>
+ <g id="rose" stroke-linejoin="round" fill="url(#petal)" stroke="#942e46" stroke-width="1.1">
+ <path d="M-20-18Q-20-37 1-30Q12-39 25-19Q42-14 30 6Q34 20 14 23Q1 40-15 23Q-40 22-28 2Q-40-19-20-18Z"/>
+ <path d="M-28 2Q-5-6 6 23Q-12 31-28 2M13-25Q31-6 9 10Q-10 12-12-4Q-12-25 13-25"/>
+ <path d="M-9-16Q-18-7 0 3Q-4-17 22-13Q24 12 3 14Q-16 17-20-7Q-20-15-9-16Z"/>
+ <path d="M-4-11Q5-21 13-6Q-5 1-4-11Z" fill="#a73346"/>
+ </g>
+ <g id="key" stroke="#7b482d" stroke-width="2.5" stroke-linejoin="round">
+ <path fill="url(#brass)" fill-rule="evenodd" d="M0 2 C-19-13-34 7-29 18 C-53 20-48 53-25 49 Q-25 70-7 69 L-7 158H20V148H8V137H25V125H7V69Q25 70 25 49 C48 53 53 20 29 18 C34 7 19-13 0 2Z M0 16C7 4 24 14 15 29C38 19 38 51 15 38Q21 61 0 54Q-21 61-15 38C-38 51-38 19-15 29C-24 14-7 4 0 16Z"/>
+ <rect x="-14" y="71" width="28" height="9" rx="4" fill="url(#brass)"/>
+ <path d="M-2 85V151" stroke="#fff3ae"/>
+ </g>
+ <path id="spark" fill="#fff3ba" d="M0-14Q1-1 10 0Q1 1 0 14Q-1 1-10 0Q-1-1 0-14"/>
+</defs>
+</svg>
+<div id="stage"></div><canvas id="garland" aria-hidden="true"></canvas><div id="border" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+<section id="cover" aria-label="扉页">
+<svg viewBox="0 0 480 480" aria-hidden="true">
+ <defs><clipPath id="arch"><path d="M88 409V192a152 152 0 01304 0v217Z"/></clipPath></defs>
+ <path d="M67 428V192a173 173 0 01346 0v236Z" fill="#113f40" stroke="url(#brass)" stroke-width="3"/>
+ <path d="M78 418V192a162 162 0 01324 0v226Z" fill="#124846" stroke="#efc778" stroke-width="1"/>
+ <g clip-path="url(#arch)">
+ <path d="M88 0H392V438H88Z" fill="url(#sky)"/>
+ <circle cx="240" cy="209" r="118" fill="#fff9b6" opacity=".28"/>
+ <circle cx="240" cy="209" r="97" fill="#fffada" opacity=".57"/>
+ <path d="M81 260Q120 225 168 251Q209 252 222 258Q291 222 397 244V438H81Z" fill="#a4be65"/>
+ <path d="M0 253Q141 230 229 275Q327 238 500 263V452H0Z" fill="#6b9c68"/>
+ <path d="M243 259Q210 279 254 296C308 319 146 346 295 416H116C134 352 303 325 234 301Q190 276 243 259" fill="#fbe5aa"/>
+ <g fill="#428064">
+ <path d="M70 120Q136 113 135 179Q178 144 180 229Q251 203 198 292Q163 311 72 323Z"/>
+ <path d="M455 118Q380 81 353 153Q306 151 305 204Q260 198 290 263Q330 281 427 295Z"/>
+ </g>
+ <path d="M35 293Q110 223 137 291Q202 271 179 313Q210 338 150 378L80 394Z M411 211Q356 192 347 266Q278 255 304 322Q237 318 280 380L420 448Z" fill="#265e55"/>
+ <g class="swing">
+ <path d="M242 40V144" stroke="#bc8b4b" stroke-width="2.6" stroke-dasharray="4 2"/>
+ <use href="#key" transform="translate(242 135) rotate(22) scale(1.12)"/>
+ </g>
+ <use href="#spark" x="195" y="121"/><use href="#spark" x="283" y="222"/><use href="#spark" x="152" y="215"/>
+ </g>
+ <path d="M88 409V192a152 152 0 01304 0v217Z" fill="none" stroke="url(#brass)" stroke-width="5"/>
+ <g id="leaves">
+ <use href="#sprig" transform="translate(102 343) rotate(-37) scale(1.15)"/>
+ <use href="#sprig" transform="translate(129 368) rotate(39) scale(.77)"/>
+ <use href="#sprig" transform="translate(106 420) rotate(-73)"/>
+ <use href="#sprig" transform="translate(138 421) rotate(76) scale(.84)"/>
+ <use href="#rose" transform="translate(82 339) rotate(-14) scale(1.18)"/>
+ <use href="#rose" transform="translate(132 381) rotate(32)"/>
+ <use href="#rose" transform="translate(56 391) scale(.68)"/>
+ </g>
+ <use href="#leaves" transform="translate(480 0) scale(-1 1)"/>
+ <use href="#sprig" transform="translate(240 50) scale(.68) rotate(-99)"/>
+ <use href="#sprig" transform="translate(240 50) scale(-.68 .68) rotate(-99)"/>
+ <use href="#rose" transform="translate(240 46) scale(.88)"/>
+ <use href="#spark" x="41" y="164"/><use href="#spark" x="438" y="101"/>
+</svg>
+<div class="head"><p class="kicker">爱丽丝</p><h1>门外的花园</h1><div class="rule" aria-hidden="true">◆</div>
+<p class="lead">桌上的钥匙，墙边的小门。<br>怎样才能走到门的另一边？</p>
+<button id="start" class="action">开始探险</button></div></section>
+<section id="loading" hidden><div class="head"><div class="rule">◆</div><p class="lead" role="status">正在翻开故事……</p></div></section>
+<section id="failure" hidden><div class="head"><p class="lead" role="alert">故事没有顺利展开，请用支持 WebGL 2 的浏览器重新打开。</p>
+<button class="action" id="exit">返回扉页</button></div></section>
+<div id="controls" hidden>
+<div id="guide" aria-hidden="true" hidden><svg viewBox="0 0 30 36"><path fill="#b84053" stroke="#fff6c4" stroke-width="2" d="M15 34Q-12 4 15 1Q42 4 15 34Z"/><path fill="#ffe4ad" d="M15 6L20 14L15 22L10 14Z"/></svg></div>
+<div id="top">
+<div class="ribbon"><svg aria-hidden="true" viewBox="0 0 48 48"><use href="#key" transform="translate(34 5) rotate(33) scale(.28)"/></svg>
+<b id="room"></b><span id="size"></span></div>
+<div id="buttons"><button id="reset">重玩</button><span></span><button id="home">扉页</button></div>
+</div>
+<div id="chain" role="group" aria-label="已使用的物件"><i role="img"></i><i role="img"></i><i role="img"></i></div>
+<div id="dialogue"><span id="tip" role="status"></span></div>
+</div>
+<section id="result" hidden><div class="end">
+<svg viewBox="-60 -16 120 180" aria-hidden="true"><use href="#key" transform="rotate(24 0 70)"/>
+<use href="#rose" transform="translate(23 38) scale(.72)"/><use href="#spark" x="-39" y="31"/><use href="#spark" x="38" y="91"/></svg>
+<p class="kicker">全篇完</p><h2>终于遇见你</h2>
+<div class="rule" aria-hidden="true">◆</div><p class="lead">穿过那扇小小的门，<br>蔷薇花丛旁，朋友正等着你。</p>
+<button id="again" class="action">再玩一次</button><button id="back">返回扉页</button>
+</div></section>
+</body></html>
