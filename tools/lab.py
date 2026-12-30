@@ -271,6 +271,48 @@ def ensure_git(key):
     return info
 
 
+def existing_git_pin(key, record):
+    """Bind the physical .git to the existing owner pin. Never discover a parent repo."""
+    project = profile(key)
+    directory = Path(project["root"]) / ".git"
+    info = directory.lstat()
+    check(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.getuid()
+        and directory.resolve() == directory,
+        "需要已登记的普通 Git 目录",
+    )
+    pin = read(private(REGISTRY.parent.parent / "git-remotes") / (key + ".json"))
+    check(
+        pin["id"] == key and pin["identity"] == project["identity"] == record["identity"]
+        and pin["git"] == f"{info.st_dev}-{info.st_ino}",
+        "Git 目录与原登记不一致",
+    )
+    return pin
+
+
+def inspect_existing_git(key, home, record, pin):
+    # Reuse the normal layout and HEAD checks with initialize=false in the
+    # linked lab's no-model intake. Never consume the engineering contract stdin.
+    env = environment(home, key, record["port"], models=False)
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    result = subprocess.run(
+        [node(ROOT), "tools/intake.mjs", "git-status", key],
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    check(result.returncode == 0, "原有 Git 目录未通过本机检查")
+    info = json.loads(result.stdout)
+    check(
+        info.get("created") is False and info.get("identity") == pin["git"] and "cloud" not in info,
+        "Git 检查与原登记不一致",
+    )
+
+
 def clone_dependencies(tool):
     # Copy-on-write on APFS. Never symlink editable dependencies back into main.
     for folder in ["native/runtime", "web", "tools/spatial"]:
@@ -641,13 +683,23 @@ def supervise(args, cwd, env, verify):
 
 
 def order(
-    key, action, sha=None, *, media=False, engineer=False, release=None, public_packages=False
+    key, action, sha=None, *, media=False, engineer=False, release=None, public_packages=False,
+    existing_git=False,
 ):
     check(not (media and engineer), "订单入口异常")
+    check(type(existing_git) is bool, "Git 选项无效")
+    if existing_git:
+        check(
+            engineer and key != "maoe" and action in (
+                "preview", "run", "accept", "status", "history", "auditRoute",
+                "auditReceipts", "auditBaseline", "auditTest", "auditDrift",
+            ),
+            "--existing-git 仅限已关联项目的工程预览、执行、接受和只读核对",
+        )
     allowed = ("preview", "run") if media else ("preview", "run", "stop", "status")
     audits = (
         "auditReceipts", "auditBaseline", "auditFailures", "auditDrift", "auditRoute", "auditTest",
-        "auditNative",
+        "auditNative", "auditEngineering",
     )
     if engineer:
         allowed += (
@@ -662,13 +714,18 @@ def order(
             "verifyHost",
             "verifyFace",
             "probeTest",
+            "probeDesktop",
             "composeNative",
         )
         allowed += ("retryReserved", "retryAfterWait", "retryFailedRepair", "retryReviewedRepair")
         allowed += audits
         allowed += ("retryTruncated", "retryTruncatedAfterWait", "planContinuation", "continueOnce")
     check(action in allowed, "订单操作异常")
+    if action == "probeDesktop":
+        check(key != "maoe", "桌面诊断仅允许已关联的隔离项目")
     face = action == "verifyFace"
+    engineering_audit = action == "auditEngineering"
+    pinned = face or engineering_audit
     if face:
         check(key != "maoe", "卡面复检只允许已关联的业务项目")
         check(
@@ -676,6 +733,9 @@ def order(
             "卡面复检需要指定完整的受信版本",
         )
         check(type(public_packages) is bool, "公共包选项无效")
+    elif engineering_audit:
+        check(key != "maoe" and public_packages is False, "工程复检仅允许本机已关联项目")
+        check(release is None or re.fullmatch(r"[0-9a-f]{40}", release), "工具版本无效")
     else:
         check(release is None and public_packages is False, "该订单操作不允许指定构建参数")
     check(
@@ -688,14 +748,21 @@ def order(
     else:
         _, tool, home, record = binding(key)
         env = environment(home, key, record["port"], True)
+        if engineering_audit and release is None:
+            release = record["base"]
     env["MAOE_LINKED"] = "1"
+    pin = None
 
     def verify():
         if record is not None:
             check(binding(key)[3] == record, "项目绑定已改变")
         check(linked(key, record), "请先关联本项目")
-        if face:
-            check(git(tool, "rev-parse", "HEAD") == release, "工具副本尚未适配该版本")
+        if pin is not None:
+            check(existing_git_pin(key, record) == pin, "Git 绑定已变更")
+            check(git(tool, "rev-parse", "HEAD") == record["base"], "工具副本版本已变更")
+        if pinned:
+            check(record.get("base") == release and git(tool, "rev-parse", "HEAD") == release,
+                  "工具副本与登记版本不一致")
 
     # Inherit stdin without copying the order or storing the request in argv.
     # Continuation verifies the existing cloud contract. Never initialize or repair Git here.
@@ -707,12 +774,22 @@ def order(
         "compose",
         "verifyHost",
         "probeTest",
+        "probeDesktop",
         "composeNative",
         "acceptNative",
         "planContinuation",
         "continueOnce",
     )
-    if face:
+    if existing_git:
+        verify()
+        pin = existing_git_pin(key, record)
+        installed_release(record["base"])
+        verified_tool(tool, record, record["base"])
+        inspect_existing_git(key, home, record, pin)
+        # The original engineer action still performs its contract and cloud
+        # checks. Do not pass a bypass flag or additional authority to Node.
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    elif pinned:
         # Check the linked project before reading the local release tree.
         # supervise repeats the binding and tool HEAD checks before spawn.
         verify()
@@ -726,18 +803,21 @@ def order(
     else:
         script = "tools/engineer.mjs" if engineer else "tools/order.mjs"
         args = [node(ROOT), script, action] + ([sha] if sha else [])
-        if face:
+        if pinned:
             args.append(release)
             if public_packages:
                 args.append("--public-packages")
     return supervise(args, ROOT, env, verify)
 
 
-def build_baseline(key, release, public_packages=False):
+def build_baseline(key, release, public_packages=False, audit_pair=False, *, preview_pair=False):
     """Preview and seal the selected project without creating a model order."""
+    check(not (audit_pair and preview_pair), "双端核验与双端预览不可同时指定")
+    check(not ((audit_pair or preview_pair) and public_packages), "只读双端检查不能取包")
     check(release and re.fullmatch(r"[0-9a-f]{40}", release), "需要指定受信构建版本")
     folder, tool, home, record = binding(key)
     with lock(folder):
+        check(record.get("base") == release, "工具副本与登记版本不一致")
         installed_release(release)
         check(git(tool, "rev-parse", "HEAD") == release, "工具副本尚未适配该版本")
         check(linked(key, record), "项目尚未关联")
@@ -749,7 +829,11 @@ def build_baseline(key, release, public_packages=False):
         env = environment(home, key, record["port"], False)
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         arguments = [node(ROOT), "tools/build-baseline.mjs", release]
-        if public_packages:
+        if audit_pair:
+            arguments.append("--audit-pair")
+        elif preview_pair:
+            arguments.append("--preview-pair")
+        elif public_packages:
             arguments.append("--public-packages")
         return supervise(arguments, ROOT, env, verify)
 
@@ -788,6 +872,21 @@ def run(key, no_open, models, offline=False):
             check(entry.resolve() == entry and entry.is_file(), "入口文件异常")
             entry.unlink()
         return supervise(args, tool, env, verify)
+
+
+def verified_tool(tool, record, release):
+    """Confirm the linked checkout as well as the controller. Never refresh the index."""
+    check(
+        record.get("base") == release
+        and git(tool, "rev-parse", "--verify", "HEAD") == release
+        and git(tool, "branch", "--show-current") == record["branch"]
+        and not git(tool, "status", "--porcelain", "-uall", "--ignore-submodules=none")
+        and all(
+            row.startswith("H ")
+            for row in git(tool, "ls-files", "-vz").rstrip("\0").split("\0")
+        ),
+        "副本分支、版本、工作树或索引不符",
+    )
 
 
 def installed_release(commit):
@@ -1061,18 +1160,27 @@ def main():
     parser.add_argument(
         "--release",
         metavar="COMMIT",
-        help="create、refresh、build 或卡面复检使用，核对本机已复核版本",
+        help="create、refresh、build、工程复检或卡面复检使用，核对本机已复核版本",
     )
     parser.add_argument("--no-open", action="store_true")
+    parser.add_argument(
+        "--existing-git", action="store_true", help="工程单仅用已登记 Git，不建仓、不新增关联"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--models", action="store_true")
     mode.add_argument("--offline", action="store_true")
     command = parser.add_mutually_exclusive_group()
+    command.add_argument(
+        "--audit-pair", action="store_true", help="只读核验双端基线封印和实际产物，不重新编译或发布"
+    )
+    command.add_argument(
+        "--preview-pair", action="store_true", help="只读预览双端基线，不取包、不编译、不发布"
+    )
     command.add_argument("--approve", metavar="SHA")
     command.add_argument("--stop", metavar="SHA")
     command.add_argument("--status", metavar="SHA")
     command.add_argument(
-        "--audit-receipts", metavar="SHA", help="只读核验本单全部 Kimi 步骤，不派单或核销占用"
+        "--audit-receipts", metavar="SHA", help="分别只读核验 Kimi 和 Codex 回执，不派单或核销占用"
     )
     command.add_argument("--resume", metavar="SHA")
     command.add_argument(
@@ -1098,6 +1206,9 @@ def main():
     )
     command.add_argument("--accept", metavar="SHA")
     command.add_argument(
+        "--audit-engineering", metavar="SHA", help="只读核对工程材料，不查询平台或设备验收器"
+    )
+    command.add_argument(
         "--audit-native", metavar="SHA", help="只读核对终验范围与前置条件，不访问平台"
     )
     command.add_argument(
@@ -1121,6 +1232,9 @@ def main():
     )
     command.add_argument(
         "--probe-test", metavar="SHA", help="额外授权后一次性隔离复放超限出题，仅诊断"
+    )
+    command.add_argument(
+        "--probe-desktop", metavar="SHA", help="按标准输入确认本机桌面子单隔离诊断，不派单或验收"
     )
     command.add_argument(
         "--compose-native",
@@ -1159,7 +1273,36 @@ def main():
         help="仅经授权，在临时目录核验和获取卡面锁定的公共包",
     )
     args = parser.parse_args()
+    if args.probe_desktop is not None:
+        check(
+            args.action == "engineer"
+            and sum(arg.partition("=")[0] == "--probe-desktop" for arg in sys.argv[1:]) == 1,
+            "桌面诊断仅用于工程单，参数不可重复",
+        )
+    if args.existing_git:
+        options = [arg.partition("=")[0] for arg in sys.argv[1:] if arg.startswith("--")]
+        check(
+            args.action == "engineer" and args.verify_face is None
+            and len(options) == len(set(options)) <= 2,
+            "--existing-git 仅用于单项工程操作，参数不可重复",
+        )
+    if args.audit_pair or args.preview_pair:
+        check(args.action == "build" and not args.public_packages, "只读双端检查仅用于本机 build")
+        pair = "--audit-pair" if args.audit_pair else "--preview-pair"
+        for option in (pair, "--release"):
+            check(
+                sum(arg.partition("=")[0] == option for arg in sys.argv[1:]) == 1,
+                "双端检查必须恰好指定一个引擎版本和一次操作",
+            )
     face = args.verify_face is not None
+    pinned = face or args.audit_engineering is not None
+    if args.audit_engineering is not None:
+        check(args.action == "engineer", "工程复检仅用于工程单")
+        for option in ("--audit-engineering", "--release"):
+            check(
+                sum(arg.partition("=")[0] == option for arg in sys.argv[1:]) <= 1,
+                "工程复检参数不可重复",
+            )
     if face:
         check(args.action == "engineer", "--verify-face 仅用于工程单")
         for option in ("--verify-face", "--release", "--public-packages"):
@@ -1174,9 +1317,9 @@ def main():
     check(args.id or args.action in ("connections", "connect-all"), "需要项目标识")
     check(
         args.release is None
-        or (args.action in ("refresh", "create", "build") or face)
+        or (args.action in ("refresh", "create", "build") or pinned)
         and re.fullmatch(r"[0-9a-f]{40}", args.release),
-        "--release 仅用于 refresh、create、build 或卡面复检的完整提交号",
+        "--release 仅用于 refresh、create、build、工程复检或卡面复检的完整提交号",
     )
     check(
         (args.action == "pr") == (args.approved is not None), "发布必须给出 --approved 和完整提交"
@@ -1202,6 +1345,7 @@ def main():
                 ("auditRoute", args.audit_route),
                 ("auditTest", args.audit_test),
                 ("auditNative", args.audit_native),
+                ("auditEngineering", args.audit_engineering),
                 ("auditFailures", args.audit_failures),
                 ("auditDrift", args.audit_drift),
                 ("planContinuation", args.plan_continuation),
@@ -1215,6 +1359,7 @@ def main():
                 ("compose", args.compose),
                 ("verifyHost", args.verify_host),
                 ("probeTest", args.probe_test),
+                ("probeDesktop", args.probe_desktop),
                 ("composeNative", args.compose_native),
                 ("retryReserved", args.retry_reserved),
                 ("retryAfterWait", args.retry_after_wait),
@@ -1229,11 +1374,15 @@ def main():
     )
     if args.action in ("order", "media", "engineer"):
         return order(
-            args.id, action, sha, media=args.action == "media", engineer=args.action == "engineer"
+            args.id, action, sha, media=args.action == "media", engineer=args.action == "engineer",
+            release=args.release, existing_git=args.existing_git,
         )
     check(action == "preview", "订单参数只能用于 order、media 或 engineer")
     if args.action == "build":
-        return build_baseline(args.id, args.release, args.public_packages)
+        return build_baseline(
+            args.id, args.release, args.public_packages, args.audit_pair,
+            preview_pair=args.preview_pair,
+        )
     if args.action in ("connect", "connect-all", "connections"):
         return connections(args.id, enable=args.action != "connections")
     if args.action == "disconnect":
