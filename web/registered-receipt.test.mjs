@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {chmod,link,lstat,mkdir,mkdtemp,readFile,realpath,rename,rm,symlink,writeFile} from 'node:fs/promises'
 import {digest} from './studio-delegate.mjs'
-import {beginBuild,attestBuild} from './registered-receipt.mjs'
+import {beginBuild,attestBuild,inspectBuildPair,inspectCurrentBuild,assertBuildAvailable} from './registered-receipt.mjs'
 
 const json=JSON.stringify
 const hidden={mode:0o600,flag:'wx'}
@@ -23,8 +23,8 @@ async function manifest(path){
   const bytes=await readFile(join(path,'index.html'))
   return {dist:digest(bytes),files:1,bytes:bytes.length}
 }
-async function fixture(t,surface='landing'){
-  const root=await store(t),c=common('one',surface)
+async function fixture(t,surface='landing',extra={},existingRoot){
+  const root=existingRoot??await store(t),c={...common('one',surface),...extra}
   const {dir,check}=await beginBuild(root,c)
   const folder=await mkdtemp(join(dir,surface+'-')),path=join(folder,'dist')
   await mkdir(path,{mode:0o700})
@@ -36,6 +36,143 @@ async function fixture(t,surface='landing'){
   return {root,c,dir,check,path,result:{...c,status:'built',built:true,build}}
 }
 const missing=file=>assert.rejects(lstat(file),{code:'ENOENT'})
+
+test('current: absence is read-only and cannot survive an intervening reservation',async t=>{
+  const root=await store(t),c=common()
+  const absent=await inspectCurrentBuild(root,c,()=>assert.fail('absent artifact'))
+  assert.equal(absent.state,'MISSING')
+  await absent.check()
+  await assertBuildAvailable(root,c)
+  await missing(join(root,'builds'))
+  await beginBuild(root,c)
+  await assert.rejects(absent.check())
+  await assert.rejects(inspectCurrentBuild(root,c,manifest),{code:'BUILD_UNPROVEN'})
+  await assert.rejects(assertBuildAvailable(root,c),{code:'BUILD_UNPROVEN'})
+})
+
+for(const side of ['landing','face'])test('current: verify real '+side+' bytes and recheck before reuse',async t=>{
+  const {root,c,dir,path,result}=await fixture(t,side)
+  await attestBuild(dir,result,manifest)
+  const record=await inspectCurrentBuild(root,c,manifest)
+  assert.equal(record.state,'VERIFIED')
+  assert.equal(record.files,1)
+  assert.equal(record.bytes,result.build.bytes)
+  await record.check()
+  const file=join(path,'index.html')
+  await writeFile(file,Buffer.alloc(record.bytes,65))
+  await assert.rejects(record.check(),{code:'ARTIFACT_CHANGED'})
+  await assert.rejects(inspectCurrentBuild(root,c,manifest),{code:'ARTIFACT_CHANGED'})
+  await rm(file)
+  // A terminal reservation still prevents a second confirmation without reading any output.
+  await assert.rejects(assertBuildAvailable(root,c),{code:'BUILD_REPLAYED'})
+  await assert.rejects(inspectCurrentBuild(root,c,manifest),{code:'ARTIFACT_UNPROVEN'})
+})
+
+test('current: same input is spent across reordered seals and changed package modes',async t=>{
+  const {root,c,dir,result}=await fixture(t,'face')
+  const alt={...c,seal:digest('another'),packages:'public-locked',packageCount:2}
+  for(const next of [{...c,seal:digest('reordered')},alt]){
+    await assert.rejects(assertBuildAvailable(root,next),{code:'BUILD_CONFLICT'})
+    await assert.rejects(inspectCurrentBuild(root,next,manifest),{code:'BUILD_CONFLICT'})
+  }
+  await attestBuild(dir,result,manifest)
+  await assert.rejects(assertBuildAvailable(root,alt),{code:'BUILD_CONFLICT'})
+  const record=await inspectCurrentBuild(root,c,manifest)
+  await beginBuild(root,alt)
+  await assert.rejects(record.check())
+  await assert.rejects(inspectCurrentBuild(root,c,manifest),{code:'BUILD_CONFLICT'})
+  await assert.rejects(assertBuildAvailable(root,c),{code:'BUILD_REPLAYED'})
+})
+
+test('current: separate surface, release, base or candidate keep independent reservations',async t=>{
+  const root=await store(t),c=common()
+  await beginBuild(root,c)
+  for(const other of [common('face','face'),{...common('release'),release:'b'.repeat(40)},
+    {...common('base'),base:digest('other')},{...common('candidate'),candidate:digest('different')}]){
+    await assertBuildAvailable(root,other)
+    const record=await inspectCurrentBuild(root,other,manifest)
+    assert.equal(record.state,'MISSING')
+    await record.check()
+  }
+})
+
+test('current: failed, legacy, missing and untrusted intents cannot become new or verified work',async t=>{
+  const root=await store(t),c=common(),{dir}=await beginBuild(root,c)
+  await attestBuild(dir,failed(c),manifest)
+  await assert.rejects(inspectCurrentBuild(root,c,manifest),{code:'BUILD_UNPROVEN'})
+  await assert.rejects(assertBuildAvailable(root,c),{code:'BUILD_REPLAYED'})
+  const old=join(root,'builds','baseline-A1b2C3')
+  await rename(dir,old)
+  await assert.rejects(inspectCurrentBuild(root,c,manifest),{code:'BUILD_UNPROVEN'})
+  await assert.rejects(assertBuildAvailable(root,c),{code:'BUILD_REPLAYED'})
+  await rm(join(old,'intent.json'))
+  for(const key of [c,{...c,seal:digest('another')}]){
+    await assert.rejects(inspectCurrentBuild(root,key,manifest),{code:'BUILD_UNPROVEN'})
+    await assert.rejects(assertBuildAvailable(root,key),{code:'BUILD_UNPROVEN'})
+  }
+  await symlink(join(old,'receipt.json'),join(old,'intent.json'))
+  await assert.rejects(assertBuildAvailable(root,c),{code:'BUILD_UNPROVEN'})
+})
+
+test('current: exact receipt and private directory identities must survive manifest reads',async t=>{
+  const {root,c,dir,result}=await fixture(t)
+  await attestBuild(dir,result,manifest)
+  const receipt=join(dir,'receipt.json')
+  await assert.rejects(inspectCurrentBuild(root,c,async path=>{
+    await rename(receipt,receipt+'.old')
+    await writeFile(receipt,json(result),hidden)
+    return manifest(path)
+  }),{code:'CHANGED'})
+  const state=await inspectCurrentBuild(root,c,manifest)
+  await writeFile(join(dir,'.receipt-pending'),json(result),hidden)
+  await assert.rejects(state.check())
+  await assert.rejects(inspectCurrentBuild(root,c,manifest),{code:'BUILD_UNPROVEN'})
+})
+
+test('current: a replaced reservation directory cannot pass even with identical bytes',async t=>{
+  const {root,c,dir,result}=await fixture(t)
+  await attestBuild(dir,result,manifest)
+  const state=await inspectCurrentBuild(root,c,manifest)
+  const holding=join(root,'original')
+  await rename(dir,holding)
+  await mkdir(dir,{mode:0o700})
+  for(const name of ['intent.json','receipt.json',result.build.directory.slice(dir.length+1).split('/')[0]]){
+    await rename(join(holding,name),join(dir,name))
+  }
+  await assert.rejects(state.check(),{code:'CHANGED'})
+})
+
+test('current: the selected pair exposes only its own checked directories to local readers',async t=>{
+  const a=await fixture(t),b=await fixture(t,'face',{seal:digest('face')},a.root)
+  for(const f of [a,b])await attestBuild(f.dir,f.result,manifest)
+  const pair=await inspectBuildPair(a.root,{landing:a.c.seal,face:b.c.seal})
+  assert.equal(pair.sourceDir('landing'),a.dir)
+  assert.equal(pair.sourceDir('face'),b.dir)
+  for(const invalid of ['other','__proto__','../landing',['face'],null]){
+    assert.throws(()=>pair.sourceDir(invalid),{code:'INPUT'})
+  }
+  assert.equal(json(pair).includes(a.root),false)
+  await pair.check()
+  await rename(a.dir,join(a.root,'moved'))
+  await assert.rejects(pair.check(),{code:'BUILD_UNPROVEN'})
+})
+
+test('current: public plan counts must match, cancellation never releases existing work',async t=>{
+  const {root,c,dir,result}=await fixture(t,'face',{packages:'public-locked',packageCount:1})
+  const plan={ok:true,code:'CHECKED',count:1,packages:2,skipped:1,verified:0,bytes:0}
+  result.build.packages={...plan,code:'ASSEMBLED',verified:1,bytes:200}
+  await attestBuild(dir,result,manifest)
+  const ctrl=new AbortController()
+  const state=await inspectCurrentBuild(root,c,manifest,plan,ctrl.signal)
+  assert.equal(state.state,'VERIFIED')
+  for(const bad of [undefined,{...plan,packages:3},{...plan,skipped:0},{...plan,count:2}]){
+    await assert.rejects(inspectCurrentBuild(root,c,manifest,bad),{code:'EVIDENCE'})
+  }
+  ctrl.abort()
+  await assert.rejects(state.check(),{name:'AbortError'})
+  await assert.rejects(assertBuildAvailable(root,c,ctrl.signal),{name:'AbortError'})
+  await assert.rejects(assertBuildAvailable(root,c),{code:'BUILD_REPLAYED'})
+})
 
 for(const surface of ['landing','face'])test('publish a verified private '+surface+' build only once',async t=>{
   const {root,c,dir,check,path,result}=await fixture(t,surface)

@@ -5,6 +5,7 @@ import {realpath,mkdtemp,mkdir,writeFile,readFile,readdir,rm} from 'node:fs/prom
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {buildRegistered} from './registered-build.mjs'
+import {beginBuild} from './registered-receipt.mjs'
 import {buildPreview} from './composition-build.mjs'
 import {projectProof} from './project-proof.mjs'
 import {directory} from './lab-entry.mjs'
@@ -58,6 +59,19 @@ test('baseline: explicit preview, private build and sealed result never assert a
   assert.equal(JSON.parse(await readFile(join(result.receipt,'receipt.json'))).seal,preview.seal)
   assert.deepEqual(await readdir(root),previous)
 })
+test('baseline: conflicting reservation during remote verification stops before compilation',async t=>{
+  const {calls,store,go}=await setup(t)
+  const {status,built,...common}=await go()
+  assert.equal(status,'preview')
+  assert.equal(built,false)
+  await assert.rejects(go({confirm:common.seal},{verifyRemote:async()=>{
+    await beginBuild(store,{...common,seal:digest('same candidate, other seal')})
+    return {verified:true,repository:12,created:false}
+  }}),{code:'BUILD_CONFLICT'})
+  assert.deepEqual(calls,[])
+  assert.equal((await readdir(join(store,'builds'))).length,1)
+})
+
 test('baseline: refusal before compiler on scope, approval, proof, Git or version drift',async t=>{
   const {calls,go,root}=await setup(t)
   for(const extra of [{confirm:true},{root},{command:'run'},{native:true},{buildInputs:['.env']},

@@ -504,6 +504,49 @@ export async function observeSuiteOnce(dir,paths,signal,targets){
   return {ok:false,issue}
 }
 
+// The owner controller authenticates the frozen parent, child receipt and
+// single-use grant. This private mode cannot be selected through runChecks.
+const desktopObservation=Symbol('desktop observation')
+const desktopGame='src/desktop/game.js',desktopSuite='src/desktop/maoe.test.mjs'
+export async function observeDesktopOnce(current,reply,spec,signal){
+  const deny=issue=>({ok:false,issue})
+  const scope=()=>deny('PROBE_SCOPE')
+  try{
+    if(signal?.aborted)return deny('PROBE_INTERRUPTED')
+    const game=desktopGame,suite=desktopSuite,entry='src/desktop/index.html',style='src/desktop/style.css'
+    const keys=(obj,expected)=>obj&&typeof obj==='object'&&!Array.isArray(obj)&&
+      Object.keys(obj).length===expected.length&&expected.every(k=>Object.hasOwn(obj,k))
+    if(!Array.isArray(spec?.files)||!Array.isArray(spec.tests))return scope()
+    const files=[...spec.files],tests=[...spec.tests]
+    if(tests.length!==1||tests[0]!==suite||!files.includes(game)||!files.includes(entry)||
+      files.some(f=>![game,entry,style].includes(f))||new Set(files).size!==files.length||
+      !keys(current,[...files,suite])||!keys(reply,['files']))return scope()
+    // Capture immutable strings before the first await. Never execute the
+    // comparison copy used by desktopScopeIssue for its extra privacy scan.
+    const changes=reply.files
+    if(!keys(changes,[game]))return scope()
+    const source=changes[game],parent=Object.fromEntries([...files,suite].map(k=>[k,current[k]]))
+    if(typeof source!=='string'||!Object.values(parent).every(v=>clean(v)&&v.trim()))return deny('PROBE_POLICY')
+    const {desktopScopeIssue}=await import('./desktop-scope.mjs')
+    const {testIssue}=await import('./engineering-test-format.mjs')
+    if(testIssue({content:parent[suite]})||
+      desktopScopeIssue(parent,{files:{[game]:source}},{files,tests}).issue!=='COUNTER_PATTERN')
+      return deny('PROBE_POLICY')
+    const assembly=new Map([[game,{text:source}],[suite,{text:parent[suite]}]])
+    const raw=await stagedChecks(undefined,[game,suite],signal,
+      {classify:true,collectNames:true,anonymous:true,targets:[game]},assembly,desktopObservation)
+    if(raw.hostInterrupted||signal?.aborted)return deny('PROBE_INTERRUPTED')
+    if(raw.classification==='observation'&&Number.isSafeInteger(raw.count)&&raw.count>0&&raw.count<=64&&
+      Number.isSafeInteger(raw.failed)&&raw.failed>=0&&raw.failed<=raw.count)
+      return {ok:raw.failed===0,tests:raw.count,failures:raw.failed}
+    const d=raw.diagnostic
+    if(raw.classification==='evidence'||d?.loaded===false)return deny('PROBE_NOT_LOADED')
+    if(d?.stderr)return deny('PROBE_STDERR')
+    return deny(['NO_REPORT','INCOMPLETE','MIXED','TEST_SYNTAX','TARGET_SYNTAX'].includes(d?.kind)
+      ?'PROBE_'+d.kind:'PROBE_RUNTIME')
+  }catch{return deny(signal?.aborted?'PROBE_INTERRUPTED':'PROBE_RUNTIME')}
+}
+
 async function stagedChecks(dir, paths, signal, {classify = false, collectNames = false, targets, anonymous = false, bodyLine, requireRedCall=false} = {}, assembly, once=false) {
   if(requireRedCall&&(!anonymous||bodyLine!==2||!collectNames||!classify))return problem('红测需要独立片段')
   if(bodyLine!==undefined&&(!anonymous||!Number.isSafeInteger(bodyLine)||bodyLine<2))
@@ -600,7 +643,10 @@ async function stagedChecks(dir, paths, signal, {classify = false, collectNames 
     const failures = [], names = [], controls = [], locations=[]
     let failureInfo
     const modules = targets?.filter(moduleTarget)
-    if(once&&(tests.length!==1||typed.length!==1||typed[0][0]!==modules?.[0]||paths.length!==2))
+    const desktop=once===desktopObservation
+    if(once&&(tests.length!==1||paths.length!==2||(desktop?
+      !assembly||typed.length!==0||modules?.[0]!==desktopGame||tests[0]!==desktopSuite||!anonymous:
+      typed.length!==1||typed[0][0]!==modules?.[0])))
       return problem('仅支持单个受限模块和单份测试')
     const loaded = new Set()
     if (targets && !modules.length && !(paths.some(p=>p.endsWith('.html')) &&

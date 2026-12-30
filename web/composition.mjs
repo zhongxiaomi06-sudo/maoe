@@ -84,11 +84,12 @@ export async function verifyImportEdges(entries,original,files,signal,options){
   signal?.throwIfAborted()
 }
 
-export async function compose({primary,input,dir,signal,load,guard,owner,authorizeNative=false,faceCheck,auditNative=false,beforeConsume}){
+export async function compose({primary,input,dir,signal,load,guard,owner,authorizeNative=false,faceCheck,auditNative=false,engineeringOnly=false,beforeConsume}){
   const req=request(input,primary)
   // The ordinary --compose contract can never authorize a platform call.
   insist(req.native===authorizeNative,'SCOPE')
   const {orders,base,supplement,blocks,deployment,confirm,check,buildInputs,h5}=req
+  insist(!engineeringOnly||auditNative,'SCOPE')
   if(auditNative)insist(confirm&&check&&!h5&&!req.native&&!faceCheck&&!authorizeNative,'SCOPE')
   if(faceCheck)insist(confirm&&check&&!h5&&!req.native&&!deployment&&blocks.length,'SCOPE')
   const paired=sameBodyTarget(blocks)
@@ -177,7 +178,7 @@ export async function compose({primary,input,dir,signal,load,guard,owner,authori
     // the caller's sealed assembly, but inspect it without offline exemptions.
     const {nativeReadiness}=await import('./native-readiness.mjs')
     await verifyTree(target,candidate)
-    const plan=await nativeReadiness({owner,profile,candidate,approval:seal,receipt,paired,
+    const plan=await nativeReadiness({owner,profile,candidate,approval:seal,receipt,paired,engineeringOnly,
       source:{original,blocks,proof,imports:req.localImports}})
     await verify()
     await verifyTree(target,candidate)

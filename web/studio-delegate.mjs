@@ -4,15 +4,18 @@ import {mkdir,writeFile,readFile,lstat,realpath} from 'node:fs/promises'
 import {join} from 'node:path'
 import {existsSync} from 'node:fs'
 import {chooseFunding} from './ark-cost.mjs'
-import {codexProject,STUDIO_NATIVE} from './codex-work.mjs'
-import {callKimi,STUDIO_CODE_ORDER,ENGINEERING_INPUT,SHORT_IMPLEMENTATION,kimiFailureLabel,kimiJournalLabel} from './kimi.mjs'
+import {codexProject,codexFailureStage,STUDIO_NATIVE} from './codex-work.mjs'
+import {callKimi,STUDIO_CODE_ORDER,ENGINEERING_INPUT,SHORT_IMPLEMENTATION,DESKTOP_PAGE_OUTPUT,kimiFailureLabel,kimiJournalLabel} from './kimi.mjs'
 import {kimiWork} from './kimi-work.mjs'
 import {KIMI_HOST_MS} from './kimi-time.mjs'
 import {kimiTurnLabel} from './kimi-terminal.mjs'
 
 export const digest=data=>createHash('sha256').update(data).digest('hex')
 export const save=(path,data)=>writeFile(path,data,{flag:'wx',mode:0o600})
-export const clean=s=>s.trim().replace(/^```(?:js|javascript|json|mjs)?\s*/i,'').replace(/\s*```$/,'')
+export const clean=s=>{
+  const body=s.trim().replace(/^```(?:js|javascript|json|mjs)?\s*/i,'')
+  return body.endsWith('```')?body.slice(0,-3).trimEnd():body
+}
 export const insist=(ok,code)=>{if(!ok) throw Object.assign(new Error(code),{code})}
 export const routes={director:'gpt-6.3-astra',builder:'kimi-code/k3.1-pro'}
 export function applyLines(snapshot,patch,allowed){
@@ -27,12 +30,14 @@ export function applyLines(snapshot,patch,allowed){
   }
   return source.join('\n')
 }
-export async function delegate({dir,node,role,prompt,images,deep=true,driver,snapshot,allowed,signal:abort,beforeDispatch,[SHORT_IMPLEMENTATION]:short=false}) {
+export async function delegate({dir,node,role,prompt,images,deep=true,driver,snapshot,allowed,signal:abort,beforeDispatch,
+  [SHORT_IMPLEMENTATION]:short=false,[DESKTOP_PAGE_OUTPUT]:page=false}) {
   insist(/^[a-z][a-z0-9-]{1,39}$/.test(node)&&Object.hasOwn(routes,role),'INVALID_JOB')
   insist(abort===undefined||abort instanceof AbortSignal,'INVALID_JOB')
   insist(!abort?.aborted,'CANCELLED')
   const model=routes[role], head=role==='director',provider=head?'codex-cli':'kimi-code-cli'
-  insist(short===false||short===true&&!head&&/^implement-[1-9]\d?$/.test(node)&&deep===true&&
+  insist([short,page].every(v=>v===false||v===true),'INVALID_JOB')
+  insist(!(short||page)||!head&&/^implement-[1-9]\d?$/.test(node)&&deep===true&&
     !images&&!snapshot&&!allowed&&prompt.startsWith('IMPLEMENT '),'INVALID_JOB')
   const effort=short?'low':undefined
   // Native authoring includes system instructions, visual context and reasoning.
@@ -60,7 +65,8 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
   const start=Date.now()
   try{
     signal.throwIfAborted()
-    const args={model,deep,prompt,images,signal,...(short?{[SHORT_IMPLEMENTATION]:true}:{})}
+    const args={model,deep,prompt,images,signal,...(short?{[SHORT_IMPLEMENTATION]:true}:{}),
+      ...(page?{[DESKTOP_PAGE_OUTPUT]:true}:{})}
     async function revise(){
       const source=dest+'-context'
       await mkdir(source,{mode:0o700})
@@ -88,7 +94,9 @@ export async function delegate({dir,node,role,prompt,images,deep=true,driver,sna
   }catch(e){
     const code=abort?.aborted?'CANCELLED':deadline.aborted?'TIMEOUT':/^[A-Z_]{2,40}$/.test(e?.code)?e.code:'FAILED'
     const observed=e===signal.reason?undefined:e?.observed
-    const diagnosis=!head&&kimiFailureLabel(e?.stage)?{stage:e.stage,elapsedMs:Math.max(0,Date.now()-start),
+    const diagnosis=head&&codexFailureStage(observed?.failureStage)?
+      {stage:observed.failureStage,elapsedMs:Math.max(0,Date.now()-start)}:
+      !head&&kimiFailureLabel(e?.stage)?{stage:e.stage,elapsedMs:Math.max(0,Date.now()-start),
       ...(['PRESENT','ABSENT'].includes(e.journal)?{journal:e.journal}:{}),
       ...(e.journal==='PRESENT'&&kimiTurnLabel(e.turnFailure)?{turnFailure:e.turnFailure}:{}),
       ...(e.journal==='PRESENT'&&kimiJournalLabel(e.journalHint)?{journalHint:e.journalHint}:{})}:{}

@@ -237,7 +237,7 @@ test('admission: only an actionless diagnostic may record a denied request and c
     if(args.length!==4)return real(command,args,opts,cb)
     const code=reads++?'POLICY':'SCRIPT'
     const policy={phase:'READY',reason:'REQUEST_FAILED',scope:'LOCAL',resource:'PRIVATE_TYPE',url:'private_error'}
-    const failed={ok:false,code,startedInput:false,diagnostic:{policy}}
+    const failed={ok:false,code,startedInput:false,...(code==='POLICY'?{diagnostic:{policy}}:{})}
     queueMicrotask(()=>cb(Object.assign(Error(),{code:2}),json(failed),''))
     return {stdin:{on(){},end(){}}}
   })
@@ -247,11 +247,51 @@ test('admission: only an actionless diagnostic may record a denied request and c
     assert.equal(out.status,'blocked')
     assert.equal(out.attempts.length,1)
     assert.equal(reads,2)
-    assert.equal(out.attempts[0].interaction.diagnostic.policy,undefined)
+    assert.equal(out.attempts[0].interaction.diagnostic,undefined)
     assert.deepEqual(out.attempts[0].observation.diagnostic.policy,
       {phase:'READY',reason:'REQUEST_FAILED',resource:'UNKNOWN',scope:'LOCAL'})
     await receipt(out)
   }finally{stub.mock.restore();syncBuiltinESMExports()}
+})
+
+test('recovery: no fallback or extra input after denial, uncertain diagnostic or CSP',options,async t=>{
+  const real=childProcess.execFile
+  const script={ok:false,code:'SCRIPT',startedInput:false}
+  const diag={limited:false,firstScript:{type:'CONSOLE_ERROR',phase:'READY'}}
+  // These are raw replies from the local browser tool, not trusted receipts.
+  for(const [which,reply] of [
+    [0,{...script,diagnostic:{policy:{reason:'EXTERNAL'}}}],
+    [1,{...script,diagnostic:{...diag,failure:{consoleGroup:'CSP',cspGroup:'CONNECT'}}}],
+    [1,{...script,diagnostic:{policy:{reason:'GUARD'}}}],
+    [1,{...script,startedInput:true,diagnostic:diag}],
+    [1,{ok:false,code:'SCRIPT',diagnostic:diag}],
+    [1,{...script,diagnostic:{...diag,limited:true}}],
+    [1,{...script,diagnostic:{...diag,failure:{faults:['SECURITY']}}}],
+    [1,{...script,diagnostic:{...diag,failure:{faults:['TYPE','STYLE','DOCUMENT','TOUCH',
+      'RANGE','CANVAS_INSTANCE','ANIMATION_FRAME','DOM_RECT','SECURITY']}}}],
+    [1,{...script,diagnostic:{...diag,failure:{cspGroup:'CONNECT'}}}],
+    [1,{...script,diagnostic:{...diag,loadHints:{after:{}}}}],
+    [1,{...script,diagnostic:{}}]
+  ]){
+    const {run,calls}=await setup(t)
+    let reads=0
+    const stub=t.mock.method(childProcess,'execFile',(command,args,opts,cb)=>{
+      if(args.length!==4)return real(command,args,opts,cb)
+      const failed=reads++===which?reply:script
+      queueMicrotask(()=>cb(Object.assign(Error(),{code:2}),json(failed),''))
+      return {stdin:{on(){},end(){}}}
+    })
+    syncBuiltinESMExports()
+    try{
+      const out=await run({diagnose:true,fallback:profile,compareWebGL1:true})
+      assert.equal(out.status,'blocked')
+      assert.equal(reads,which+1)
+      assert.deepEqual(calls,['ordinary','post'])
+      assert.equal(out.attempts.length,1)
+      await receipt(out)
+      await assert.rejects(run(),{code:'HOST_REPLAYED'})
+    }finally{stub.mock.restore();syncBuiltinESMExports()}
+  }
 })
 
 test('admission: intent precedes UI and driver observations accept only the fixed categories',options,async t=>{
@@ -327,7 +367,7 @@ test('browser: partial structure and partial replay never certify the complete h
 })
 
 test('browser: only a cold start failure can reach one permitted observation profile',options,async t=>{
-  const {run,calls}=await setup(t,{body:'if(probe)enable()'})
+  const {run,calls}=await setup(t,{body:'if(probe)enable();else console.warn("EMPTY_DATA","private_error")'})
   const out=await run({diagnose:true,fallback:profile})
   assert.deepEqual(calls,['ordinary','post',profile,'post'])
   assert.equal(out.status,'observed')
@@ -337,6 +377,11 @@ test('browser: only a cold start failure can reach one permitted observation pro
   assert.equal(first.observation.code,'DIAGNOSTIC')
   assert.equal(first.observation.actions,0)
   assert.equal(first.observation.diagnostic.untrusted,true)
+  const hints=first.observation.diagnostic.loadHints
+  assert.equal(hints.untrusted,true)
+  assert.deepEqual(hints.before.warning,['EMPTY_DATA'])
+  assert.equal(hints.after,undefined)
+  assert.equal(second.interaction.diagnostic,undefined)
   assert.equal(second.observationOnly,true)
   assert.equal(second.interaction.ok,true)
   assert.equal(second.interaction.actions,1)
@@ -344,6 +389,28 @@ test('browser: only a cold start failure can reach one permitted observation pro
   assert.equal(first.candidate,second.candidate)
   assert.notEqual(first.evidence,second.evidence)
   assert.notEqual(first.dist,second.dist)
+  await receipt(out)
+  // The first session may contain two frames but never a touch or veto.
+  const file=join(out.receipt,'receipt.json')
+  const saved=JSON.parse(await readFile(file))
+  const obs=saved.attempts[0].observation
+  for(const change of [{actions:1},{accepted:true},{diagnostic:{untrusted:true,limited:true}},
+    {diagnostic:{untrusted:true,failure:{consoleGroup:'CSP'}}}]){
+    saved.attempts[0].observation={...obs,...change}
+    await writeFile(file,json(saved))
+    await assert.rejects(run(),{code:'HOST_UNPROVEN'})
+  }
+  assert.deepEqual(calls,['ordinary','post',profile,'post'])
+})
+
+test('browser: a script and policy violation together cannot start a second page',options,async t=>{
+  const body='console.error("private_error");dispatchEvent(new Event("securitypolicyviolation"))'
+  const {run,calls}=await setup(t,{body})
+  const out=await run({diagnose:true,fallback:profile,compareWebGL1:true})
+  assert.deepEqual(calls,['ordinary','post'])
+  assert.equal(out.code,'POLICY')
+  assert.equal(out.attempts[0].interaction.startedInput,false)
+  assert.equal(out.attempts[0].observation,undefined)
   await receipt(out)
 })
 

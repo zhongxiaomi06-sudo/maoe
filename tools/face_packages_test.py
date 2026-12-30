@@ -71,6 +71,34 @@ def encode(meta, lock):
     return {"manifest": json.dumps(meta), "lock": yaml.safe_dump(lock, sort_keys=False)}
 
 
+SDK = "@open-dy/vibecoding-sdk-opencard"
+COMPILER = "@open-dy/opencard-taro"
+
+
+def imported(name, *, types=False, subpath=False):
+    return dict(name=name, typeOnly=types, subpath=subpath)
+
+
+def import_graph(*, sdk="0.1.29", compiler="0.1.25", root=False):
+    meta, lock = payload()
+    ref = compiler + "(react@18.3.1)"
+    key = COMPILER + "@" + compiler
+    lock["packages"][key] = package(key)
+    lock["snapshots"][COMPILER + "@" + ref] = {}
+    if sdk:
+        key = SDK + "@" + sdk
+        lock["packages"][key] = package(key)
+        lock["snapshots"][key] = {"dependencies": {COMPILER: ref}}
+        meta["dependencies"][SDK] = "^" + sdk
+        lock["importers"]["."]["dependencies"][SDK] = dict(specifier="^" + sdk, version=sdk)
+    if root:
+        meta["devDependencies"] = {COMPILER: compiler}
+        lock["importers"]["."]["devDependencies"] = {
+            COMPILER: dict(specifier=compiler, version=ref)
+        }
+    return meta, lock
+
+
 class OfflinePackages(unittest.TestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
@@ -78,6 +106,152 @@ class OfflinePackages(unittest.TestCase):
         self.enterContext(contextlib.chdir(work.name))
         self.meta, self.lock = payload()
         self.inputs = encode(self.meta, self.lock)
+
+    def test_import_inspection_is_read_only_and_reports_counts_only(self):
+        meta, lock = import_graph()
+        data = dict(
+            **encode(meta, lock),
+            imports=[
+                imported(SDK),
+                imported("alias"),
+                imported("@tarojs/taro", subpath=True),
+                imported("@tarojs/components", types=True),
+                imported("react"),
+                imported("sub"),  # reachable only through a skipped platform
+                imported("@demo/private-marker"),
+                imported("babel-preset-taro"),
+            ],
+        )
+        expected = dict(
+            ok=True,
+            code="INSPECTED",
+            compiler="SDK_EDGE",
+            total=8,
+            direct=1,
+            npmAlias=1,
+            compilerCandidate=1,
+            transitiveOnly=1,
+            unknown=4,
+            typeOnly=1,
+            subpaths=1,
+        )
+        raw = json.dumps(data)
+        with contextlib.ExitStack() as stack:
+            for target in (
+                "socket.socket",
+                "socket.getaddrinfo",
+                "subprocess.Popen",
+                "builtins.open",
+                "io.open",
+                "os.open",
+                "os.mkdir",
+            ):
+                stack.enter_context(patch(target, side_effect=AssertionError(target)))
+            self.assertEqual(app.inspect_imports(data), expected)
+        self.assertEqual(json.dumps(data), raw)
+        self.assert_inspection_cli(data, expected)
+
+    def assert_inspection_cli(self, data, expected):
+        child = subprocess.run(
+            [sys.executable, "-IB", app.__file__, "--inspect-imports"],
+            input=json.dumps(data),
+            text=True,
+            capture_output=True,
+            timeout=12,
+            env={"HOME": os.getcwd(), "PATH": "/usr/bin:/bin"},
+        )
+        self.assertEqual(child.returncode, 0 if expected["ok"] else 2)
+        self.assertEqual(child.stderr, "")
+        self.assertEqual(json.loads(child.stdout), expected)
+        self.assertEqual(os.listdir("."), [])
+
+    def test_compiler_requires_the_selected_sdk_dependency_edge(self):
+        for edge in ("absent", "optional", "both", "redirected"):
+            with self.subTest(edge=edge):
+                meta, lock = import_graph(root=True)
+                row = lock["snapshots"][SDK + "@0.1.29"]
+                if edge in ("optional", "both"):
+                    row["optionalDependencies"] = row["dependencies"].copy()
+                if edge in ("absent", "optional"):
+                    del row["dependencies"]
+                if edge == "redirected":
+                    row["dependencies"][COMPILER] = "react@18.3.1"
+                report = app.inspect_imports(
+                    dict(**encode(meta, lock), imports=[imported("@tarojs/taro")])
+                )
+                self.assertEqual(report["compiler"], "UNPROVEN")
+                self.assertEqual((report["compilerCandidate"], report["unknown"]), (0, 1))
+
+    def test_compiler_versions_and_root_identity(self):
+        for sdk, compiler, spec, route in (
+            ("0.1.30", "0.1.26", "^0.1.29", "SDK_EDGE"),
+            (None, "0.1.27", "0.1.27", "ROOT_EDGE"),
+            (None, "0.1.27", "~0.1.25", "ROOT_EDGE"),
+            ("0.1.29", "0.1.24", "^0.1.29", "UNPROVEN"),
+            ("0.1.29", "0.1.25", "^0.1.33", "UNPROVEN"),
+            ("0.1.29-beta.1", "0.1.25", "0.1.29-beta.1", "UNPROVEN"),
+            (None, "0.1.25", "^0.1.27", "UNPROVEN"),
+            (None, "0.1.25", "0.1.27", "UNPROVEN"),
+            (None, "0.1.25", "~0.1.27", "UNPROVEN"),
+            (None, "0.1.25", "~0.0.25", "UNPROVEN"),
+            (None, "0.1.25", "^0.0.25", "UNPROVEN"),
+            (None, "0.1.25", ">=0.1.25", "UNPROVEN"),
+            (None, "0.1.25", "npm:" + COMPILER + "@0.1.25", "UNPROVEN"),
+        ):
+            with self.subTest(sdk=sdk, compiler=compiler, spec=spec):
+                meta, lock = import_graph(sdk=sdk, compiler=compiler, root=not sdk)
+                group, pkg = ("dependencies", SDK) if sdk else ("devDependencies", COMPILER)
+                meta[group][pkg] = spec
+                lock["importers"]["."][group][pkg]["specifier"] = spec
+                report = app.inspect_imports(
+                    dict(**encode(meta, lock), imports=[imported("@tarojs/components")])
+                )
+                self.assertEqual(report["compiler"], route)
+                self.assertEqual(report["compilerCandidate"], int(route != "UNPROVEN"))
+
+    def test_direct_and_npm_alias_imports_precede_compiler_candidates(self):
+        meta, lock = import_graph()
+        name = "@tarojs/components"
+        key = name + "@4.2.0"
+        lock["packages"][key] = package(key)
+        lock["snapshots"][key] = {}
+        meta["dependencies"][name] = "4.2.0"
+        lock["importers"]["."]["dependencies"][name] = dict(specifier="4.2.0", version="4.2.0")
+        for deps in (meta["dependencies"], lock["importers"]["."]["dependencies"]):
+            deps["@tarojs/taro"] = deps.pop("alias")
+        rows = [imported(name, subpath=True), imported("@tarojs/taro")]
+        report = app.inspect_imports(dict(**encode(meta, lock), imports=rows))
+        self.assertEqual(report["compiler"], "SDK_EDGE")
+        self.assertEqual(
+            (report["direct"], report["npmAlias"], report["compilerCandidate"]), (1, 1, 0)
+        )
+
+    def test_import_inspection_rejects_bad_lock_and_malformed_queries(self):
+        meta, lock = import_graph()
+        rows = [imported("@demo/private-marker")]
+        data = encode(meta, lock)
+        for invalid in (
+            [],
+            rows * 2,
+            [imported(f"pkg-{n}") for n in range(257)],
+            [dict(rows[0], extra=True)],
+            [imported("x", types=1)],
+            [imported("x", subpath="false")],
+        ):
+            with self.assertRaisesRegex(app.RefusalError, "INPUT"):
+                app.inspect_imports(dict(**data, imports=invalid))
+        self.assert_inspection_cli(
+            dict(**data, imports=[imported("../private-marker")]),
+            dict(ok=False, code="NAME", count=0),
+        )
+        lock["packages"][COMPILER + "@0.1.25"]["name"] = "private-marker"
+        self.assert_inspection_cli(
+            dict(**encode(meta, lock), imports=rows), dict(ok=False, code="PACKAGE_ID", count=0)
+        )
+        lock["packages"]["linux@1.0.0"]["resolution"] = {}
+        with self.assertRaisesRegex(app.RefusalError, "RESOLUTION"):
+            app.inspect_imports(dict(**encode(meta, lock), imports=rows))
+        self.assertEqual(os.listdir("."), [])
 
     def test_check_cli_uses_stdin_only(self):
         child = subprocess.run(

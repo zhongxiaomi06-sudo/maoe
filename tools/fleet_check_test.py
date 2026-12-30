@@ -97,6 +97,8 @@ class FleetCheck(unittest.TestCase):
             if args[0] == "rev-parse" and "refs/maoe/releases/" in args[-1]:
                 return RELEASE
         if repo == self.folder / "tool":
+            if args == ("ls-files", "-vz"):
+                return "H tool\0"
             if args[0] == "status":
                 return ""
             if args[0] == "branch":
@@ -371,6 +373,50 @@ class FleetCheck(unittest.TestCase):
         self.assertTrue(all(p["mode"] == "WAIT" for p in plans[:2] + plans[4:]))
         self.assertNotIn("--audit-route", [p["next"] for p in plans])
 
+    def test_no_change_checks_delivery_without_reissuing_or_losing_usage(self):
+        steps = [call("test", 1), dict(call("implement", 2), ok=False)]
+        self.order(10, status="failed", phase="implement", code="NO_CHANGE", steps=steps)
+        self.order(
+            11,
+            status="failed",
+            phase="implement",
+            code="NO_CHANGE",
+            steps=[steps[0], dict(steps[1], unconfirmed=True)],
+        )
+        self.order(12, status="failed", phase="test", code="NO_CHANGE")
+        before = self.run_cli()
+        plan, unresolved, invalid = self.plans()
+        self.assertEqual(plan["diagnosis"], "NO_CHANGE")
+        self.assertEqual((plan["mode"], plan["next"]), ("WAIT", "REVIEW_DELIVERY_SCOPE"))
+        self.assertIn("RETRY", plan["forbidden"])
+        self.assertEqual(unresolved["diagnosis"], "UNKNOWN_USAGE")
+        self.assertEqual(invalid["next"], "HOLD")
+        self.assertEqual(before, self.run_cli())
+
+    def test_replan_blocks_preexisting_and_midcheck_tool_edits(self):
+        self.order()
+        for command, change_at, value, reason in (
+            ("status", 1, SECRET, "TOOL"),
+            ("ls-files", 1, "h masked\0", "TOOL"),
+            ("ls-files", 2, "S masked\0", "CHANGED"),
+            ("status", 2, SECRET, "CHANGED"),
+        ):
+            seen = 0
+
+            def modified(repo, *args):
+                nonlocal seen
+                if repo == self.folder / "tool" and args[0] == command:
+                    seen += 1
+                    if seen == change_at:
+                        return value
+                return self.git(repo, *args)
+
+            with mock.patch.object(lab, "git", side_effect=modified):
+                row = self.run_cli(replan=True, exit_code=2)["items"][0]
+                self.assertEqual(row["code"], reason)
+                self.assertEqual(row["plans"][0]["next"], "HOLD")
+                self.assertNotIn("orders", row)
+
     def test_replan_two_local_failures_only_for_frozen_shape(self):
         steps = [
             call("test", 1),
@@ -426,11 +472,11 @@ class FleetCheck(unittest.TestCase):
             modelCalls=0,
             release=RELEASE,
             approval=job.name if approval is None else approval,
-            composition="f" * 64,
+            composition="b" * 64,
             base="a" * 64,
-            candidate="b" * 64,
+            candidate="c" * 64,
             files=8,
-            projection="c" * 64,
+            projection="7" * 64,
         )
         if public:
             meta.update(packages="public-locked", packageCount=2)
@@ -484,7 +530,8 @@ class FleetCheck(unittest.TestCase):
         before = {p: p.stat().st_mtime_ns for p in self.home.rglob("*")}
         plan = self.plans()[0]
         self.assertEqual(plan["diagnosis"], "PATCH_FACE_RECORDED")
-        self.assertEqual(plan["next"], "--audit-native")
+        # An unrelated project's receipt does not install a native adapter.
+        self.assertEqual(plan["next"], "REVIEW_FACE_EVIDENCE")
         self.assertIn("VERIFY_CARD_RUNTIME", plan["requires"])
         self.assertEqual(plan["mode"], "WAIT")
         self.assertEqual(
@@ -540,8 +587,183 @@ class FleetCheck(unittest.TestCase):
         self.assertEqual(combined["diagnosis"], host["diagnosis"])
         self.assertEqual(combined["next"], host["next"])
         self.assertEqual(combined["faceDiagnosis"], "PATCH_FACE_RECORDED")
+        self.assertNotIn("patchPair", combined)
+        self.assertTrue({"REPEAT_TOUCH", "REPEAT_BUILD"} <= set(combined["forbidden"]))
+        self.assertTrue({"CONFIRMED_SEAL", "VERIFY_CHANGED_OUTPUT"} <= set(combined["requires"]))
         self.patch_face(job, public=True)
-        self.assertEqual(self.plans()[0]["faceDiagnosis"], "PATCH_FACE_UNVERIFIED")
+        disputed = self.plans()[0]
+        self.assertEqual(disputed["faceDiagnosis"], "PATCH_FACE_UNVERIFIED")
+        self.assertIn("UNAMBIGUOUS_FACE_EVIDENCE", disputed["requires"])
+        self.assertIn("REPEAT_BUILD", disputed["forbidden"])
+
+    def test_patch_pair_holds_on_either_conflict_without_leaking_private_bindings(self):
+        job = self.accepted_patch()
+        self.patch_face(job)
+        for change in (
+            dict(seal="f" * 64),
+            dict(candidate="a" * 64),
+            dict(seal="f" * 64, candidate="b" * 64),
+        ):
+            with self.subTest(change=change):
+                path, report = self.host_receipt(job, **change)
+                write(path, report)
+                before = {p: p.stat().st_mtime_ns for p in job.rglob("*")}
+                mixed = self.card_plan(job)
+                for plan in (self.plans()[0], mixed):
+                    self.assertEqual((plan["mode"], plan["next"]), ("WAIT", "HOLD"))
+                    self.assertEqual(plan["patchPair"], "MISMATCH")
+                    self.assertEqual(plan["diagnosis"], "HOST_CHECKED")
+                    self.assertEqual(plan["faceDiagnosis"], "PATCH_FACE_RECORDED")
+                    needs = {"MATCHED_COMPOSITION", "MATCHED_CANDIDATE"}
+                    bans = {"REPEAT_BUILD", "REPEAT_TOUCH", "ACCEPT"}
+                    self.assertTrue(needs <= set(plan["requires"]))
+                    self.assertTrue(bans <= set(plan["forbidden"]))
+                    self.assertNotRegex(json.dumps(plan), "[a-f0-9]{32,}")
+                self.assertEqual(mixed["surfaces"]["landing"]["diagnosis"], "HOST_CHECKED")
+                self.assertEqual(mixed["surfaces"]["face"]["diagnosis"], "PATCH_FACE_RECORDED")
+                self.assertEqual(before, {p: p.stat().st_mtime_ns for p in job.rglob("*")})
+
+    def test_patch_pair_mismatch_preserves_blocked_host_review_and_face_failure(self):
+        job = self.accepted_patch()
+        path, report = self.host_receipt(job, candidate="a" * 64)
+        report.update(status="blocked", code="SCRIPT")
+        report["attempts"][0]["interaction"] = dict(ok=False, code="SCRIPT", startedInput=False)
+        write(path, report)
+        self.patch_face(job, blocked=True)
+        plan = self.plans()[0]
+        self.assertEqual((plan["next"], plan["patchPair"]), ("HOLD", "MISMATCH"))
+        self.assertEqual(plan["diagnosis"], "HOST_STARTUP_BLOCKED")
+        self.assertEqual(plan["faceDiagnosis"], "PATCH_FACE_BLOCKED")
+        self.assertIn("REVIEW_FACE_EVIDENCE", plan["requires"])
+        self.assertIn(plan["host"]["review"], plan["requires"])
+        self.assertEqual(plan["host"]["receiptHash"], hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_patch_pair_interrupted_intents_hold_and_unverified_intents_never_pair(self):
+        job = self.accepted_patch()
+        self.patch_face(job, unfinished=True)
+        path, report = self.host_receipt(job, seal="f" * 64)
+        first = report["attempts"][0]
+        marker = path.parent / "intent.json"
+        write(
+            marker,
+            dict(
+                version=1,
+                plan=report["plan"],
+                seal=report["seal"],
+                candidate=first["candidate"],
+                dist=first["dist"],
+                gesture="9" * 64,
+            ),
+        )
+        plan = self.plans()[0]
+        self.assertEqual((plan["next"], plan["patchPair"]), ("HOLD", "MISMATCH"))
+        self.assertEqual(plan["diagnosis"], "HOST_INTERRUPTED")
+        self.assertEqual(plan["faceDiagnosis"], "PATCH_FACE_UNFINISHED")
+        self.assertTrue({"REVIEW_HOST_INTENT", "REVIEW_BUILD_INTENT"} <= set(plan["requires"]))
+        write(marker, {})
+        invalid = self.plans()[0]
+        self.assertEqual((invalid["next"], invalid["diagnosis"]), ("HOLD", "HOST_UNVERIFIED"))
+        self.assertNotIn("patchPair", invalid)
+
+    def card_plan(self, job, *, mixed=True):
+        targets = ["opencard/src/view.ts"] + (["src/page.ts"] if mixed else [])
+        row = dict(status="accepted", scope="patch", phase="package", metered=dict(test=1))
+        spec = dict(project="card_123_ext", local=targets, acceptance="patch")
+        plan = fleet.propose(row, spec, dict(steps=[call("test", 1)]), False)
+        with fleet.opened(None, job, directory=True) as fd:
+            return fleet.patch_advice(fd, job, plan)
+
+    def test_patch_face_only_uses_local_preflight_before_separate_platform_and_device(self):
+        job = self.accepted_patch()
+        self.patch_face(job)
+        plan = self.card_plan(job, mixed=False)
+        self.assertEqual((plan["mode"], plan["next"]), ("WAIT", "--audit-engineering"))
+        self.assertEqual(plan["stage"], "ENGINEERING_CHECKS")
+        self.assertEqual(plan["laterRequires"], ["PLATFORM_PROOF", "DEVICE_PROOF"])
+        self.assertTrue(set(plan["laterRequires"]).isdisjoint(plan["requires"]))
+        self.assertTrue({"REPEAT_BUILD", "ASSUME_DEVICE", "ACCEPT"} <= set(plan["forbidden"]))
+        self.assertIn("CONFIRMED_COMPOSITION", plan["requires"])
+        self.assertNotIn("PACKAGE_PERMISSION", plan["requires"])
+
+    def test_patch_face_mixed_preserves_pending_landing_and_all_holds(self):
+        job = self.accepted_patch()
+        self.patch_face(job)
+        plan = self.card_plan(job)
+        self.assertEqual((plan["mode"], plan["next"]), ("WAIT", "REVIEW_SURFACES"))
+        self.assertEqual(plan["surfaces"]["landing"]["diagnosis"], "PENDING")
+        self.assertEqual(plan["surfaces"]["face"]["diagnosis"], "PATCH_FACE_RECORDED")
+        self.assertTrue({"CONFIRMED_HOST_INPUT", "VERIFY_CARD_RUNTIME"} <= set(plan["requires"]))
+        self.assertIn("REPEAT_BUILD", plan["forbidden"])
+        self.assertNotIn("--audit-engineering", json.dumps(plan))
+        path, report = self.host_receipt(job)
+        report.update(status="blocked", code="SCRIPT")
+        report["attempts"][0]["interaction"] = dict(ok=False, code="SCRIPT", startedInput=False)
+        write(path, report)
+        both = self.card_plan(job)
+        self.assertEqual(both["diagnosis"], "HOST_STARTUP_BLOCKED")
+        self.assertEqual(both["faceDiagnosis"], "PATCH_FACE_RECORDED")
+        self.assertIn("receiptHash", both["host"])
+        self.assertTrue({"REPEAT_TOUCH", "REPEAT_BUILD"} <= set(both["forbidden"]))
+        self.assertTrue({"CONFIRMED_SEAL", "VERIFY_CARD_RUNTIME"} <= set(both["requires"]))
+        self.assertEqual(len(both["requires"]), len(set(both["requires"])))
+        self.assertNotIn("--audit-engineering", json.dumps(both))
+
+    def test_patch_face_mixed_preserves_pending_face_and_unfinished_intent(self):
+        job = self.accepted_patch()
+        path, report = self.host_receipt(job)
+        write(path, report)
+        plan = self.card_plan(job)
+        self.assertEqual((plan["mode"], plan["next"]), ("WAIT", "REVIEW_SURFACES"))
+        self.assertEqual(plan["surfaces"]["landing"]["diagnosis"], "HOST_CHECKED")
+        self.assertEqual(plan["surfaces"]["face"]["diagnosis"], "PENDING")
+        self.assertTrue({"CONFIRMED_COMPOSITION", "CONFIRMED_SEAL"} <= set(plan["requires"]))
+        self.assertIn("REPEAT_TOUCH", plan["forbidden"])
+        self.assertNotIn("--verify-host", json.dumps(plan))
+        self.patch_face(job, unfinished=True)
+        both = self.card_plan(job)
+        self.assertEqual(both["mode"], "WAIT")
+        self.assertEqual(both["next"], "HOLD")
+        self.assertEqual(both["faceDiagnosis"], "PATCH_FACE_UNFINISHED")
+        self.assertIn("REVIEW_BUILD_INTENT", both["requires"])
+        self.assertTrue({"REPEAT_TOUCH", "REPEAT_BUILD"} <= set(both["forbidden"]))
+        self.assertNotIn("--verify-face", json.dumps(both))
+
+    def test_patch_face_mixed_never_discards_a_hold_or_repeats_a_completed_step(self):
+        job = self.accepted_patch()
+        self.patch_face(job, blocked=True)
+        alone = self.card_plan(job)
+        self.assertEqual((alone["next"], alone["mode"]), ("REVIEW_SURFACES", "WAIT"))
+        self.assertEqual(alone["surfaces"]["face"]["diagnosis"], "PATCH_FACE_BLOCKED")
+        self.assertIn("REVIEW_FACE_EVIDENCE", alone["requires"])
+        self.assertNotIn("PACKAGE_PERMISSION", alone["requires"])
+        marker, _ = self.host_receipt(job)
+        write(marker, {})
+        blocked = self.card_plan(job)
+        self.assertEqual((blocked["next"], blocked["mode"]), ("HOLD", "WAIT"))
+        self.assertEqual(blocked["diagnosis"], "HOST_UNVERIFIED")
+        self.assertIn("UNAMBIGUOUS_HOST_EVIDENCE", blocked["requires"])
+        self.assertIn("REVIEW_FACE_EVIDENCE", blocked["requires"])
+        self.assertTrue({"REPEAT_TOUCH", "REPEAT_BUILD", "ACCEPT"} <= set(blocked["forbidden"]))
+
+    def test_patch_face_project_preflight_requires_pending_review_and_matching_adapter(self):
+        row = dict(status="needs_review", scope="project", phase="package", metered=dict(test=1))
+        spec = dict(project="card_123_ext", acceptance="project")
+        state = dict(steps=[call("test", 1)], evidence=dict(adapter="douyin", scope="project"))
+        plan = fleet.propose(row, spec, state, False)
+        self.assertEqual((plan["mode"], plan["next"]), ("WAIT", "--audit-engineering"))
+        self.assertEqual(plan["stage"], "ENGINEERING_CHECKS")
+        self.assertEqual(plan["laterRequires"], ["PLATFORM_PROOF", "DEVICE_PROOF"])
+        self.assertTrue(set(plan["laterRequires"]).isdisjoint(plan["requires"]))
+        for r, s, data in (
+            (dict(row, status="accepted"), spec, state),
+            (row, dict(spec, project=PROJECT), state),
+            (row, spec, dict(state, evidence=dict(adapter="other", scope="project"))),
+            (row, spec, dict(state, evidence=dict(adapter="douyin", scope="patch"))),
+            (row, spec, dict(state, continuation=True)),
+        ):
+            result = fleet.propose(r, s, data, False)
+            self.assertEqual(result["mode"], "WAIT")
+            self.assertNotIn("--audit-engineering", json.dumps(result))
 
     def test_patch_face_local_scope_selects_only_advisory_checks(self):
         card = "opencard/src/view.ts"
@@ -556,7 +778,7 @@ class FleetCheck(unittest.TestCase):
         self.assertEqual([p["next"] for p in plans], ["--verify-face", "REVIEW_SURFACES"])
         self.assertTrue(all(p["mode"] == "WAIT" for p in plans))
 
-    def host_receipt(self, job):
+    def host_receipt(self, job, *, seal="b" * 64, candidate="c" * 64):
         receipt = job / "host-check-a1B2c3" / "receipt.json"
         report = dict(
             accepted=False,
@@ -565,11 +787,11 @@ class FleetCheck(unittest.TestCase):
             device=False,
             scope="landing",
             plan="f" * 64,
-            seal="b" * 64,
+            seal=seal,
             status="host_checked",
             code="OBSERVED",
         )
-        proof = dict(seal=report["seal"], candidate="c" * 64, dependencies="d" * 64, dist="e" * 64)
+        proof = dict(seal=report["seal"], candidate=candidate, dependencies="d" * 64, dist="e" * 64)
         evidence = hashlib.sha256(json.dumps(proof, separators=(",", ":")).encode()).hexdigest()
         del proof["seal"]
         check = dict(
@@ -649,7 +871,14 @@ class FleetCheck(unittest.TestCase):
             json.dumps(proof, separators=(",", ":")).encode()
         ).hexdigest()
         first["interaction"] = dict(ok=False, code="CLAIM_READY", startedInput=False)
-        first["observation"] = dict(ok=False, code="SCRIPT", diagnostic=dict(untrusted=True))
+        first["observation"] = dict(
+            ok=False,
+            code="SCRIPT",
+            startedInput=False,
+            diagnostic=dict(
+                untrusted=True, limited=False, firstScript=dict(type="TYPE_ERROR", phase="READY")
+            ),
+        )
         report.update(status="observed", attempts=[first, other])
         return path, report
 
@@ -661,6 +890,106 @@ class FleetCheck(unittest.TestCase):
         first["interaction"]["startedInput"] = True
         write(path, report)
         self.assertEqual(self.plans()[0]["diagnosis"], "HOST_UNVERIFIED")
+
+    def test_host_replan_refuses_inconsistent_or_blocked_diagnostic_history(self):
+        path, report = self.fallback_receipt()
+        first = report["attempts"][0]
+        script = first["observation"]
+        d = script["diagnostic"]
+        for bad in (
+            dict(script, diagnostic=dict(untrusted=True, limited=False)),
+            dict(script, diagnostic=dict(untrusted=True, firstScript=d["firstScript"])),
+            dict(script, diagnostic=dict(d, loadHints=dict(untrusted=True, limited=0))),
+            dict(script, diagnostic=dict(d, failure=dict(faults=["TYPE"] * 8 + ["SECURITY"]))),
+            dict(script, diagnostic=dict(d, failure=dict(cspGroup="CONNECT"))),
+            dict(script, accepted=True),
+            dict(script, code="OBSERVED"),
+            dict(script, startedInput=True),
+            {k: v for k, v in script.items() if k != "startedInput"},
+            dict(script, diagnostic=dict(untrusted=False)),
+            dict(script, diagnostic=dict(untrusted=True, limited=True)),
+            dict(script, diagnostic=dict(untrusted=True, failure=dict(consoleGroup="CSP"))),
+            dict(script, diagnostic=dict(untrusted=True, failure=dict(faults=["SECURITY"]))),
+            dict(script, diagnostic=dict(untrusted=True, loadHints=dict(after={}))),
+            dict(script, diagnostic=dict(untrusted=True, policy=dict(reason="MISSING"))),
+            dict(script, code="DIAGNOSTIC", actions=0),
+        ):
+            with self.subTest(bad=bad):
+                first["observation"] = bad
+                write(path, report)
+                (plan,) = self.plans()
+                self.assertEqual(plan["diagnosis"], "HOST_UNVERIFIED")
+                self.assertNotIn("host", plan)
+                self.assertIn("REPEAT_TOUCH", plan["forbidden"])
+
+    def test_host_replan_separates_cold_start_checks_without_copying_page_data(self):
+        path, report = self.host_receipt(self.accepted_patch())
+        item = report["attempts"][0]
+        item["interaction"] = dict(ok=False, code="SCRIPT", startedInput=False)
+        report.update(status="blocked", code="SCRIPT")
+        for expected, signal in (
+            ("CHECK_OFFLINE_POLICY", dict(failure=dict(consoleGroup="CSP"))),
+            ("CHECK_GRAPHICS_LINK", dict(failure=dict(program=dict(link="FAILED")))),
+            ("CHECK_HOST_BINDINGS", dict(failure=dict(faults=["MISSING_GLOBAL"]))),
+            (
+                "CHECK_ASSET_INPUTS",
+                dict(
+                    loadHints=dict(
+                        untrusted=True, limited=False, before=dict(exception=["ASSET_DECODE"])
+                    )
+                ),
+            ),
+            (
+                "CHECK_DATA_INPUTS",
+                dict(
+                    loadHints=dict(
+                        untrusted=True, limited=False, before=dict(warning=["INVALID_JSON"])
+                    )
+                ),
+            ),
+            ("CHECK_SCRIPT_LOCATION", dict(firstScript=dict(type="TYPE_ERROR"))),
+            ("CHECK_EVIDENCE_LIMIT", dict(limited=True, firstScript=dict(type="TYPE_ERROR"))),
+            ("CHECK_STARTUP_EVIDENCE", dict(firstScript=dict(type=SECRET))),
+        ):
+            item["observation"] = dict(
+                ok=False,
+                code="SCRIPT",
+                startedInput=False,
+                diagnostic=dict(untrusted=True, **signal),
+            )
+            write(path, report)
+            (plan,) = self.plans()
+            self.assertEqual(plan["mode"], "WAIT")
+            self.assertEqual(plan["host"]["review"], expected)
+            self.assertIn(expected, plan["requires"])
+            self.assertNotIn(SECRET, json.dumps(plan))
+            self.assertIn("AUTO_RECOVER", plan["forbidden"])
+
+        del item["observation"]
+        item["interaction"]["startedInput"] = True
+        write(path, report)
+        self.assertEqual(self.plans()[0]["host"]["review"], "CHECK_INPUT_EFFECT")
+        item["interaction"] = dict(ok=False, code="CONTEXT_CLOSE_TIMEOUT")
+        write(path, dict(report, code="CONTEXT_CLOSE_TIMEOUT"))
+        self.assertEqual(self.plans()[0]["host"]["review"], "CHECK_RUNNER_SHUTDOWN")
+
+    def test_host_replan_recognizes_framed_zero_input_only(self):
+        path, report = self.fallback_receipt()
+        first = report["attempts"][0]
+        obs = first["observation"] = dict(
+            ok=False,
+            code="DIAGNOSTIC",
+            actions=0,
+            directory=report["attempts"][1]["interaction"]["directory"],
+            frames=["e" * 64, "a" * 64],
+            diagnostic=dict(untrusted=True, limited=False),
+        )
+        write(path, report)
+        self.assertEqual(self.plans()[0]["diagnosis"], "HOST_OBSERVED")
+        for change in (dict(actions=False), dict(actions=1), dict(frames=[]), dict(accepted=True)):
+            first["observation"] = dict(obs, **change)
+            write(path, report)
+            self.assertEqual(self.plans()[0]["diagnosis"], "HOST_UNVERIFIED")
 
     def comparison_receipt(self):
         path, report = self.fallback_receipt()
@@ -674,7 +1003,12 @@ class FleetCheck(unittest.TestCase):
                 ok=False,
                 code="SCRIPT",
                 startedInput=False,
-                diagnostic=dict(untrusted=True, failure=failure),
+                diagnostic=dict(
+                    untrusted=True,
+                    failure=failure,
+                    limited=False,
+                    firstScript=dict(type="CONSOLE_ERROR", phase="READY"),
+                ),
             ),
         )
         return path, report
@@ -1021,6 +1355,167 @@ class FleetCheck(unittest.TestCase):
         write(job / "host-check-Qwerty" / "receipt.json", report)
         self.assertEqual(self.plans()[0]["diagnosis"], "HOST_AMBIGUOUS")
 
+    def test_desktop_patch_has_no_platform_route(self):
+        self.order(
+            10,
+            status="accepted",
+            phase="package",
+            steps=[
+                call("test", 1),
+                call("implement", 2),
+                dict(phase="tests", ok=True),
+                call("review", 4),
+                dict(phase="package", ok=True),
+                dict(phase="accept", ok=True),
+            ],
+            spec_fields={"desktop": True},
+        )
+        plan = self.plans()[0]
+        self.assertEqual(plan["next"], "PREVIEW_DESKTOP")
+        self.assertNotIn("surfaces", plan)
+        self.assertIn("ASSUME_PROJECT_ACCEPTANCE", plan["forbidden"])
+
+    def desktop_revision(
+        self, at, *, status="accepted", spec=None, state=None, ui=False, css=False
+    ):
+        proposal = dict(
+            desktop=True,
+            local=[],
+            files=["src/desktop/game.js"],
+            tests=["src/desktop/maoe.test.mjs"],
+            timeoutMs=300000,
+            implementationEffort="low",
+            subscriptions=dict(kimi=2, codex=2),
+            testProtocol="utf8-8000-v1",
+        )
+        if ui:
+            proposal["files"].append("src/desktop/index.html")
+            if css:
+                proposal["files"].append("src/desktop/style.css")
+            proposal["ui"] = dict(
+                entry="src/desktop/index.html",
+                steps=[
+                    dict(action="click", selector="#start"),
+                    dict(action="visible", selector="[data-ready]"),
+                ],
+            )
+        parent = self.order(at - 100, spec_fields=proposal)
+        current = json.loads((parent / "preview.json").read_text())["spec"]
+        link = dict(approval=parent.name, proof="c" * 64)
+        current.update(subscriptions=dict(kimi=1, codex=1), maxRepairs=0, priorRevision=link)
+        current.update(spec or {})
+        reports = ["隔离测试通过 2 项"]
+        if css:
+            reports[0] += "。CSS 仅检查结构，未验证属性兼容性或视觉效果。"
+        steps = [
+            dict(call("implement", 1), effort="low"),
+            dict(phase="tests", ok=True, report=reports[0]),
+        ]
+        if ui:
+            reports.append("桌面和窄屏各通过 2 步，已观察到交互结果。")
+            steps.append(dict(phase="ui", ok=True, report=reports[-1]))
+        steps.extend([call("review", len(steps) + 1), dict(phase="package", ok=True)])
+        if status == "accepted":
+            steps.append(dict(phase="accept", ok=True))
+        fields = dict(
+            steps=steps,
+            frame="e" * 64,
+            inherited="d" * 64,
+            author="kimi",
+            tester="codex",
+            feedback=reports,
+        )
+        fields.update(state or {})
+        job = self.order(at, status=status, phase="package", spec_fields=current, **fields)
+        data = json.loads((job / "state.json").read_text())
+        write(job / "state.json", dict(data, bundle=dict(approval=job.name)))
+        marker = self.orders / f"desktop-revision-{parent.name}.json"
+        batch = self.orders / f"desktop-030-{hashlib.sha256(PROJECT.encode()).hexdigest()}.json"
+        for path in (marker, batch):
+            write(path, dict(approval=job.name, proof=link["proof"]))
+        return job, marker
+
+    def revision_plan(self, at):
+        before = {p: p.stat().st_mtime_ns for p in self.home.rglob("*")}
+        result = self.run_cli(since=str(at), replan=True)
+        self.assertEqual(before, {p: p.stat().st_mtime_ns for p in self.home.rglob("*")})
+        self.assertTrue(result["readOnly"] and result["advisoryOnly"])
+        self.assertFalse(result["authorized"])
+        item = result["items"][0]
+        row, plan = item["orders"][0], item["plans"][0]
+        self.assertEqual(row["metered"], dict(test=0, implement=1, review=1))
+        self.assertEqual(row["tests"], dict(passed=1, failed=0))
+        self.assertNotIn("surfaces", plan)
+        self.assertNotIn("laterRequires", plan)
+        return plan
+
+    def test_desktop_revision_counts_only_new_calls_and_keeps_review_gate(self):
+        for at, ui, css in ((110, False, False), (111, True, False), (112, True, True)):
+            self.desktop_revision(at, status="needs_review", ui=ui, css=css)
+            self.assertEqual(self.revision_plan(at)["diagnosis"], "NEEDS_REVIEW")
+            self.desktop_revision(at, ui=ui, css=css)
+            plan = self.revision_plan(at)
+            self.assertEqual(plan["diagnosis"], "DESKTOP_PATCH")
+            self.assertEqual(plan["next"], "PREVIEW_DESKTOP")
+            self.assertIn("ASSUME_PROJECT_ACCEPTANCE", plan["forbidden"])
+        self.assertEqual(self.revision_plan(110)["diagnosis"], "UNKNOWN_USAGE")
+
+    def test_desktop_revision_ui_requires_batch_claim_and_passing_interaction(self):
+        job, marker = self.desktop_revision(110, ui=True)
+        (batch,) = self.orders.glob("desktop-030-*.json")
+        batch.unlink()
+        self.assertEqual(self.revision_plan(110)["diagnosis"], "UNKNOWN_USAGE")
+        batch.write_text('{"proof":"other",' + marker.read_text()[1:])
+        self.assertEqual(self.revision_plan(110)["diagnosis"], "UNKNOWN_USAGE")
+        write(batch, json.loads(marker.read_text()))
+        path = job / "state.json"
+        state = json.loads(path.read_text())
+        state["steps"][2]["report"] = "unsupported"
+        write(path, state)
+        self.assertEqual(self.revision_plan(110)["diagnosis"], "UNKNOWN_USAGE")
+
+    def test_desktop_revision_css_caveat_is_exact_and_bound_to_the_style(self):
+        suffix = "。CSS 仅检查结构，未验证属性兼容性或视觉效果。"
+        for at, css in ((110, False), (111, True)):
+            job, _ = self.desktop_revision(at, ui=True, css=css)
+            path = job / "state.json"
+            state = json.loads(path.read_text())
+            for count, text in ((2, "" if css else suffix), (2, suffix[:-1]), (65, suffix)):
+                report = f"隔离测试通过 {count} 项{text}"
+                state["steps"][1]["report"] = state["feedback"][0] = report
+                write(path, state)
+                self.assertEqual(self.revision_plan(at)["diagnosis"], "UNKNOWN_USAGE")
+
+    def test_desktop_revision_rejects_unbound_or_cross_scope_inheritance(self):
+        changes = (
+            dict(state=dict(inherited=True)),
+            dict(state=dict(inherited="A" * 64)),
+            dict(state=dict(tester="kimi")),
+            dict(state=dict(repairs=1)),
+            dict(state=dict(usageIncomplete=True)),
+            dict(spec=dict(priorRevision={"approval": "x"})),
+            dict(spec=dict(desktop=False)),
+            dict(spec=dict(subscriptions=dict(kimi=True, codex=1))),
+            dict(spec=dict(local=["src/other.js"])),
+            dict(spec=dict(testProtocol="other")),
+        )
+        for index, change in enumerate(changes):
+            at = 110 + index
+            self.desktop_revision(at, **change)
+            self.assertEqual(self.revision_plan(at)["diagnosis"], "UNKNOWN_USAGE")
+        job, marker = self.desktop_revision(120)
+        marker.unlink()
+        self.assertEqual(self.revision_plan(120)["diagnosis"], "UNKNOWN_USAGE")
+        job, marker = self.desktop_revision(121)
+        write(marker, dict(approval=job.name, proof="a" * 64))
+        self.assertEqual(self.revision_plan(121)["diagnosis"], "UNKNOWN_USAGE")
+        job, marker = self.desktop_revision(122)
+        write(marker, dict(approval="a" * 64, proof="c" * 64))
+        self.assertEqual(self.revision_plan(122)["diagnosis"], "UNKNOWN_USAGE")
+        job, marker = self.desktop_revision(123)
+        write(marker, dict(approval=job.name, proof="c" * 64, extra=True))
+        self.assertEqual(self.revision_plan(123)["diagnosis"], "UNKNOWN_USAGE")
+
     def test_replan_acceptance_is_scoped_and_conditional(self):
         steps = [
             call("test", 1),
@@ -1053,6 +1548,9 @@ class FleetCheck(unittest.TestCase):
         self.assertEqual([p["mode"] for p in plans], ["WAIT", "OFFLINE", "WAIT", "WAIT", "WAIT"])
         self.assertEqual(plans[1]["next"], "--verify-host")
         self.assertIn("CONFIRMED_HOST_INPUT", plans[1]["requires"])
+        self.assertEqual(plans[2]["stage"], "ENGINEERING_CHECKS")
+        self.assertEqual(plans[2]["laterRequires"], [])
+        self.assertNotIn("DEVICE_PROOF", plans[2]["requires"])
 
     def test_replan_unknown_pending_change_and_cancel_never_scheduled(self):
         p = call("test", 1, pending=True)
@@ -1399,6 +1897,7 @@ class FleetCheck(unittest.TestCase):
         self.build_record("face", incomplete=True)
         row = self.baseline()
         self.assertEqual(row["pair"], "UNFINISHED")
+        self.assertNotIn("pairReview", row)
         self.assertEqual(row["next"], "HOLD_RESERVATION")
         self.assertEqual(
             row["recordedInputPairs"],
@@ -1439,6 +1938,10 @@ class FleetCheck(unittest.TestCase):
         self.assertEqual(self.baseline()["pair"], "AMBIGUOUS")
 
     def test_baselines_reject_order_options_and_duplicate_seals(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            status = fleet.main(["--release", RELEASE, "--baselines", PROJECT, PROJECT])
+        self.assertEqual(status, 2)
+        self.assertEqual(json.loads(out.getvalue())["code"], "INPUT")
         for extra in (["--replan"], ["--since", "0"]):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -1456,6 +1959,29 @@ class FleetCheck(unittest.TestCase):
         self.assertEqual(self.baseline()["pair"], "AMBIGUOUS")
         self.build_record("face", tag="diff", candidate="f" * 64)
         self.assertEqual(self.baseline()["pair"], "MISMATCH")
+
+    def test_only_unique_complete_input_pairs_recommend_the_owner_audit(self):
+        self.assertNotIn("pairReview", self.baseline())
+        old = "2" * 40
+        self.build_record("face", release=old)
+        self.build_record("landing", release=old)
+        row = self.baseline()
+        self.assertEqual(row["pair"], "HISTORICAL")
+        self.assertEqual(row["pairReview"]["command"], "--audit-pair")
+        self.assertEqual(row["pairReview"]["mode"], "OWNER_ONLY")
+        self.assertFalse(row["pairReview"]["authorized"])
+        self.build_record("landing", release="3" * 40, tag="same-input")
+        self.assertEqual(self.baseline()["pairReview"]["mode"], "REVIEW_DISTINCT_SEALS")
+        self.assertNotIn("command", self.baseline()["pairReview"])
+        self.assertEqual(self.baseline()["pairReview"]["sameInputPairs"], 2)
+        self.assertEqual(self.baseline()["pairReview"]["sameReleasePairs"], 1)
+        self.build_record("face", release=old, tag="another-seal")
+        review = self.baseline()["pairReview"]
+        self.assertEqual(review["sameInputPairs"], 4)
+        self.assertEqual(review["sameReleasePairs"], 2)
+        self.assertNotIn("command", review)
+        self.build_record("face", release="3" * 40, incomplete=True, tag="pending")
+        self.assertNotIn("pairReview", self.baseline())
 
     def test_baselines_require_exact_receipt_and_evidence(self):
         path = self.build_record("face", public=True)
@@ -1514,6 +2040,16 @@ class FleetCheck(unittest.TestCase):
         dist.unlink()
         dist.mkdir()
         path.rename(path.with_name("baseline-" + "0" * 64))
+        self.assertEqual(self.baseline(blocked=True)["code"], "BUILD_UNPROVEN")
+
+    def test_retained_inputs_never_promote_interrupted_builds_or_reach_coordinator(self):
+        path = self.build_record("landing", incomplete=True)
+        local = path / "maoe-source-v1.json"
+        local.write_text(SECRET)
+        with mock.patch.object(fleet, "read", wraps=fleet.read) as reads:
+            self.assertEqual(self.baseline()["pair"], "UNFINISHED")
+        self.assertTrue(all(call.args[1] != local.name for call in reads.call_args_list))
+        local.chmod(0o644)
         self.assertEqual(self.baseline(blocked=True)["code"], "BUILD_UNPROVEN")
 
     def test_baseline_review_sidecars_are_neither_opened_nor_proof(self):

@@ -174,6 +174,26 @@ export function assignment({profiles,history,spec,state,remainingMs}){
   return candidates.sort((a,b)=>b.score-a.score)[0]??noRoute()
 }
 
+// Two alternative call ceilings for an unstarted order, not additive grants
+// or time estimates. The original sequence includes the final review. A
+// failed local test repeats only the implementation, a veto repeats both.
+function repairBudget(sequence,profiles,maxRepairs){
+  const perProvider=fn=>Object.fromEntries(ids.map(id=>[id,fn(id)]))
+  const calls=parts=>perProvider(id=>parts.filter(([,provider])=>provider===id).length)
+  const availableCalls=perProvider(id=>profiles.find(p=>p.id===id).remainingCalls)
+  const initialCalls=calls(sequence)
+  function scenario(repeated){
+    const extra=calls(sequence.filter(([phase])=>repeated.includes(phase)))
+    const capacity=Math.min(maxRepairs,...ids.filter(id=>extra[id]>0).map(id=>
+      Math.floor((availableCalls[id]-initialCalls[id])/extra[id])))
+    const requiredCalls=perProvider(id=>initialCalls[id]+maxRepairs*extra[id])
+    const missingCalls=perProvider(id=>Math.max(0,requiredCalls[id]-availableCalls[id]))
+    return {capacity,requiredCalls,missingCalls}
+  }
+  return {unit:'calls',maxRepairs,availableCalls,initialCalls,
+    testFailure:scenario(['implement']),reviewVeto:scenario(['implement','review'])}
+}
+
 export async function planStep({run,root,state,fixture,audit=false}){
   const {spec}=run
   const {providers,share,ledger}=await policy(run)
@@ -190,7 +210,8 @@ export async function planStep({run,root,state,fixture,audit=false}){
     const available=Object.fromEntries(profiles.map(p=>[p.id,p.ready===true]))
     try{
       const {sequence}=assignment({profiles,history,spec,state,remainingMs:state.deadline-Date.now()})
-      return {available,possible:true,sequence}
+      return {available,possible:true,sequence,
+        ...(spec.desktop===true?{repairBudget:repairBudget(sequence,profiles,spec.maxRepairs)}:{})}
     }catch(e){
       if(e.code!=='NO_ROUTE')throw e
       return {available,possible:false,reason:'NO_ROUTE'}

@@ -372,7 +372,7 @@ def test_verify_face_linked_release_only(monkeypatch, tmp_path):
     """Exercise argv and supervision without a project, account, Git or Node process."""
     sha, release = "b" * 64, "a" * 40
     tool, home = tmp_path / "tool", tmp_path / "home"
-    record = {"id": "sample", "port": 24000}
+    record = {"id": "sample", "port": 24000, "base": release}
     launches, checked = [], []
     state = dict(link=True, head=release, installed=True)
     monkeypatch.setattr(lab, "ROOT", tmp_path)
@@ -402,7 +402,10 @@ def test_verify_face_linked_release_only(monkeypatch, tmp_path):
         assert sys.stdin is payload and payload.tell() == 0
         assert cwd == tmp_path and env["HOME"] == str(home)
         assert env["MAOE_LAB_ID"] == "sample"
-        assert env["MAOE_LAB_MODELS"] == env["MAOE_LINKED"] == "1"
+        if args[-1] in ("--audit-pair", "--preview-pair"):
+            assert env["MAOE_LAB_MODELS"] == "0" and "MAOE_LINKED" not in env
+        else:
+            assert env["MAOE_LAB_MODELS"] == env["MAOE_LINKED"] == "1"
         launches.append(args)
         return 7
 
@@ -416,6 +419,66 @@ def test_verify_face_linked_release_only(monkeypatch, tmp_path):
 
     assert invoke("engineer", "sample", "--audit-native", sha) == 7
     assert launches.pop()[-3:] == ["tools/engineer.mjs", "auditNative", sha]
+    for suffix in ([], ["--release", release]):
+        assert invoke("engineer", "sample", "--audit-engineering", sha, *suffix) == 7
+        assert launches.pop()[-4:] == ["tools/engineer.mjs", "auditEngineering", sha, release]
+        assert checked.pop() == release
+    with pytest.raises(ValueError):
+        invoke("engineer", "sample", "--audit-engineering", sha, "--release", "0" * 40)
+    with pytest.raises(ValueError):
+        invoke(
+            "engineer", "sample", "--audit-engineering", sha, "--release", release,
+            "--release", release,
+        )
+    record["base"] = "0" * 40
+    for args in (
+        ("engineer", "sample", "--audit-engineering", sha),
+        ("engineer", "sample", "--verify-face", sha, "--release", release),
+        ("build", "sample", "--audit-pair", "--release", release),
+        ("build", "sample", "--preview-pair", "--release", release),
+    ):
+        with pytest.raises(ValueError):
+            invoke(*args)
+    record["base"] = release
+    assert not checked and not launches
+    for option in ("--audit-pair", "--preview-pair"):
+        pair = [option, "--release", release]
+        assert invoke("build", "sample", *pair) == 7
+        assert launches.pop() == [
+            str(tmp_path / "local-node"), "tools/build-baseline.mjs", release, option,
+        ]
+        assert checked.pop() == release
+        for command, flags in (
+            ("engineer", pair),
+            ("build", [option]),
+            ("build", [option, "--release", release[:-1]]),
+            ("build", [*pair, "--public-packages"]),
+            ("build", [*pair, option]),
+            ("build", [*pair, "--release=" + release]),
+            ("build", [*pair, "--models"]),
+            ("build", [*pair, "--approved", sha]),
+        ):
+            with pytest.raises(ValueError):
+                invoke(command, "sample", *flags)
+        assert not checked and not launches
+        state["link"] = False
+        with pytest.raises(ValueError):
+            invoke("build", "sample", *pair)
+        state["link"] = True
+        assert checked.pop() == release
+        assert not launches
+    for extra in (["--audit-pair"], ["--approve", sha], ["--history"]):
+        with pytest.raises(SystemExit) as rejected:
+            invoke("build", "sample", "--preview-pair", "--release", release, *extra)
+        assert rejected.value.code == 2
+    for flags in ({"audit_pair": True}, {"public_packages": True}):
+        with pytest.raises(ValueError):
+            lab.build_baseline("sample", release, preview_pair=True, **flags)
+    with lab.lock(tmp_path), pytest.raises(ValueError):
+        invoke("build", "sample", "--preview-pair", "--release", release)
+    assert not checked and not launches
+    with pytest.raises(ValueError):
+        invoke("engineer", "sample", "--audit-engineering", sha, "--public-packages")
     assert not checked
     with pytest.raises(ValueError):
         invoke("engineer", "sample", "--audit-native", sha, "--public-packages")
@@ -447,12 +510,95 @@ def test_verify_face_linked_release_only(monkeypatch, tmp_path):
     assert not checked and not launches
 
 
-def test_legacy_checkout_cannot_bypass_controller_lock(project):
+def test_probe_desktop_only_for_linked_lab_without_provisioning(monkeypatch, tmp_path):
+    sha, flag = "a" * 64, "--probe-desktop"
+    record = {"port": 23456, "id": "sample"}
+    stdin = StringIO('{"synthetic":true}')
+    launches = []
+    monkeypatch.setattr(lab.os, "umask", lambda _: None)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(lab, "ROOT", tmp_path)
+    monkeypatch.setattr(lab, "binding", lambda _: (tmp_path, None, tmp_path / "home", record))
+    monkeypatch.setattr(lab, "linked", lambda key, item: key == "sample" and item == record)
+    monkeypatch.setattr(lab, "node", lambda _: "node")
+    for name in ("ensure_git", "verify_existing", "git", "controller_env"):
+        monkeypatch.setattr(lab, name, lambda *_: pytest.fail("unexpected provisioning or lookup"))
+
+    def launch(args, cwd, env, verify):
+        verify()
+        assert cwd == tmp_path and env["MAOE_LAB_ID"] == "sample" and env["MAOE_LINKED"] == "1"
+        assert sys.stdin is stdin and stdin.tell() == 0
+        launches.append(args)
+        return 2
+
+    def invoke(*args):
+        monkeypatch.setattr(sys, "argv", ["lab.py", *args])
+        return lab.main()
+
+    monkeypatch.setattr(lab, "supervise", launch)
+    assert invoke("engineer", "sample", flag, sha) == 2
+    assert launches.pop() == ["node", "tools/engineer.mjs", "probeDesktop", sha]
+    for args in (
+        ("order", "sample", flag, sha), ("media", "sample", flag, sha),
+        ("engineer", "maoe", flag, sha), ("engineer", "unlinked", flag, sha),
+        ("engineer", "sample", flag, sha[:-1]), ("engineer", "sample", flag, sha, flag + "=" + sha),
+        ("engineer", "sample", flag, sha, "--release", "f" * 40),
+        ("engineer", "sample", flag, sha, "--public-packages"),
+        ("engineer", "sample", flag, sha, "--existing-git"),
+    ):
+        with pytest.raises(ValueError):
+            invoke(*args)
+    for other in ("--probe-test", "--approve", "--resume", "--accept", "--platform"):
+        with pytest.raises(SystemExit) as denied:
+            invoke("engineer", "sample", flag, sha, other, sha)
+        assert denied.value.code == 2
+    assert not launches
+
+
+def test_probe_desktop_stdin_and_exit_status(tmp_path):
+    """Run the Node entry against a synthetic lab and observer, without a real order."""
     node = source.parents[1] / lab.NODE
     if sys.platform != "darwin" or not node.is_file():
         pytest.skip("the controlled Node runtime is not installed")
-    # Test the actual controller and labEntry on a disposable HOME. The local
-    # clone contains a stand-in for a pre-lock intake that must never execute.
+    web = tmp_path / "web"
+    web.mkdir()
+    (tmp_path / "tools").mkdir()
+    script = tmp_path / "tools/engineer.mjs"
+    script.write_bytes(source.with_name("engineer.mjs").read_bytes())
+    (web / "lab-entry.mjs").write_text(
+        "export const labEntry=async()=>process.env.MAOE_LAB_ID?{id:'sample'}:null"
+    )
+    (web / "engineering-loop.mjs").write_text(
+        "export async function engineer({action,input,approval}){"
+        "if(action!=='probeDesktop'||approval!=='a'.repeat(64)||!input?.synthetic)throw Error();"
+        "return {status:input.synthetic}}"
+    )
+    sha = "a" * 64
+
+    def run(payload, *extra, linked=True):
+        env = dict(HOME=str(tmp_path), MAOE_LINKED="1")
+        if linked:
+            env["MAOE_LAB_ID"] = "sample"
+        result = subprocess.run(
+            [str(node), str(script), "probeDesktop", sha, *extra], cwd=tmp_path, env=env,
+            input=payload, text=True, capture_output=True, timeout=10,
+        )
+        return result.returncode, json.loads(result.stdout)["status"]
+
+    valid = '{"synthetic":"observed"}'
+    assert run(valid) == (0, "observed")
+    for status in ("blocked", "reproduced", "accepted"):
+        assert run(json.dumps({"synthetic": status})) == (2, status)
+    assert run(valid, "extra") == (2, "error")
+    assert run(valid, linked=False) == (2, "error")
+    boundary = json.dumps({"synthetic": "observed", "data": "字" * 10650}, ensure_ascii=False)
+    boundary += " " * (32000 - len(boundary.encode()))
+    assert run(boundary) == (0, "observed")
+    for invalid in ("", valid + valid, boundary + " "):
+        assert run(invalid) == (2, "error")
+
+
+def install_intake():
     (lab.ROOT / "web").mkdir()
     (lab.ROOT / "adapters/douyin").mkdir(parents=True)
     for module in (
@@ -474,6 +620,165 @@ def test_legacy_checkout_cannot_bypass_controller_lock(project):
         "web/feedback-receipt.mjs",
     ):
         (lab.ROOT / module).write_bytes((source.parents[1] / module).read_bytes())
+
+
+def test_existing_git_scope_denies_provisioning_or_unauthorized_actions(project, monkeypatch):
+    monkeypatch.setattr(lab.os, "umask", lambda _: None)
+    monkeypatch.setattr(lab, "ensure_git", lambda *_: pytest.fail("unexpected provisioning"))
+    monkeypatch.setattr(lab, "supervise", lambda *_: pytest.fail("unexpected launch"))
+    monkeypatch.setattr(lab, "binding", lambda *_: pytest.fail("unexpected registration access"))
+    flag, sha = "--existing-git", "b" * 64
+    for command in (
+        ("order", "sample"), ("connect", "sample"), ("media", "sample"),
+        ("engineer", "maoe"), ("engineer", "sample", flag),
+        ("engineer", "sample", "--resume", sha),
+        ("engineer", "sample", "--approve", sha, "--approve", sha),
+        ("engineer", "sample", "--platform", sha),
+        ("engineer", "sample", "--accept-native", sha),
+        ("engineer", "sample", "--retry-reserved", sha),
+        ("engineer", "sample", "--verify-face", sha, "--release", "f" * 40),
+        ("engineer", "sample", "--public-packages"),
+    ):
+        monkeypatch.setattr(sys, "argv", ["lab.py", *command, flag])
+        with pytest.raises(ValueError):
+            lab.main()
+
+
+def test_existing_git_uses_only_registered_controller_and_read_only_git(project, monkeypatch):
+    node = source.parents[1] / lab.NODE
+    if sys.platform != "darwin" or not node.is_file():
+        pytest.skip("the controlled Node runtime is not installed")
+    install_intake()
+    monkeypatch.setattr(lab.os, "umask", lambda _: None)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "Fixture")
+        monkeypatch.setenv(f"GIT_{who}_EMAIL", "test@example.invalid")
+    key, sha = "sample", "b" * 64
+    folder = lab.private(lab.private(lab.LABS, True) / key, True)
+    tool = folder / "tool"
+    home = lab.private(folder / "home", True)
+    lab.private(home / "tmp", True)
+    lab.git(lab.ROOT, "init", "-qb", "main")
+    lab.git(lab.ROOT, "add", "tools", "web", "adapters")
+    lab.git(lab.ROOT, "commit", "-qm", "Synthetic intake")
+    release = lab.git(lab.ROOT, "rev-parse", "HEAD")
+    lab.git(lab.ROOT, "update-ref", "refs/maoe/releases/" + release, release)
+    lab.git(lab.ROOT, "clone", "-q", str(lab.ROOT), str(tool))
+    branch = "lab/" + "a" * 16
+    lab.git(tool, "switch", "-qc", branch)
+    master = lab.REGISTRY / key / "project.json"
+    entry = dict(lab.read(master), include=["src"], version="a" * 64, references=[])
+    master.write_text(json.dumps(entry))
+    root = Path(entry["root"])
+    local = home
+    for part in (".maoe-independent", "intake", "projects", key):
+        local = lab.private(local / part, True)
+
+    def save(path, obj):
+        path.write_text(json.dumps(obj))
+        path.chmod(0o600)
+
+    save(local / "project.json", entry)
+    record = dict(
+        id=key, identity=project, controller=str(lab.ROOT), port=23456, branch=branch, base=release,
+    )
+    save(folder / "binding.json", record)
+    account = lab.account_path(key, create=True)
+    save(account, lab.account_record(key, record))
+    pin = lab.private(lab.REGISTRY.parent.parent / "git-remotes", True) / (key + ".json")
+    expected = StringIO('{"synthetic":true}')
+    monkeypatch.setattr(sys, "stdin", expected)
+    monkeypatch.setattr(lab, "node", lambda _: str(node))
+    monkeypatch.setattr(lab, "ensure_git", lambda *_: pytest.fail("unexpected provisioning"))
+    monkeypatch.setattr(lab, "verify_existing", lambda *_: pytest.fail("unexpected cloud probe"))
+    launched = []
+
+    def supervise(args, cwd, env, verify):
+        verify()
+        assert cwd == lab.ROOT and env["HOME"] == str(home)
+        assert env["MAOE_LINKED"] == env["MAOE_LAB_MODELS"] == "1"
+        assert sys.stdin is expected and expected.tell() == 0
+        launched.append(args)
+        return 7
+
+    monkeypatch.setattr(lab, "supervise", supervise)
+
+    def invoke(*args):
+        monkeypatch.setattr(sys, "argv", ["lab.py", "engineer", key, "--existing-git", *args])
+        return lab.main()
+
+    with pytest.raises((ValueError, OSError)):
+        invoke()
+    assert not (root / ".git").exists() and not pin.exists()
+    lab.git(root, "init", "-qb", "main")
+    info = (root / ".git").stat()
+    with pytest.raises((ValueError, OSError)):
+        invoke("--status", sha)
+    save(pin, dict(id=key, identity=project, git=f"{info.st_dev}-{info.st_ino}"))
+    before = {p: p.stat().st_mtime_ns for p in root.rglob("*")}
+    for flag, action in (
+        (None, "preview"), ("--approve", "run"), ("--accept", "accept"),
+        ("--audit-route", "auditRoute"), ("--audit-receipts", "auditReceipts"),
+        ("--audit-baseline", "auditBaseline"), ("--status", "status"), ("--history", "history"),
+        ("--audit-test", "auditTest"), ("--audit-drift", "auditDrift"),
+    ):
+        tail = [] if action in ("preview", "history") else [sha]
+        assert invoke(*([flag] if flag else []), *tail) == 7
+        assert launched.pop() == [str(node), "tools/engineer.mjs", action, *tail]
+    assert before == {p: p.stat().st_mtime_ns for p in root.rglob("*")}
+    # Ordinary preview still takes its original provisioning path. Never
+    # invoke the actual provisioner, even inside this temporary fixture.
+    with monkeypatch.context() as context:
+        provisions = []
+        context.setattr(lab, "ensure_git", provisions.append)
+        context.setattr(sys, "argv", ["lab.py", "engineer", key])
+        assert lab.main() == 7 and provisions == [key]
+        assert launched.pop() == [str(node), "tools/engineer.mjs", "preview"]
+    git = root / ".git"
+    backup = root / "unbound"
+    git.rename(backup)
+    git.symlink_to(backup)
+    with pytest.raises(ValueError):
+        invoke("--audit-receipts", sha)
+    git.unlink()
+    git.write_text("gitdir: ./unbound\n")
+    with pytest.raises(ValueError):
+        invoke("--status", sha)
+    git.unlink()
+    backup.rename(git)
+    pinned = lab.read(pin)
+    save(pin, dict(pinned, git="0-0"))
+    with pytest.raises(ValueError):
+        invoke("--approve", sha)
+    save(pin, pinned)
+    head = root / ".git/HEAD"
+    original = head.read_bytes()
+    head.write_text("broken\n")
+    with pytest.raises(ValueError):
+        invoke("--approve", sha)
+    head.write_bytes(original)
+    for file in (tool / "tools/lab.py", lab.ROOT / "tools/lab.py"):
+        content = file.read_bytes()
+        file.write_bytes(content + b"# unverified\n")
+        with pytest.raises(ValueError):
+            invoke("--accept", sha)
+        file.write_bytes(content)
+    account.unlink()
+    with pytest.raises(ValueError):
+        invoke("--audit-route", sha)
+    assert not launched
+
+
+def test_legacy_checkout_cannot_bypass_controller_lock(project):
+    node = source.parents[1] / lab.NODE
+    if sys.platform != "darwin" or not node.is_file():
+        pytest.skip("the controlled Node runtime is not installed")
+    # Test the actual controller and labEntry on a disposable HOME. The local
+    # clone contains a stand-in for a pre-lock intake that must never execute.
+    install_intake()
     key = "sample"
     master = lab.REGISTRY / key / "project.json"
     original = {**lab.read(master), "include": ["src"]}

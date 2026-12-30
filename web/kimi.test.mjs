@@ -6,7 +6,8 @@ import {link, mkdir, mkdtemp, realpath, rm, symlink, readdir, readFile, readlink
 import {join} from 'node:path'
 import test from 'node:test'
 import {accountHome} from './account-link.mjs'
-import {callKimi, kimiStatus, probeKimi, STUDIO_TEST_ORDER} from './kimi.mjs'
+import {callKimi, kimiStatus, probeKimi, STUDIO_TEST_ORDER, STUDIO_CODE_ORDER, SHORT_IMPLEMENTATION,
+  ENGINEERING_INPUT, DESKTOP_PAGE_OUTPUT, kimiFailureLabel} from './kimi.mjs'
 
 const model = 'kimi-code/k3.1-pro'
 const prompt = '--auto $(id) ; "不许读取文件"'
@@ -251,6 +252,160 @@ const metered = {
   type:'usage.record', agentId:'main', usageScope:'turn', model,
   usage:{inputOther:9, inputCacheRead:5, inputCacheCreation:1, output:72},
 }
+
+const pageOrder = {model, prompt:'IMPLEMENT synthetic', deep:true,
+  [STUDIO_CODE_ORDER]:true, [ENGINEERING_INPUT]:true, [DESKTOP_PAGE_OUTPUT]:true}
+const completed = {type:'turn.ended',agentId:'main',reason:'completed',replyModel:{model:'k3.1-pro'}}
+function pageBytes(n){
+  const files={'src/desktop/index.html':'<main>示例</main>','src/desktop/style.css':'body{}',
+    'src/desktop/game.js':'/* synthetic */'}
+  const size=n-Buffer.byteLength(JSON.stringify({files}))
+  const js=Math.min(size,40000)
+  const pad=length=>length?'/*'+'p'.repeat(length-4)+'*/':''
+  files['src/desktop/game.js']+=pad(js)
+  files['src/desktop/style.css']+=pad(size-js)
+  const text=JSON.stringify({files})
+  assert.equal(Buffer.byteLength(text),n)
+  return text
+}
+
+test('desktop page transport uses UTF-8 bytes, keeps token limits and requires a complete metered turn',async t=>{
+  let text,effort
+  const mock=stub(t,async (_, {env,timeout,maxBuffer})=>{
+    const config=await readFile(join(env.KIMI_CODE_HOME,'config.toml'),'utf8')
+    assert.match(config,/max_context_size = 65536/)
+    assert.ok(config.includes('default_effort = "'+effort+'"\nmax_output_size = 16384'))
+    assert.equal(timeout,25*60_000)
+    assert.equal(maxBuffer,128*1024)
+    assert.equal(env.KIMI_CODE_WATCH,'0')
+    assert.equal(env.KIMI_LOOP_MAX_ATTEMPTS_PER_STEP,'1')
+    assert.equal(env.KIMI_LOOP_MAX_STEPS_PER_TURN,'1')
+    await journal(env.KIMI_CODE_HOME,{type:'profile.bind',thinkingEffort:effort},metered,completed)
+    return lines({role:'assistant',content:text})
+  })
+  for(const low of [false,true]){
+    effort=low?'low':'high'
+    const opts={...pageOrder,[SHORT_IMPLEMENTATION]:low}
+    for(const n of [20005,48000,72000]){
+      text=pageBytes(n)
+      const result=await callKimi(opts)
+      assert.ok(result.text===text)
+      assert.deepEqual([result.input,result.output,result.model],[15,72,'k3.1-pro'])
+    }
+    text=pageBytes(72001)
+    assert.ok(text.length<72000)
+    await assert.rejects(callKimi(opts),e=>{
+      assert.deepEqual([e.code,e.stage,e.journalHint],['LIMIT','OUTPUT_BYTES','COMPLETED'])
+      assert.ok(kimiFailureLabel(e.stage))
+      assert.deepEqual(e.observed,{partialInput:15,partialOutput:72})
+      assert.doesNotMatch(JSON.stringify(e),/synthetic|desktop|\.html|\.js|示例/)
+      return true
+    })
+  }
+  assert.equal(mock.mock.callCount(),8)
+})
+
+test('desktop page delegate retains exact transport evidence separately from file and frozen suite checks',async t=>{
+  const {delegate}=await import('./studio-delegate.mjs')
+  const {readKimiReceipt}=await import('./engineering-receipts.mjs')
+  const {mergeFiles}=await import('./engineering-contract.mjs')
+  const {caps}=await import('./engineering-policy.mjs')
+  const dir=await realpath(await mkdtemp(join(tmpdir(),'maoe-page-receipt-')))
+  t.after(()=>rm(dir,{recursive:true,force:true}))
+  const testPath='src/desktop/maoe.test.mjs'
+  const frozen={[testPath]:'import test from "node:test"\nimport assert from "node:assert/strict"\n'}
+  const sample=JSON.parse(pageBytes(30000)).files
+  const spec={files:Object.keys(sample)}
+  const overhead=Buffer.byteLength(JSON.stringify({...frozen,...sample}))-30000
+  let output
+  const mock=stub(t,async(_, {env})=>{
+    await journal(env.KIMI_CODE_HOME,{type:'profile.bind',thinkingEffort:'low'},metered,completed)
+    return lines({role:'assistant',content:output})
+  })
+  const args={dir,role:'builder',prompt:pageOrder.prompt,[SHORT_IMPLEMENTATION]:true,[DESKTOP_PAGE_OUTPUT]:true}
+  const step={node:'implement-2',id:'kimi',phase:'implement',effort:'low'}
+  output=pageBytes(caps.assembled-overhead)
+  assert.ok(await delegate({...args,node:step.node})===output)
+  const {text,receipt}=await readKimiReceipt(dir,step,args.prompt)
+  assert.ok(text===output)
+  assert.deepEqual([receipt.input,receipt.output],[15,72])
+  const files=mergeFiles(frozen,JSON.parse(text).files,spec)
+  assert.equal(files[testPath],frozen[testPath])
+  assert.equal(Buffer.byteLength(JSON.stringify(files)),caps.assembled)
+  const extra=JSON.parse(pageBytes(caps.assembled-overhead+1)).files
+  assert.throws(()=>mergeFiles(frozen,extra,spec),{code:'LIMIT'})
+  assert.throws(()=>mergeFiles(frozen,{...sample,[spec.files[0]]:'x'.repeat(caps.file+1)},spec),{code:'SCOPE'})
+  assert.throws(()=>mergeFiles(frozen,{...sample,...frozen},spec),{code:'SCOPE'})
+  for(const [node,grant,size,stage] of [
+    ['implement-3',false,30000,'OUTPUT_CHARS'],['implement-4',true,caps.assembled+1,'OUTPUT_BYTES']
+  ]){
+    output=pageBytes(size)
+    const job={...args,node,[DESKTOP_PAGE_OUTPUT]:grant}
+    await assert.rejects(delegate(job),{code:'LIMIT'})
+    const data=await readFile(join(dir,node+'.failure.json'),'utf8')
+    assert.doesNotMatch(data,/synthetic|desktop|\.html|\.js|示例/)
+    const failure=JSON.parse(data)
+    assert.deepEqual([failure.stage,failure.journalHint,failure.input,failure.output],[stage,'COMPLETED',15,72])
+    assert.ok(!(await readdir(dir)).some(file=>[node+'.txt',node+'.receipt.json'].includes(file)))
+    await assert.rejects(delegate(job),{code:'CHECK_USAGE'})
+  }
+  assert.equal(mock.mock.callCount(),3)
+})
+
+test('desktop page budget cannot be opted into by ordinary tasks, prompt text, JSON or an unrelated symbol',async t=>{
+  let text='x'.repeat(20001)
+  const mock=stub(t,async (_, {env})=>{
+    await journal(env.KIMI_CODE_HOME,metered,completed)
+    return lines({role:'assistant',content:text})
+  })
+  for(const change of [{deep:false},{images:[]},{prompt:'REVIEW synthetic'},{prompt:'TEST synthetic'},
+    {[STUDIO_CODE_ORDER]:false},{[ENGINEERING_INPUT]:false},{[STUDIO_TEST_ORDER]:true},
+    {[DESKTOP_PAGE_OUTPUT]:1},{[DESKTOP_PAGE_OUTPUT]:72000}])
+    await assert.rejects(callKimi({...pageOrder,...change}),{code:'TOOL_DENIED'})
+  assert.equal(mock.mock.callCount(),0)
+  const {[DESKTOP_PAGE_OUTPUT]:unused,...engineering}=pageOrder
+  const forged={...engineering,...JSON.parse('{"DESKTOP_PAGE_OUTPUT":true}'),
+    [Symbol.for('bounded desktop implementation response')]:true}
+  await assert.rejects(callKimi(forged),{code:'LIMIT',stage:'OUTPUT_CHARS',journalHint:'COMPLETED'})
+  assert.ok(kimiFailureLabel('OUTPUT_CHARS'))
+  await assert.rejects(callKimi({...pageOrder,[DESKTOP_PAGE_OUTPUT]:false}),{code:'LIMIT'})
+  await assert.rejects(callKimi({model,prompt:pageOrder.prompt,deep:true}),{code:'LIMIT'})
+  text='x'.repeat(20000)
+  assert.ok((await callKimi(engineering)).text===text)
+  assert.equal(mock.mock.callCount(),4)
+})
+
+test('desktop page transport never recovers truncated or unmetered output from a completed journal hint',async t=>{
+  let rows,extra
+  const mock=stub(t,async (_, {env})=>{
+    await journal(env.KIMI_CODE_HOME,...rows)
+    return lines({role:'assistant',content:pageBytes(25000),...extra})
+  })
+  const end=fields=>({type:'context.append_loop_event',event:{type:'step.end',...fields}})
+  const scenarios=[
+    [[metered,completed],{finish_reason:'length'},'STREAM','LIMIT','COMPLETED'],
+    [[metered,completed],{finish_reason:'max_tokens'},'STREAM','LIMIT','COMPLETED'],
+    [[metered,completed],{finish_reason:'truncated'},'STREAM','LIMIT','COMPLETED'],
+    [[metered,end({rawFinishReason:'length'}),completed],{},'RECEIPT','LIMIT','TRUNCATED'],
+    [[metered,end({providerFinishReason:'max_tokens'}),completed],{},'RECEIPT','LIMIT','TRUNCATED'],
+    [[metered,end({finishReason:'length'}),completed],{},'RECEIPT','LIMIT','TRUNCATED'],
+    [[metered,{...completed,rawFinishReason:'truncated'}],{},'RECEIPT','LIMIT','TRUNCATED'],
+    [[metered,completed],{tool_calls:[{}]},'STREAM','TOOL_DENIED','COMPLETED'],
+    [[completed],{},'RECEIPT','NO_RECEIPT','COMPLETED'],
+    [[metered,metered,completed],{},'RECEIPT','PROTOCOL','COMPLETED'],
+    [[metered],{},'RECEIPT','NO_RECEIPT','OPEN'],
+  ]
+  for(const [events,meta,stage,code,journalHint] of scenarios){
+    rows=events
+    extra=meta
+    await assert.rejects(callKimi(pageOrder),e=>{
+      assert.deepEqual([e.code,e.stage,e.journalHint],[code,stage,journalHint])
+      assert.doesNotMatch(JSON.stringify(e),/synthetic|desktop|\.html|\.js|示例/)
+      return true
+    })
+  }
+  assert.equal(mock.mock.callCount(),scenarios.length)
+})
 
 test('Studio test author has one bounded, low-effort, tool-free text response only', async t => {
   const calls = []

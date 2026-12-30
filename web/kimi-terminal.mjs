@@ -9,8 +9,9 @@ const labels=Object.freeze({
   NO_FINAL_MESSAGE:'没有最终消息',BLOCKED:'回合被阻止',CANCELLED:'回合取消'
 })
 export const kimiTurnLabel=key=>typeof key==='string'&&Object.hasOwn(labels,key)?labels[key]:undefined
-export const isTruncated=e=>e?.finishReason==='max_tokens'||e?.finishReason==='truncated'||
-  e?.providerFinishReason==='truncated'||['length','max_tokens'].includes(e?.rawFinishReason)
+const truncated=new Set(['length','max_tokens','truncated'])
+export const isTruncated=e=>truncated.has(e?.finish_reason)||truncated.has(e?.finishReason)||
+  truncated.has(e?.providerFinishReason)||truncated.has(e?.rawFinishReason)
 
 export function failedTurn(wire){
   if(wire.some(r=>!r||typeof r!=='object'||r.agentId&&r.agentId!=='main'))return

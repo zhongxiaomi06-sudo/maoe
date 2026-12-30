@@ -74,7 +74,10 @@ export async function buildPreview({dir,source,candidate,seal,signal,adapter,ver
     const path=join(out,'dist')
     await rename(built,path)
     const observed=await inspect(path,signal)
-    insist(observed?.dist===data.dist,'CHANGED')
+    signal?.throwIfAborted()
+    if(!observed)return {ok:false,code:'PREVIEW_INPUT',dependencies,
+      reason:'MANIFEST_UNAVAILABLE',...mode}
+    insist(observed.dist===data.dist&&observed.files===data.files&&observed.bytes===data.bytes,'CHANGED')
     await verify()
     signal?.throwIfAborted()
     keep=true

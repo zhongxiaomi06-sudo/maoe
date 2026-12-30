@@ -1,54 +1,11 @@
 // Read-only planning over already admitted candidate bytes. No OS module
 // resolver, project configuration, test execution, emitted JS or file output.
-import ts from './node_modules/typescript/lib/typescript.js'
+import {dependencies} from './static-imports.mjs'
 import {possibleEvidenceName} from './project-proof.mjs'
 import {digest,insist} from './studio-delegate.mjs'
 
 const script=/\.(?:[cm]?[jt]s|[jt]sx)$/
 const isLocal=s=>/^(?:\.{1,2}|@)\//.test(s)
-const decoder=new TextDecoder('utf8',{fatal:true})
-function dependencies(path,bytes){
-  if(!Buffer.isBuffer(bytes)||!bytes.length||bytes.length>160*1024)return
-  const tree=ts.createSourceFile(path,decoder.decode(bytes),ts.ScriptTarget.Latest,true)
-  if(tree.parseDiagnostics.length)return
-  const statics=[],types=[
-    ...tree.referencedFiles,...tree.typeReferenceDirectives,...tree.libReferenceDirectives
-  ].map(r=>r.fileName)
-  let indirect=false
-  const add=(node,erased)=>{
-    if(node&&ts.isStringLiteral(node)&&node.text)(erased?types:statics).push(node.text)
-    else indirect=true
-  }
-  for(const stmt of tree.statements){
-    if(ts.isImportDeclaration(stmt)||ts.isExportDeclaration(stmt)){
-      if(!stmt.moduleSpecifier)continue
-      const clause=stmt.importClause??stmt.exportClause
-      const bindings=clause?.namedBindings??clause
-      const erased=stmt.isTypeOnly||clause?.isTypeOnly||!clause?.name&&
-        bindings?.elements?.length&&bindings.elements.every(e=>e.isTypeOnly)
-      add(stmt.moduleSpecifier,erased)
-    }else if(ts.isImportEqualsDeclaration(stmt)&&ts.isExternalModuleReference(stmt.moduleReference)){
-      add(stmt.moduleReference.expression,stmt.isTypeOnly)
-    }
-  }
-  function visit(node){
-    if(ts.isImportTypeNode(node)){
-      if(ts.isLiteralTypeNode(node.argument))add(node.argument.literal,true)
-      else indirect=true
-    }
-    if(ts.isCallExpression(node)){
-      const callee=node.expression
-      if(callee.kind===ts.SyntaxKind.ImportKeyword||
-        ts.isIdentifier(callee)&&callee.text==='require'||
-        ts.isPropertyAccessExpression(callee)&&callee.name.text==='require'||
-        ts.isElementAccessExpression(callee)&&callee.argumentExpression?.text==='require')indirect=true
-    }
-    ts.forEachChild(node,visit)
-  }
-  visit(tree)
-  // Names are compared only in process. Report counts, never specifiers.
-  return {statics,types,indirect}
-}
 
 function hosts(before,after,blocks){
   const paths=new Set(blocks.filter(b=>b.fragment==='body').flatMap(b=>b.targets))
@@ -68,7 +25,7 @@ function hosts(before,after,blocks){
   return out
 }
 
-export async function nextScope({profile,candidate,receipt,inspection,service,source}){
+export async function nextScope({profile,candidate,receipt,inspection,service,source,engineeringOnly=false}){
   const {original,blocks,proof,imports=[]}=source
   const files=candidate.files, indexed=new Map(proof.files.map(f=>[f.path,f.hash]))
   const extra={count:imports.length,outsideEvidenceNames:0,scripts:0,data:0,other:0}
@@ -79,6 +36,7 @@ export async function nextScope({profile,candidate,receipt,inspection,service,so
   }
   const host=hosts(original,files,blocks)
   const stages=[]
+  if(engineeringOnly&&receipt.partial!==false)stages.push('VERIFY_INDEX_COVERAGE')
   if(extra.count)stages.push(extra.outsideEvidenceNames?'REPLAN_INPUT_SCOPE':'VERIFY_EVIDENCE_INPUTS')
   let assets
   if(!inspection.ok){
@@ -92,12 +50,17 @@ export async function nextScope({profile,candidate,receipt,inspection,service,so
     }
     stages.push(assets?'PROVE_NATIVE_ASSET_ROOT':'REVIEW_NATIVE_STRUCTURE')
   }
+  const dependencies=host.tsx&&service?.face?.auditImports
+    ?await service.face.auditImports({files,targets:blocks.filter(b=>b.fragment==='body').flatMap(b=>b.targets)})
+    :undefined
   if(host.targets){
     if(host.unparsed||host.changed||host.indirect)stages.push('REVIEW_HOST_IMPORTS')
+    if(dependencies)stages.push(dependencies.next)
     stages.push(host.tsx?'TEST_FRAMEWORK_HOST':host.local||host.other||host.types||host.indirect||host.unparsed||host.changed?
       'TEST_MODULE_WITH_DEPENDENCIES':'TEST_WHOLE_MODULE')
   }
-  stages.push('VERIFY_BOTH_SURFACES','VERIFY_PLATFORM_REVISION','VERIFY_SIGNED_DEVICE')
+  stages.push('VERIFY_BOTH_SURFACES')
+  if(!engineeringOnly)stages.push('VERIFY_PLATFORM_REVISION','VERIFY_SIGNED_DEVICE')
   return {advisory:true,canDispatch:false,requiresNewApproval:true,inputs:extra,host,
-    ...(assets?{assets}:{}),stages}
+    ...(assets?{assets}:{}),...(dependencies?{dependencies}:{}),stages}
 }

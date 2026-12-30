@@ -8,7 +8,6 @@ import {localSnapshot} from './engineering-contract.mjs'
 import {verifyBundle} from './engineering-bundle.mjs'
 import {checkAssembly} from './project-acceptance.mjs'
 import {verifyTree} from './project-candidate.mjs'
-import {verifier} from './native-attestation.mjs'
 import {insist} from './studio-delegate.mjs'
 
 const json=JSON.stringify
@@ -21,7 +20,7 @@ const trustIssues=new Set(['VERIFIER_REQUIRED','VERIFIER_CHANGED','CHALLENGE','E
   'REPLAYED','SIGNATURE','READBACK','DEVICE_REQUIRED','NATIVE_BUILD','INTERACTION_REQUIRED',
   'INTERACTION_FAILED','ATTESTATION'])
 
-export async function nativeReadiness({owner,profile,candidate,approval,receipt,paired=false,source}){
+export async function nativeReadiness({owner,profile,candidate,approval,receipt,paired=false,source,engineeringOnly=false}){
   const service=adapterFor(profile.id)
   insist(service?.surfaces?.length&&receipt.adapter===service.id&&
     receipt.candidate===candidate.version&&receipt.count===candidate.files.size,'SCOPE')
@@ -35,13 +34,24 @@ export async function nativeReadiness({owner,profile,candidate,approval,receipt,
   const inspection=await service.inspect({files:candidate.files})
   if(inspection.ok!==true)blockers.push(known.has(inspection.code)?inspection.code:'STRUCTURE')
   let replan
-  if(source&&blockers.length){
+  if(source&&(blockers.length||engineeringOnly)){
     const {nextScope}=await import('./native-replan.mjs')
-    replan=await nextScope({profile,candidate,receipt,inspection,service,source})
+    replan=await nextScope({profile,candidate,receipt,inspection,service,source,engineeringOnly})
+  }
+  // The engineering command ends at the local evidence boundary. It never
+  // consults a verifier store, attempts a challenge, or unlocks acceptance.
+  if(engineeringOnly){
+    const next=receipt.partial!==false?'VERIFY_INDEX_COVERAGE':
+      replan?.stages[0]??(blockers.length?'REVIEW_NATIVE_STRUCTURE':'VERIFY_BOTH_SURFACES')
+    return {...fixed,status:blockers.length?'blocked':'checked',stage:'ENGINEERING_CHECKS',
+      next,blockers,...(replan?{replan}:{}),scope:receipt.seal?'composition':'project',
+      files:candidate.files.size,nativeStructure:inspection.ok===true,verifierChecked:false,
+      laterRequires:['PLATFORM_PROOF','DEVICE_PROOF']}
   }
   let pinned=false,witnessIssue
   try{
     // Read only. Never invoke the challenge creation / consumption function.
+    const {verifier}=await import('./native-attestation.mjs')
     const witness=await verifier({owner,profile,approval,candidate,service})
     pinned=true
     if(!blockers.length&&(await witness.preflight())?.pending)witnessIssue='WITNESS_PENDING'
@@ -60,7 +70,7 @@ export async function nativeReadiness({owner,profile,candidate,approval,receipt,
 }
 
 export async function auditNative({account,ctx,project,registry,root,approval,input,signal,
-  record,restore,optional,live,delivery}){
+  record,restore,optional,live,delivery,engineeringOnly=false}){
   const {owner,id,home}=account
   const activity=async()=>{
     const active=await optional(join(root,'active.json'))
@@ -115,7 +125,7 @@ export async function auditNative({account,ctx,project,registry,root,approval,in
         'buildInputs','offlineProof','localImports'].includes(k)),'INPUT')
     const {compose}=await import('./composition.mjs')
     result=await compose({primary:approval,input:{...c,check:true},dir,signal,owner,
-      auditNative:true,guard,load:async key=>{
+      auditNative:true,engineeringOnly,guard,load:async key=>{
         const entry=await load(key)
         insist(entry.run.spec.acceptance==='patch','SCOPE')
         return entry
@@ -125,7 +135,7 @@ export async function auditNative({account,ctx,project,registry,root,approval,in
     const {run,files,state}=await load(approval)
     insist(run.spec.acceptance==='project'&&state.evidence?.scope==='project','SCOPE')
     const candidate=await checkAssembly(run,dir,files,state.evidence)
-    result=await nativeReadiness({owner,profile:project,candidate,approval,receipt:state.evidence})
+    result=await nativeReadiness({owner,profile:project,candidate,approval,receipt:state.evidence,engineeringOnly})
     await guard()
     await verifyTree(join(dir,'candidate'),candidate)
   }
